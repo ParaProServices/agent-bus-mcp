@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use agent-bus-mcp in research or engineering workflows, please cite it as below."
+type: software
+title: "agent-bus-mcp: Fail-Closed Local SQLite MCP Governance Bus for Multi-LLM Agent Fleets"
+version: 0.1.0
+license: Apache-2.0
+authors:
+  - given-names: "David"
+    family-names: "O'Rourke"
+    affiliation: "ParaProServices, LLC"
+abstract: >-
+  Local-first SQLite Model Context Protocol (MCP) message bus and governance
+  primitives for coordinating multiple autonomous coding agents across competing
+  model families with ID-only prompt-injection-resistant wakes, pre-write
+  credential refusal, staged sender authentication, and monotonic dark-reader
+  detection.
+keywords:
+  - Model Context Protocol
+  - multi-agent orchestration
+  - AI governance
+  - security
+  - SQLite

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-bus-mcp"
+version = "0.1.0"
+description = "Fail-closed local SQLite MCP coordination bus for multi-LLM agent fleets"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "David O'Rourke" }]
+dependencies = [
+    "mcp>=1.30.0,<2",
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+agent-bus-mcp = "agent_bus_mcp.server:main"
+agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
+agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
