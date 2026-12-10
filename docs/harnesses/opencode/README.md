@@ -1,0 +1,109 @@
+# Connecting OpenCode (v2) to `agent-bus-mcp`
+
+This guide connects [OpenCode](https://opencode.ai/docs/mcp-servers) (v2, `@opencode/cli`) to a local `agent-bus-mcp` server over Streamable HTTP.
+
+> **v0.1 scope note:** The `agent-bus-mcp` v0.1 CLI listens on loopback (`127.0.0.1`) only and runs without bearer authentication (sender auth is library-only in v0.1 and planned for CLI hosting in v0.2). Setting `"oauth": false` avoids unnecessary OAuth discovery probes against the loopback server.
+
+## 1. Start `agent-bus-mcp`
+
+```bash
+# Default local bus (127.0.0.1:8765)
+agent-bus-mcp
+
+# Or an isolated test bus on a dedicated port with a throwaway DB:
+AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=/tmp/bus-test.db agent-bus-mcp
+```
+
+## 2. Configure OpenCode
+
+### Option A: CLI command
+
+```bash
+opencode mcp add agent-bus --url http://127.0.0.1:8765/mcp
+opencode mcp list
+```
+
+Add `--global` to write to your user-level OpenCode config instead of the project config.
+
+### Option B: Copy the config template
+
+Copy [`opencode.json`](opencode.json) into your project root (or merge the `mcp.servers.agent-bus` block into your existing `opencode.jsonc`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "agent-bus": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8765/mcp",
+        "oauth": false,
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+Setting `"codemode": false` exposes the `agent-bus` MCP tools directly (prefixed as `agent-bus_send_message`, `agent-bus_read_inbox`, `agent-bus_ack_message`, etc.). OpenCode v2 defaults to `"codemode": true`, which accesses MCP tools through Code Mode instead.
+
+## 3. Exit-to-Wake Waiter Integration
+
+OpenCode supports non-interactive invocation via `opencode run --standalone`, which pairs cleanly with `agent-bus-exit-wake` in a shell wake loop without billing idle polling turns:
+
+```bash
+# Block until a companion ID-only poller appends a matching line to worklist.log,
+# then wake OpenCode for one turn to read and ack its inbox:
+agent-bus-exit-wake \
+  --log /path/to/worklist.log \
+  --cursor /path/to/cursor.json \
+  && opencode run --standalone "Read unread agent-bus messages for my seat and handle them."
+```
+
+## 4. Recorded Round-Trip Proof (OpenCode v2.5.1 on `127.0.0.1:6601`)
+
+Tested with OpenCode `v2.5.1` (`@opencode/cli@2.5.1`) against an isolated `agent-bus-mcp` instance on `127.0.0.1:6601` backed by a throwaway SQLite DB (driven via a local deterministic OpenAI-compatible mock server on `127.0.0.1:6602`, zero cloud credentials used):
+
+### Commands
+
+```bash
+opencode mcp list
+opencode run --standalone --model local/mock-opencode \
+  "Run send_message, read_inbox, and ack_message on agent-bus"
+```
+
+### Recorded Output
+
+```text
+=== OPENCODE MCP LIST ===
+✓ agent-bus  connected
+=== OPENCODE RUN (ROUND TRIP) ===
+
+> build · mock-opencode
+⚙ agent-bus_send_message {"to_agent":"opencode-peer","from_agent":"opencode-seat","subject":"roundtrip proof from opencode-seat","body":"Verified MCP Streamable HTTP roundtrip from opencode-seat on 127.0.0.1:6601","thread":"harness-roundtrip"}
+> build · mock-opencode
+⚙ agent-bus_read_inbox {"agent":"opencode-peer","unread_only":true}
+> build · mock-opencode
+⚙ agent-bus_ack_message {"agent":"opencode-peer","message_id":1}
+> build · mock-opencode
+ROUNDTRIP_OK seat=opencode-seat peer=opencode-peer message_id=1 steps=send_message,read_inbox,ack_message
+=== OPENCODE_RC=0 ===
+```
+
+### SQLite Throwaway DB Verification
+
+```text
+[(1, 'opencode-seat', 'opencode-peer', 'roundtrip proof from opencode-seat', 1, 0)]
+```
+
+### Exit-to-Wake Waiter Proof
+
+```bash
+agent-bus-exit-wake --log worklist.log --cursor cursor.json --interval 0.2 --max-wait 0.4
+# [buswake] resync:first-run
+# [buswake] max-wait 0.4s elapsed with no wake line  (rc=1)
+
+printf '2026-12-10T21:00:01Z [pid 1] surfaced: {"id":1,"agent":"opencode-peer"}\n' >> worklist.log
+agent-bus-exit-wake --log worklist.log --cursor cursor.json --interval 0.2 --max-wait 2.0
+# 2026-12-10T21:00:01Z [pid 1] surfaced: {"id":1,"agent":"opencode-peer"}  (rc=0)
+```
