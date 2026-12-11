@@ -3,9 +3,17 @@
 
 from __future__ import annotations
 
+import argparse
+import http.server
+import json
 import os
 import re
+import socket
+import sys
+import threading
 import time
+
+import pytest
 
 from agent_bus_mcp import exit_wake as ew
 from agent_bus_mcp import server as srv
@@ -97,3 +105,389 @@ def test_heartbeat_status_never_and_armed(tmp_path):
     disarmed_row = ew.wake_row(bus_dir, "agent-a")
     assert disarmed_row["state"] == "DISARMED"
     assert "rc=0" in disarmed_row["detail"]
+
+
+# ---------------------------------------------------------------- review hardening
+
+
+def _broadcast_line(ids, judged_clock):
+    row = {
+        "inbox": ew.MACHINE_INBOX,
+        "delivery": "broadcast",
+        "message_ids": ids,
+        "judged_clock": judged_clock,
+    }
+    return f"2026-12-11T00:00:00Z [pid 1] worklist: {json.dumps(row)}"
+
+
+def test_broadcast_id_1_gets_a_header_lookup(monkeypatch):
+    """The first row of a new bus is id 1; its header lookup is since_id 0."""
+    now = 1_000_000.0
+    asked = []
+
+    def headers(ids, bus_url, timeout):
+        asked.append(list(ids))
+        return {
+            "ok": True,
+            "agent": ew.MACHINE_INBOX,
+            "messages": [
+                {
+                    "id": 1,
+                    "to_agent": ew.MACHINE_INBOX,
+                    "ts": now - 10.0,
+                    "thread": "general",
+                    "subject": "routine status",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(ew, "broadcast_headers", headers)
+    quiet, note = ew.all_pull_only_broadcasts([_broadcast_line([1], now)], "http://127.0.0.1:1/mcp")
+    assert asked == [[1]]
+    assert quiet is True
+    assert "[1]" in note
+
+
+def test_broadcast_header_lookup_for_id_1_asks_since_id_0(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ew, "_bus_tool", lambda name, args, url, t: calls.append((name, args)))
+    ew.broadcast_headers([1], "http://127.0.0.1:1/mcp", 1.0)
+    assert calls == [
+        ("read_broadcast_headers", {"agent": ew.MACHINE_INBOX, "since_id": 0, "limit": 1})
+    ]
+
+
+def test_broadcast_span_cap_still_wakes_without_a_lookup(monkeypatch):
+    asked = []
+    monkeypatch.setattr(ew, "broadcast_headers", lambda ids, u, t: asked.append(ids))
+    line = _broadcast_line([1, ew._HEADERS_SPAN_MAX + 1], 1_000_000.0)
+    assert ew.all_pull_only_broadcasts([line], "http://127.0.0.1:1/mcp") == (False, "")
+    assert asked == []
+
+
+class _Reply:
+    def __init__(self, body: str, content_type: str) -> None:
+        self._body = body.encode("utf-8")
+        self.headers = {"Content-Type": content_type}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body
+
+
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"], ids=["LF", "CRLF", "CR"])
+def test_sse_events_split_on_every_line_terminator(sep):
+    note = '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
+    reply = '{"jsonrpc":"2.0","id":2,"result":{"ok":true}}'
+    body = f"event: message{sep}data: {note}{sep}{sep}event: message{sep}data: {reply}{sep}{sep}"
+    msg = ew._rpc_reply(_Reply(body, "text/event-stream"), 2)
+    assert msg == {"jsonrpc": "2.0", "id": 2, "result": {"ok": True}}
+
+
+def _write_hb(tmp_path, text: str) -> dict:
+    ew_path = ew.heartbeat_path(str(tmp_path), "seat-a")
+    with open(ew_path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return ew.wake_row(str(tmp_path), "seat-a", now=1_700_000_000.0)
+
+
+_BAD_NUMBERS = ["1e309", "1e300", "Infinity", "-Infinity", "NaN", "1" + "0" * 400, "-5"]
+
+
+@pytest.mark.parametrize("bad", _BAD_NUMBERS)
+def test_heartbeat_bad_exited_at_is_unreadable(tmp_path, bad):
+    row = _write_hb(tmp_path, f'{{"seat":"seat-a","state":"exited","rc":0,"exited_at":{bad}}}')
+    assert row["state"] == "UNREADABLE"
+
+
+def _armed(**numbers: str) -> str:
+    pid = os.getpid()
+    fields = {
+        "seat": '"seat-a"',
+        "state": '"armed"',
+        "pid": str(pid),
+        "pid_ctime": json.dumps(ew._proc_ctime(pid)),
+        "armed_at": "1699999990.0",
+        "beat_at": "1699999995.0",
+        "heartbeat_every": "30.0",
+    }
+    fields.update(numbers)
+    return "{" + ",".join(f'"{k}":{v}' for k, v in fields.items()) + "}"
+
+
+@pytest.mark.parametrize("bad", _BAD_NUMBERS)
+def test_heartbeat_bad_beat_at_is_unreadable(tmp_path, bad):
+    assert _write_hb(tmp_path, _armed(beat_at=bad))["state"] == "UNREADABLE"
+
+
+@pytest.mark.parametrize("bad", _BAD_NUMBERS)
+def test_heartbeat_bad_heartbeat_every_is_unreadable(tmp_path, bad):
+    assert _write_hb(tmp_path, _armed(heartbeat_every=bad))["state"] == "UNREADABLE"
+
+
+def test_heartbeat_good_numbers_still_read(tmp_path):
+    """Controls: the same records with sane numbers read as before."""
+    assert _write_hb(tmp_path, _armed())["state"] == "ARMED"
+    row = _write_hb(tmp_path, '{"seat":"seat-a","state":"exited","rc":0,"exited_at":1699999000}')
+    assert row["state"] == "DISARMED"
+    # The last instant every platform's gmtime renders (the Windows CRT limit).
+    row = _write_hb(tmp_path, '{"seat":"seat-a","state":"exited","rc":0,"exited_at":32535215999}')
+    assert row["state"] == "DISARMED"
+    assert "3000-12-31T23:59:59Z" in row["detail"]
+    # A missing or non-number heartbeat_every still falls back to the default interval.
+    assert _write_hb(tmp_path, _armed(heartbeat_every='"x"'))["state"] == "ARMED"
+
+
+def _fake_snaps(monkeypatch, sequence):
+    calls = []
+    it = iter(sequence)
+
+    def snap(path):
+        calls.append(path)
+        return next(it)
+
+    monkeypatch.setattr(ew, "_snap", snap)
+    return calls
+
+
+_PAT = re.compile("WAKE")
+
+
+def test_rotation_race_same_generation_is_drained_once(monkeypatch):
+    """The log rotates between the two snapshots, so both slots show generation B."""
+    b = ew._Snap(222, b"WAKE line-from-B\n")
+    c = ew._Snap(333, b"WAKE line-from-C\n")
+    calls = _fake_snaps(monkeypatch, [b, b, c, b])
+    lines, cur, note = ew._step("log", ew.Cursor(111, 5, None), _PAT, None)
+    assert lines == ["WAKE line-from-B", "WAKE line-from-C"]
+    assert note == "resync:double-rotation:cursor-tail-lost"
+    assert cur == c.cursor(len(c.data))
+    assert calls == ["log", "log.1", "log", "log.1"]
+
+
+def test_distinct_generations_still_drain_oldest_first(monkeypatch):
+    b = ew._Snap(222, b"WAKE line-from-B\n")
+    c = ew._Snap(333, b"WAKE line-from-C\n")
+    _fake_snaps(monkeypatch, [c, b])
+    lines, _, note = ew._step("log", ew.Cursor(111, 5, None), _PAT, None)
+    assert lines == ["WAKE line-from-B", "WAKE line-from-C"]
+    assert note == "resync:double-rotation:cursor-tail-lost"
+
+
+def test_rotation_race_that_persists_decides_nothing(monkeypatch):
+    b = ew._Snap(222, b"WAKE line-from-B\n")
+    c = ew._Snap(333, b"WAKE line-from-C\n")
+    _fake_snaps(monkeypatch, [b, b, c, c])
+    original = ew.Cursor(111, 5, None)
+    lines, cur, note = ew._step("log", original, _PAT, None)
+    assert lines == []
+    assert cur == original
+    assert note is not None and note.startswith("rotation-race")
+
+
+class _FakeTime:
+    def __init__(self) -> None:
+        self.t = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.t
+
+    def time(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.sleeps.append(s)
+        self.t += s
+
+
+def _wait_args(**kw) -> argparse.Namespace:
+    base = dict(
+        seat=None,
+        ack_filter=True,
+        broadcast_filter=True,
+        owner_pid=None,
+        max_wait=2.5,
+        interval=10.0,
+        liveness_grace=3.0,
+    )
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_poll_sleep_is_capped_to_the_remaining_wait(tmp_path, monkeypatch):
+    log = tmp_path / "watch.log"
+    log.write_text("quiet\n", encoding="utf-8")
+    fake = _FakeTime()
+    monkeypatch.setattr(ew, "time", fake)
+    rc = ew._wait(_wait_args(), str(log), str(tmp_path / "c.json"), None, _PAT)
+    assert rc == ew.EXIT_MAX_WAIT
+    assert fake.sleeps and max(fake.sleeps) <= 2.5
+    assert fake.t <= 1000.0 + 2.5
+
+
+def test_handover_sleep_is_capped_to_the_remaining_wait(tmp_path, monkeypatch):
+    lock_path = str(tmp_path / "c.json.lock")
+    acquired, fd = ew.acquire_instance_lock(lock_path)
+    assert acquired and fd is not None
+    try:
+        fake = _FakeTime()
+        monkeypatch.setattr(ew, "time", fake)
+        rc = ew._await_handover(_wait_args(), lock_path)
+    finally:
+        ew.release_instance_lock(fd)
+    assert rc == ew.EXIT_MAX_WAIT
+    assert fake.sleeps and max(fake.sleeps) <= 2.5
+
+
+# -- I12: one absolute deadline over connect, headers and body.
+
+
+def _drip_server(payload: bytes, gap: float):
+    """A raw TCP listener on 127.0.0.1:0 that answers one request one byte at a time."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(65536)
+                for b in payload:
+                    conn.sendall(bytes([b]))
+                    time.sleep(gap)
+        except OSError:
+            pass  # the client gave up and closed: that is the point
+        finally:
+            srv.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv.getsockname()[1]
+
+
+def _http_reply(body: bytes) -> bytes:
+    head = (
+        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode("ascii")
+    return head + body
+
+
+_RPC_OK = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode()
+
+
+def test_slow_body_cannot_outlast_the_deadline():
+    port = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
+    t0 = time.monotonic()
+    with pytest.raises(Exception):  # noqa: B017 -- any error is the wake-on-error path
+        ew._bus_tool("ping", {}, f"http://127.0.0.1:{port}/mcp", 1.0)
+    assert time.monotonic() - t0 < 2.5
+
+
+def test_slow_headers_cannot_outlast_the_deadline():
+    port = _drip_server(_http_reply(_RPC_OK), gap=0.1)
+    t0 = time.monotonic()
+    with pytest.raises(Exception):  # noqa: B017 -- any error is the wake-on-error path
+        ew._bus_tool("ping", {}, f"http://127.0.0.1:{port}/mcp", 1.0)
+    assert time.monotonic() - t0 < 2.5
+
+
+def test_slow_bus_takes_the_wake_on_error_path():
+    port = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
+    hit = '2026-12-11T00:00:00Z [pid 1] worklist: {"agent":"seat-a","message_ids":[7]}'
+    t0 = time.monotonic()
+    skip, why = ew.all_already_acked([hit], f"http://127.0.0.1:{port}/mcp")
+    assert skip is False
+    assert "ack check failed" in why
+    assert time.monotonic() - t0 < ew._ACK_CHECK_TIMEOUT_S + 1.5
+
+
+class _McpHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "id" not in req:
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if req["method"] == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        else:
+            result = {"structuredContent": {"ok": True, "ts": 123.0}, "isError": False}
+        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Mcp-Session-Id", "s1")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_prompt_bus_still_answers_within_the_deadline():
+    """Control: a server that answers at once still gets through all three POSTs."""
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        out = ew._bus_tool("ping", {}, f"http://127.0.0.1:{srv.server_port}/mcp", 3.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert out == {"ok": True, "ts": 123.0}
+
+
+# -- N1: the waiter and the server agree at the 6 h age cutoff, on the same clock.
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"),
+    [(ew.BROADCAST_WAKE_MAX_AGE_S, True), (ew.BROADCAST_WAKE_MAX_AGE_S + 1.0, False)],
+    ids=["exactly-6h", "just-past-6h"],
+)
+def test_broadcast_age_cutoff_parity(age, expected):
+    now = 1_000_000.0
+    ts = now - age
+    for thread, subject in (("fleet-infra", "runner alert"), ("general", "STOP all merges")):
+        ew_hit = ew.broadcast_wakes({"ts": ts, "thread": thread, "subject": subject}, now)
+        srv_hit = srv._broadcast_row_wakes(ts, thread, subject, now)
+        assert ew_hit is expected, (thread, subject)
+        assert srv_hit is expected, (thread, subject)
+
+
+# -- N2: a wake whose print could not be flushed is not consumed.
+
+
+class _UnflushableStdout:
+    def __init__(self) -> None:
+        self.written: list[str] = []
+
+    def write(self, s: str) -> int:
+        self.written.append(s)
+        return len(s)
+
+    def flush(self) -> None:
+        raise OSError("stdout closed")
+
+
+def test_failed_flush_leaves_the_cursor_unchanged(tmp_path, monkeypatch, capsys):
+    log = tmp_path / "watch.log"
+    cursor_path = tmp_path / "c.json"
+    log.write_text("old\n", encoding="utf-8")
+    snap = ew._snap(str(log))
+    assert ew.save_cursor(str(cursor_path), snap.cursor(len(snap.data)))
+    before = cursor_path.read_bytes()
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write("WAKE now\n")
+
+    monkeypatch.setattr(sys, "stdout", _UnflushableStdout())
+    with pytest.raises(OSError, match="stdout closed"):
+        ew._wait(_wait_args(), str(log), str(cursor_path), None, _PAT)
+    assert cursor_path.read_bytes() == before
+    monkeypatch.undo()
+
+    # The re-arm re-emits the same line, then consumes it.
+    rc = ew._wait(_wait_args(), str(log), str(cursor_path), None, _PAT)
+    assert rc == ew.EXIT_WOKE
+    assert capsys.readouterr().out.splitlines() == ["WAKE now"]
+    assert cursor_path.read_bytes() != before

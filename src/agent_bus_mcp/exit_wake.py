@@ -459,6 +459,7 @@ def _step(
     cursor: Cursor | None,
     pat: re.Pattern[str],
     benign: re.Pattern[str] | None = _BENIGN,
+    retry: bool = True,
 ) -> tuple[list[str], Cursor, str | None]:
     cur = _snap(log)
     if cur is None:
@@ -477,6 +478,13 @@ def _step(
             start, note = 0, "truncated"
     else:
         rot = _snap(log + ".1")
+        if rot is not None and rot.holds(cur.cursor(len(cur.data))):
+            # The writer rotated between the two snapshots, so both slots show the SAME
+            # generation. Draining both would print its lines twice. Snapshot again with the
+            # original cursor; if the race repeats, decide nothing and let the next poll retry.
+            if retry:
+                return _step(log, cursor, pat, benign, retry=False)
+            return [], cursor, "rotation-race:retry-next-poll"
         if rot is not None and rot.holds(cursor):
  # A rotated file is closed: a trailing partial line will never complete, so take
  # it too.
@@ -572,8 +580,18 @@ def _age(seconds: float) -> str:
     return f"{s}s"
 
 
+# The last instant ``time.gmtime`` renders on every supported platform: the Windows CRT's
+# ``_gmtime64`` stops at 3000-12-31T23:59:59Z.
+_MAX_RECORD_S = 32535215999.0
+
+
 def _num(v: object) -> bool:
-    return type(v) in (int, float)
+    """A finite JSON number in ``0.._MAX_RECORD_S`` (bool refused). A record number outside
+    that range (NaN, an infinity, ``1e300``, an int beyond the float range, a negative) cannot
+    be a time this waiter wrote, and converting or rendering it raised instead of reading as
+    UNREADABLE."""
+    f = finite_float(v)
+    return f is not None and 0.0 <= f <= _MAX_RECORD_S
 
 
 def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
@@ -617,7 +635,10 @@ def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
     if state == "exited" and _num(rec.get("exited_at")):
         exited = float(rec["exited_at"])
         age = now - exited
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exited))
+        try:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exited))
+        except (OverflowError, OSError, ValueError) as exc:
+            return row("UNREADABLE", f"exited_at unrenderable: {exc}", "unreadable")
  # "as of" (not "not relaunched"): the reading is true only at this instant. A
  # waiter is DISARMED for the seconds between its exit and the seat's relaunch, and
  # a one-shot reader that quoted the old wording reported a live seat as deaf
@@ -648,6 +669,8 @@ def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
             "DEAD", f"pid {pid} was reused (creation time {live} != {ctime})", key
         )
     every = rec.get("heartbeat_every")
+    if type(every) in (int, float) and not _num(every):
+        return row("UNREADABLE", f"{path} has an out-of-range heartbeat_every", "unreadable")
     every = float(every) if _num(every) else HEARTBEAT_EVERY_S
     beat_age = now - float(rec["beat_at"])
     if beat_age > max(_STALE_BEATS * every, _STALE_FLOOR_S):
@@ -1056,7 +1079,7 @@ def _await_handover(a: argparse.Namespace, lock_path: str) -> int:
                 file=sys.stderr,
             )
             return EXIT_MAX_WAIT
-        time.sleep(a.interval)
+        time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
         acquired, fd = acquire_instance_lock(lock_path)
         if acquired:
             release_instance_lock(fd)
@@ -1122,6 +1145,9 @@ def _rpc_reply(resp, want_id: int) -> dict:
     skipped; a reply with no matching response raises."""
     raw = resp.read(1 << 20).decode("utf-8", "replace")
     if (resp.headers.get("Content-Type") or "").startswith("text/event-stream"):
+        # An event stream ends its lines with CRLF, LF or a lone CR (WHATWG HTML,
+        # "Server-sent events"), so normalise to LF before splitting events on a blank line.
+        raw = raw.replace("\r\n", "\n").replace("\r", "\n")
         for chunk in raw.split("\n\n"):
             data = "".join(
                 ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:")
@@ -1137,10 +1163,18 @@ def _rpc_reply(resp, want_id: int) -> dict:
     return msg
 
 
-def _local_opener():
+def _local_opener(deadline: float | None = None):
     """An opener that cannot leave the host: no proxy (ambient HTTP_PROXY is ignored) and no
     redirect (a 3xx raises). The localhost check on the URL covers only the first hop, so
-    without this a local server could send the request anywhere ."""
+    without this a local server could send the request anywhere .
+
+    With ``deadline`` (a ``time.monotonic()`` value), every socket operation of every request
+    is bounded by the time left until it: connect, send, the status line and headers, and
+    each body read. A plain ``timeout`` bounds each operation alone, so a server that
+    trickled one byte per interval held the call for as long as it liked. Past the deadline
+    the operation raises ``TimeoutError``."""
+    import http.client
+    import socket
     import urllib.error
     import urllib.request
 
@@ -1150,7 +1184,53 @@ def _local_opener():
                 req.full_url, code, f"bus redirect refused ({code})", headers, fp
             )
 
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    handlers: list = [urllib.request.ProxyHandler({}), _NoRedirect()]
+    if deadline is None:
+        return urllib.request.build_opener(*handlers)
+
+    def arm(sock: socket.socket) -> None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("bus call deadline passed")
+        sock.settimeout(left)
+
+    class _DeadlineSocket(socket.socket):
+        # http.client reads the status line, headers and body through
+        # ``makefile("rb")``, whose raw reads call ``recv_into``; requests go out by
+        # ``sendall``. Each is re-armed with the time left.
+        def recv_into(self, *args, **kwargs):
+            arm(self)
+            return super().recv_into(*args, **kwargs)
+
+        def recv(self, *args, **kwargs):
+            arm(self)
+            return super().recv(*args, **kwargs)
+
+        def sendall(self, *args, **kwargs):
+            arm(self)
+            return super().sendall(*args, **kwargs)
+
+        def send(self, *args, **kwargs):
+            arm(self)
+            return super().send(*args, **kwargs)
+
+    class _DeadlineConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            self.timeout = left  # bounds the connect itself
+            super().connect()
+            plain = self.sock
+            self.sock = _DeadlineSocket(
+                plain.family, plain.type, plain.proto, fileno=plain.detach()
+            )
+
+    class _DeadlineHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_DeadlineConnection, req)
+
+    return urllib.request.build_opener(*handlers, _DeadlineHandler())
 
 
 def inbox_status(agent: str, ids: list[int], bus_url: str, timeout: float) -> object:
@@ -1176,7 +1256,9 @@ def _bus_tool(name: str, arguments: dict, bus_url: str, timeout: float) -> objec
         raise ValueError(f"bus url must be http on localhost, got {bus_url!r}")
     deadline = time.monotonic() + timeout
     session: str | None = None
-    opener = _local_opener()
+    # One absolute deadline over every phase of all three POSTs; past it a read raises and
+    # the ``with`` below closes the response. Callers treat the error as a wake.
+    opener = _local_opener(deadline)
 
     def post(payload: dict) -> dict | None:
         nonlocal session
@@ -1497,7 +1579,7 @@ def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
             clocks[i] = judged
         asked.update(ids)
     lo, hi = min(asked), max(asked)
-    if lo < 2 or hi - lo + 1 > _HEADERS_SPAN_MAX:
+    if lo < 1 or hi - lo + 1 > _HEADERS_SPAN_MAX:
         return False, ""
     try:
         reply = broadcast_headers(sorted(asked), bus_url, _ACK_CHECK_TIMEOUT_S)
@@ -1762,7 +1844,7 @@ def _wait(
                 file=sys.stderr,
             )
             return EXIT_MAX_WAIT
-        time.sleep(a.interval)
+        time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
 
 
 if __name__ == "__main__":
