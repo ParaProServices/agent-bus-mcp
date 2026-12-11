@@ -359,6 +359,10 @@ def _validate_and_mint(
             raise ValueError("facade keys cannot carry roles")
         if not allowed_channels:
             raise ValueError("facade keys require at least one --allow-channel")
+        if len(set(allowed_channels)) > server._FACADE_MAX_CHANNELS:
+            raise ValueError(
+                f"facade keys cannot exceed {server._FACADE_MAX_CHANNELS} channels"
+            )
         for ch in allowed_channels:
             if not server.CHANNEL_NAME_RE.fullmatch(ch):
                 raise ValueError(f"invalid channel name: {ch!r}")
@@ -367,6 +371,7 @@ def _validate_and_mint(
             if (
                 not server.SEAT_NAME_RE.fullmatch(rec)
                 or rec == seat
+                or server.FACADE_SEAT_RE.fullmatch(rec)
                 or rec.startswith("channel:")
                 or rec in broadcasts
                 or server._is_forever_reserved(rec)
@@ -592,6 +597,7 @@ def _rotate(
             rec
             for rec in rotated_recipients
             if server.canonicalize_sender_name(rec)[0] != seat_canon
+            and not server.FACADE_SEAT_RE.fullmatch(rec)
         ]
 
     key_id, _ = _validate_and_mint(

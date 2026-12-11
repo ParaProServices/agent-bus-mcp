@@ -1560,6 +1560,54 @@ def test_facade_requires_positive_finite_issued_at_floor(tmp_path: Path) -> None
         with pytest.raises(ValueError):
             auth_server.AuthKeyStore(reg, broadcast_inboxes=["fleet-primary"])
 
+    # Verify revoked legacy facade records with missing/zero issued_at still load
+    # as revoked history (never bricking startup or CLI list/revoke/rotate).
+    for rev_label, rev_mut in (
+        ("revoked-missing", lambda r: (r.pop("issued_at", None), r.__setitem__("revoked_at", 1.0))),
+        ("revoked-zero", lambda r: (r.__setitem__("issued_at", 0.0), r.__setitem__("revoked_at", 1.0))),
+    ):
+        rev_rec = dict(base_rec)
+        rev_mut(rev_rec)
+        rev_dir = _private_dir(tmp_path, f"reg-{rev_label}")
+        rev_reg = _make_registry(rev_dir, [rev_rec])
+        store_rev = auth_server.AuthKeyStore(rev_reg, broadcast_inboxes=["fleet-primary"])
+        assert len(store_rev._records) == 1
+        assert auth_admin.main(["--registry", str(rev_reg), "list"]) == 0
+
+    # Channel grant count stays well within SQLite variable limits on mint and load.
+    too_many_channels = [f"ch-{i}" for i in range(auth_server._FACADE_MAX_CHANNELS + 1)]
+    with pytest.raises(ValueError, match="allowed_channels cannot exceed"):
+        auth_server.mint_token(
+            seat="ext-too-many",
+            scope="facade",
+            allowed_channels=too_many_channels,
+        )
+    rec_many = dict(base_rec)
+    rec_many["allowed_channels"] = too_many_channels
+    reg_many = _make_registry(_private_dir(tmp_path, "reg-many-live"), [rec_many])
+    with pytest.raises(ValueError, match="allowed_channels cannot exceed"):
+        auth_server.AuthKeyStore(reg_many, broadcast_inboxes=["fleet-primary"])
+    rec_many_rev = dict(rec_many)
+    rec_many_rev["revoked_at"] = 1.0
+    reg_many_rev = _make_registry(_private_dir(tmp_path, "reg-many-rev"), [rec_many_rev])
+    assert (
+        len(
+            auth_server.AuthKeyStore(
+                reg_many_rev, broadcast_inboxes=["fleet-primary"]
+            )._records
+        )
+        == 1
+    )
+
+    # Facade keys cannot target another ext-* seat on mint_token or auth_admin mint.
+    with pytest.raises(ValueError, match="cannot target facade seat"):
+        auth_server.mint_token(
+            seat="ext-sender",
+            scope="facade",
+            allowed_channels=["partner-updates"],
+            allowed_recipients=["ext-peer"],
+        )
+
     # Defense-in-depth: _facade_visible_where fails closed on non-positive / non-finite issued_at.
     for bad_floor in (0.0, -1.0, float("nan"), float("inf")):
         synth = auth_server.Principal(
@@ -1588,15 +1636,15 @@ def test_facade_requires_positive_finite_issued_at_floor(tmp_path: Path) -> None
 
 
 def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # (a) Legacy facade key with self in allowed_recipients still loads and rotates cleanly
-    # while stripping self from the replacement key.
+    # (a) Legacy facade key with self or ext-* peer in allowed_recipients still loads and
+    # rotates cleanly while stripping both from the replacement key.
     _, legacy_rec, _ = auth_server.mint_token(
         seat="ext-legacy",
         scope="facade",
         allowed_channels=["partner-updates"],
         allowed_recipients=["seat-bridge"],
     )
-    legacy_rec["allowed_recipients"] = ["ext-legacy", "seat-bridge"]
+    legacy_rec["allowed_recipients"] = ["ext-legacy", "ext-other-peer", "seat-bridge"]
     reg_rot_dir = _private_dir(tmp_path, "rot-reg")
     reg_rot = reg_rot_dir / "auth_keys.json"
     auth_server.write_auth_keys_file(reg_rot, [legacy_rec])
@@ -1644,6 +1692,8 @@ def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         machine="fleet-primary",
         allowed_channels=["partner-updates"],
     )
+    # Inject a legacy ext-* peer into rec_ext so runtime send_task rejection is also proven.
+    rec_ext["allowed_recipients"] = ["ext-unreachable", "seat-bridge"]
     reg = _make_registry(tmp_path, [rec_ext, rec_plain, rec_bridge])
     db_path = tmp_path / "bus.db"
 
@@ -1769,11 +1819,78 @@ def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
                 "seat-bridge",
                 "channel:partner-updates",
                 "after-big",
-                "reached",
-                "channel:partner-updates",
+                "ordinary alert-thread body",
+                "security-alerts",
             ),
         )
         after_id = int(cur3.lastrowid)
+        # Seed a final-page row sized so full page with has_more=True is 1000 bytes
+        # and with has_more=False is 1001 bytes (proving poll measures actual has_more).
+        boundary_ts = round(time.time() + 0.3, 3)
+        boundary_id = after_id + 1
+        base_item = {
+            "id": boundary_id,
+            "ts": boundary_ts,
+            "from_agent": "seat-bridge",
+            "channel": "partner-updates",
+            "kind": "channel",
+            "subject": "exact-boundary",
+            "body": "",
+            "acked": False,
+        }
+        empty_true_len = len(
+            auth_server._mcp_json_bytes(
+                {
+                    "ok": True,
+                    "items": [base_item],
+                    "next_cursor": boundary_id,
+                    "has_more": True,
+                }
+            )
+        )
+        pad_len = 1000 - empty_true_len
+        assert pad_len > 0
+        boundary_body = "B" * pad_len
+        base_item["body"] = boundary_body
+        assert (
+            len(
+                auth_server._mcp_json_bytes(
+                    {
+                        "ok": True,
+                        "items": [base_item],
+                        "next_cursor": boundary_id,
+                        "has_more": True,
+                    }
+                )
+            )
+            == 1000
+        )
+        assert (
+            len(
+                auth_server._mcp_json_bytes(
+                    {
+                        "ok": True,
+                        "items": [base_item],
+                        "next_cursor": boundary_id,
+                        "has_more": False,
+                    }
+                )
+            )
+            == 1001
+        )
+        cur4 = c.execute(
+            "INSERT INTO messages(id,ts,from_agent,to_agent,subject,body,thread) VALUES(?,?,?,?,?,?,?)",
+            (
+                boundary_id,
+                boundary_ts,
+                "seat-bridge",
+                "channel:partner-updates",
+                "exact-boundary",
+                boundary_body,
+                "channel:partner-updates",
+            ),
+        )
+        assert int(cur4.lastrowid) == boundary_id
         c.commit()
 
     async def _run_enforce() -> None:
@@ -1813,12 +1930,45 @@ def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
                 )
                 assert _parse_tool_result(r_for) == {"ok": False, "error": "not_found"}
 
-                # 3. Poll advances across oversized_sender_id via from_agent_truncated stub
-                # and reaches after_id, never exceeding read_byte_budget (1000) and never
-                # returning any security-alert row.
+                # 2b. send_task rejects an ext-* facade recipient even if present on a legacy key.
+                r_ext_dst = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "send_task",
+                        "arguments": {"to_agent": "ext-unreachable", "task": "hello"},
+                    },
+                    token=tok_ext,
+                    req_id=13,
+                )
+                assert _parse_tool_result(r_ext_dst) == {
+                    "ok": False,
+                    "error": "forbidden_recipient",
+                }
+
+                # 2c. ack_items rejects a stringified array before FastMCP can coerce it.
+                r_str_ids = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "ack_items",
+                        "arguments": {"message_ids": f"[{after_id}]"},
+                    },
+                    token=tok_ext,
+                    req_id=14,
+                )
+                assert r_str_ids.status_code == 200
+                body_str_ids = r_str_ids.json()
+                assert body_str_ids.get("result", {}).get("isError") is True
+
+                # 3. Poll advances across oversized_sender_id via from_agent_truncated stub,
+                # delivers ordinary channel row with thread='security-alerts' (after_id),
+                # returns a <=1000 byte stub for the exact 1000/1001 final-page boundary row,
+                # and never returns any system:agent-bus-security row.
                 cursor = 0
                 seen_ids: list[int] = []
                 saw_truncated_sender = False
+                saw_boundary_stub = False
                 for step in range(10):
                     rp = await _rpc_call(
                         client,
@@ -1836,13 +1986,50 @@ def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
                         if it["id"] == oversized_sender_id:
                             assert it.get("from_agent_truncated") is True
                             saw_truncated_sender = True
+                        if it["id"] == boundary_id:
+                            assert it.get("body_truncated") is True
+                            assert dp["has_more"] is False
+                            assert dp["next_cursor"] == boundary_id
+                            saw_boundary_stub = True
                     cursor = dp["next_cursor"]
                     if not dp["has_more"]:
                         break
                 assert saw_truncated_sender is True
                 assert after_id in seen_ids
+                assert saw_boundary_stub is True
 
-                # 4. ack_items with 1 visible + 1 foreign ID commits receipt and forbidden audit
+                # 4a. Failing the forbidden_ack_item audit insert MUST roll back the receipt
+                # write in the same SQLite transaction (zero rows persisted in facade_receipts).
+                with sqlite3.connect(str(db_path)) as c_trig:
+                    c_trig.execute(
+                        "CREATE TRIGGER fail_forbidden_ack_audit "
+                        "BEFORE INSERT ON auth_audit "
+                        "WHEN NEW.auth_result = 'forbidden_ack_item' "
+                        "BEGIN SELECT RAISE(ABORT, 'simulated audit insert failure'); END"
+                    )
+                    c_trig.commit()
+                r_ack_fail = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "ack_items",
+                        "arguments": {"message_ids": [after_id, foreign_id]},
+                    },
+                    token=tok_ext,
+                    req_id=39,
+                )
+                assert r_ack_fail.status_code == 200
+                assert r_ack_fail.json().get("result", {}).get("isError") is True
+                with sqlite3.connect(str(db_path)) as c_trig:
+                    rc_count = c_trig.execute(
+                        "SELECT COUNT(*) FROM facade_receipts WHERE message_id=?",
+                        (after_id,),
+                    ).fetchone()[0]
+                    assert rc_count == 0
+                    c_trig.execute("DROP TRIGGER fail_forbidden_ack_audit")
+                    c_trig.commit()
+
+                # 4b. ack_items with 1 visible + 1 foreign ID commits receipt and forbidden audit
                 # atomically even when post-commit alarm emission raises.
                 orig_emit = inst.emit_audit_log
 

@@ -223,6 +223,7 @@ FACADE_ONLY_TOOLS = frozenset(
 _FACADE_MAX_BODY_BYTES = 16_384
 _FACADE_POLL_MAX_LIMIT = 50
 _FACADE_ACK_MAX_IDS = 100
+_FACADE_MAX_CHANNELS = 256
 
 _FACADE_TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "whoami": ToolAnnotations(
@@ -724,6 +725,18 @@ def mint_token(
             tools = sorted(ALL_SEAT_TOOLS)
     else:
         tools = sorted(set(allowed_tools))
+    channels_sorted = sorted(set(allowed_channels or ()))
+    recipients_sorted = sorted(set(allowed_recipients or ()))
+    if len(channels_sorted) > _FACADE_MAX_CHANNELS:
+        raise ValueError(
+            f"allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
+        )
+    if resolved_scope == "facade":
+        for rec in recipients_sorted:
+            if FACADE_SEAT_RE.fullmatch(rec):
+                raise ValueError(
+                    f"facade allowed_recipients cannot target facade seat {rec!r}"
+                )
     record: dict[str, Any] = {
         "key_id": kid,
         "secret_sha256": secret_hash,
@@ -738,8 +751,8 @@ def mint_token(
         "allowed_threads": (
             sorted(set(threads_list)) if threads_list is not None else None
         ),
-        "allowed_channels": sorted(set(allowed_channels or ())),
-        "allowed_recipients": sorted(set(allowed_recipients or ())),
+        "allowed_channels": channels_sorted,
+        "allowed_recipients": recipients_sorted,
         "issued_at": now,
         "expires_at": expires_at,
         "revoked_at": revoked_at,
@@ -1429,9 +1442,13 @@ class AuthKeyStore:
                     )
                 service_seats.add(seat_canon)
             elif scope == "facade":
-                if raw_issued_at is None or issued_at <= 0.0:
+                if not revoked and (raw_issued_at is None or issued_at <= 0.0):
                     raise ValueError(
                         f"facade key {kid!r} requires a positive finite issued_at timestamp"
+                    )
+                if not revoked and len(allowed_channels) > _FACADE_MAX_CHANNELS:
+                    raise ValueError(
+                        f"facade key {kid!r} allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
                     )
                 if principal_kind != "facade" or client_class != "facade":
                     raise ValueError(
@@ -2067,6 +2084,11 @@ class _ScopeFilteredFastMCP(FastMCP):
                 raise ToolError(
                     f"Unexpected argument(s) for {name}: {', '.join(extra_keys)}"
                 )
+            if name == "ack_items" and "message_ids" in args_dict:
+                if not isinstance(args_dict["message_ids"], list):
+                    raise ToolError(
+                        "ack_items 'message_ids' must be a JSON array of integers"
+                    )
         return await super().call_tool(name, args_dict)
 
 
@@ -3388,15 +3410,13 @@ class AuthenticatedBusInstance:
             clause = (
                 f"((m.to_agent IN ({placeholders}) "
                 f"OR (m.to_agent=? AND m.thread=?)) AND m.ts>=? "
-                f"AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security' "
-                f"AND COALESCE(m.thread, '') != 'security-alerts')"
+                f"AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security')"
             )
             params: list[Any] = [*channel_targets, p.seat, task_thread, p.issued_at]
         else:
             clause = (
                 "((m.to_agent=? AND m.thread=?) AND m.ts>=? "
-                "AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security' "
-                "AND COALESCE(m.thread, '') != 'security-alerts')"
+                "AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security')"
             )
             params = [p.seat, task_thread, p.issued_at]
         return clause, params
@@ -5893,6 +5913,7 @@ class AuthenticatedBusInstance:
             if (
                 to_agent not in p.allowed_recipients
                 or to_agent == p.seat
+                or FACADE_SEAT_RE.fullmatch(to_agent)
                 or to_agent.startswith("channel:")
                 or to_agent in inst.broadcast_inboxes
                 or to_agent in inst._reserved_senders()
