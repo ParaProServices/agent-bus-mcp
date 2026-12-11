@@ -72,8 +72,9 @@ the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
   `shadow` instead (still with no active key) also accepts requests without a valid bearer token,
   but records audit entries that `off` does not (`resolve_effective_auth_mode()` in
   `auth_server.py`). Both modes still apply the undeclared-tunnel tripwire in `auth_server.py`: a
-  non-loopback peer or any proxy forwarding header gets `403`, and a non-loopback, missing or
-  duplicate `Host` gets `421`. This, and the
+  non-loopback peer or any header in `PROXY_FORWARDING_HEADERS` gets `403` (a fixed list: an
+  unlisted header such as `X-Forwarded-Prefix` passes), and a non-loopback, missing or duplicate
+  `Host` gets `421`. This, and the
   loopback-only override below, are the only cases where the shipped harness templates work
   without credentials.
 - **At least one active key:** the bus starts in `enforce` mode by default, and a request without
