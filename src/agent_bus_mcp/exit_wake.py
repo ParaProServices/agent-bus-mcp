@@ -436,6 +436,10 @@ def _lines(data: bytes) -> list[str]:
     return data.decode("utf-8", "replace").splitlines()
 
 
+def _wakes(lines: list[str], pat: re.Pattern[str], benign: re.Pattern[str] | None) -> list[str]:
+    return [ln for ln in lines if pat.search(ln) and not (benign and benign.search(ln))]
+
+
 def step(
     log: str,
     cursor: Cursor | None,
@@ -459,7 +463,6 @@ def _step(
     cursor: Cursor | None,
     pat: re.Pattern[str],
     benign: re.Pattern[str] | None = _BENIGN,
-    retry: bool = True,
 ) -> tuple[list[str], Cursor, str | None]:
     cur = _snap(log)
     if cur is None:
@@ -480,11 +483,18 @@ def _step(
         rot = _snap(log + ".1")
         if rot is not None and rot.holds(cur.cursor(len(cur.data))):
             # The writer rotated between the two snapshots, so both slots show the SAME
-            # generation. Draining both would print its lines twice. Snapshot again with the
-            # original cursor; if the race repeats, decide nothing and let the next poll retry.
-            if retry:
-                return _step(log, cursor, pat, benign, retry=False)
-            return [], cursor, "rotation-race:retry-next-poll"
+            # generation. The cursor's file is in neither slot (a rotation overwrote it in .1), so
+            # its remainder is LOST, as in the double-rotation case below. The generation is wholly
+            # unseen and now closed, so it is drained once, from the copy already read, and the
+            # cursor moves to its end (draining both slots would print it twice). Looking at the
+            # paths again instead could find it overwritten in turn, dropping lines this poll had
+            # already read. The next poll finds it in .1 holding the cursor and drains the new log
+            # from 0.
+            return (
+                _wakes(_lines(rot.data), pat, benign),
+                rot.cursor(len(rot.data)),
+                "resync:double-rotation:cursor-tail-lost",
+            )
         if rot is not None and rot.holds(cursor):
  # A rotated file is closed: a trailing partial line will never complete, so take
  # it too.
@@ -504,11 +514,7 @@ def _step(
             return [], cur.cursor(len(cur.data)), "resync:lost-cursor"
     new, off = _complete(cur.data, start)
     lines += new
-    return (
-        [ln for ln in lines if pat.search(ln) and not (benign and benign.search(ln))],
-        cur.cursor(off),
-        note,
-    )
+    return _wakes(lines, pat, benign), cur.cursor(off), note
 
 
 # ---------------------------------------------------------------- heartbeat (--seat)

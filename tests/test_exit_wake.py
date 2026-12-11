@@ -253,15 +253,16 @@ _PAT = re.compile("WAKE")
 
 
 def test_rotation_race_same_generation_is_drained_once(monkeypatch):
-    """The log rotates between the two snapshots, so both slots show generation B."""
+    """The log rotates between the two snapshots, so both slots show generation B. B is
+    drained once from the copy already read, without looking again, and the cursor moves
+    to B's end; the next poll drains the new log (the multi-poll tests below)."""
     b = ew._Snap(222, b"WAKE line-from-B\n")
-    c = ew._Snap(333, b"WAKE line-from-C\n")
-    calls = _fake_snaps(monkeypatch, [b, b, c, b])
+    calls = _fake_snaps(monkeypatch, [b, b])
     lines, cur, note = ew._step("log", ew.Cursor(111, 5, None), _PAT, None)
-    assert lines == ["WAKE line-from-B", "WAKE line-from-C"]
+    assert lines == ["WAKE line-from-B"]
     assert note == "resync:double-rotation:cursor-tail-lost"
-    assert cur == c.cursor(len(c.data))
-    assert calls == ["log", "log.1", "log", "log.1"]
+    assert cur == b.cursor(len(b.data))
+    assert calls == ["log", "log.1"]
 
 
 def test_distinct_generations_still_drain_oldest_first(monkeypatch):
@@ -273,15 +274,61 @@ def test_distinct_generations_still_drain_oldest_first(monkeypatch):
     assert note == "resync:double-rotation:cursor-tail-lost"
 
 
-def test_rotation_race_that_persists_decides_nothing(monkeypatch):
-    b = ew._Snap(222, b"WAKE line-from-B\n")
-    c = ew._Snap(333, b"WAKE line-from-C\n")
-    _fake_snaps(monkeypatch, [b, b, c, c])
-    original = ew.Cursor(111, 5, None)
-    lines, cur, note = ew._step("log", original, _PAT, None)
-    assert lines == []
-    assert cur == original
-    assert note is not None and note.startswith("rotation-race")
+class _RotatingLog:
+    """The log and its ``.1`` slot as the waiter's snapshots see them, with a writer that
+    rotates (``os.replace(log, log + ".1")``, then a fresh log) right after the waiter's
+    n-th snapshot of the log slot, for each n in ``rotate_after``."""
+
+    def __init__(self, log, rotated, upcoming, rotate_after) -> None:
+        self.slots = {"log": log, "log.1": rotated}
+        self.upcoming = list(upcoming)
+        self.rotate_after = set(rotate_after)
+        self.log_reads = 0
+
+    def snap(self, path):
+        seen = self.slots.get(path)
+        if path == "log":
+            self.log_reads += 1
+            if self.log_reads in self.rotate_after:
+                self.slots["log.1"] = self.slots["log"]  # overwrites the older generation
+                self.slots["log"] = self.upcoming.pop(0)
+        return seen
+
+
+def _gen(ino: int, name: str) -> ew._Snap:
+    return ew._Snap(ino, f"WAKE line-from-{name}\n".encode())
+
+
+def _poll(monkeypatch, fs: _RotatingLog, cursor, polls: int = 4):
+    """Run ``polls`` consecutive steps, each resuming from the cursor the last returned."""
+    monkeypatch.setattr(ew, "_snap", fs.snap)
+    delivered = []
+    for _ in range(polls):
+        lines, cursor, _ = ew._step("log", cursor, _PAT, None)
+        delivered += lines
+    return delivered, cursor
+
+
+def test_repeated_rotation_race_delivers_the_generation_it_read(monkeypatch):
+    """The writer rotates right after each of the waiter's first two looks at the log. B is
+    read on the first look; by the next poll B has been overwritten in ``.1``. Every
+    generation newer than the cursor's must still be delivered, each exactly once."""
+    a = ew._Snap(111, b"seen\n")
+    b, c, d = _gen(222, "B"), _gen(333, "C"), _gen(444, "D")
+    fs = _RotatingLog(log=b, rotated=a, upcoming=[c, d], rotate_after={1, 2})
+    delivered, cursor = _poll(monkeypatch, fs, a.cursor(len(a.data)))
+    assert delivered == ["WAKE line-from-B", "WAKE line-from-C", "WAKE line-from-D"]
+    assert cursor == d.cursor(len(d.data))
+
+
+def test_single_rotation_race_delivers_each_generation_once(monkeypatch):
+    """Control: one rotation between the two snapshots. Nothing is lost or repeated."""
+    a = ew._Snap(111, b"seen\n")
+    b, c = _gen(222, "B"), _gen(333, "C")
+    fs = _RotatingLog(log=b, rotated=a, upcoming=[c], rotate_after={1})
+    delivered, cursor = _poll(monkeypatch, fs, a.cursor(len(a.data)))
+    assert delivered == ["WAKE line-from-B", "WAKE line-from-C"]
+    assert cursor == c.cursor(len(c.data))
 
 
 class _FakeTime:
