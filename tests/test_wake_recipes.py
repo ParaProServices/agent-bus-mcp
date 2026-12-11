@@ -98,7 +98,11 @@ def test_opencode_powershell_recipe_follows_the_loop_rule() -> None:
     assert "[Math]::Min(60, $stall * 10)" in block
     assert "[buswake] harness turn failed 3 times -- stopping" in block
     assert '$wakeText = $out -join "`n"' in block
-    assert "-and $wakeText -ceq $prev) {" in block
+    assert (
+        "-and $null -ne $prev -and "
+        "[string]::Equals($wakeText, $prev, [StringComparison]::Ordinal)) {"
+    ) in block
+    assert "-ceq" not in block
     assert "if ($rc -eq 0) { $prev = $wakeText }" in block
     assert '"$out" -eq' not in block
     assert "&&" not in block
@@ -242,6 +246,35 @@ def test_powershell_recipe_runs_a_turn_for_a_different_marked_wake(shell, outs, 
     )
     assert ran == 2, proc.stdout + proc.stderr
     assert elapsed < 9.5, elapsed
+
+
+@pytestmark_shells
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize(
+    ("setup", "expected"),
+    [
+        ("$wakeText = 'a' + [char]0x00AD + 'b'; $prev = 'ab'", "DIFF"),
+        ("$wakeText = 'ab'; $prev = 'AB'", "DIFF"),
+        ("$wakeText = ''; $prev = $null", "DIFF"),
+        ('$wakeText = "a`nb"; $prev = "a`nb"', "SAME"),
+    ],
+    ids=["soft-hyphen", "case", "first-wake-empty", "identical"],
+)
+def test_powershell_replay_comparison_is_ordinal(shell, setup, expected, tmp_path) -> None:
+    # The replay check, cut from the recipe and evaluated on its own. A linguistic
+    # comparison (-ceq) calls a wake that differs only by a soft hyphen a replay.
+    block = _powershell_block(_readme("opencode"))
+    match = re.search(r"-SimpleMatch '[^']*' \$err\) -and (.+)\) \{\n", block)
+    assert match, "replay condition not found"
+    script = tmp_path / "cmp.ps1"
+    script.write_text(
+        f"{setup}\nif ({match.group(1)}) {{ 'SAME' }} else {{ 'DIFF' }}\n", encoding="ascii"
+    )
+    argv = [shutil.which(shell) or shell, "-NoProfile", "-NonInteractive"]
+    if sys.platform == "win32":
+        argv += ["-ExecutionPolicy", "Bypass"]
+    proc = subprocess.run([*argv, "-File", str(script)], capture_output=True, text=True, timeout=60)
+    assert proc.stdout.strip() == expected, proc.stdout + proc.stderr
 
 
 @pytestmark_shells
