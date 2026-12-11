@@ -367,6 +367,9 @@ def _build_allowed_hosts(
         except ValueError:
             ip = None
         if ip is not None:
+            raw_literal = f"[{raw}]" if ip.version == 6 else raw
+            hosts.append(f"{raw_literal}:{port}")
+            hosts.append(raw_literal)
             host_literal = f"[{ip}]" if ip.version == 6 else str(ip)
             hosts.append(f"{host_literal}:{port}")
             hosts.append(host_literal)

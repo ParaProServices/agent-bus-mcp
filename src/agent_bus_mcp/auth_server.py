@@ -1502,7 +1502,9 @@ class _AnonymousRejectionTracker:
         self._last_flush = time.monotonic()
         self._flush_timer: threading.Timer | None = None
         self._closed = False
+        self._inflight_flushes = 0
         self._lock = threading.Lock()
+        self._flush_done = threading.Condition(self._lock)
 
     def _arm_timer_locked(self) -> None:
         if self._closed or self._flush_timer is not None or self._total_since_flush <= 0:
@@ -1512,11 +1514,21 @@ class _AnonymousRejectionTracker:
         self._flush_timer = timer
         timer.start()
 
-    def _cancel_timer_locked(self) -> None:
+    def _cancel_timer_locked(self) -> threading.Timer | None:
         timer = self._flush_timer
         self._flush_timer = None
         if timer is not None:
             timer.cancel()
+        return timer
+
+    def _emit_payload(self, payload: dict[str, Any]) -> None:
+        try:
+            self._audit_logger.log_alarm(payload)
+        finally:
+            with self._lock:
+                self._inflight_flushes -= 1
+                if self._inflight_flushes <= 0:
+                    self._flush_done.notify_all()
 
     def _timer_flush(self) -> None:
         self.flush()
@@ -1542,10 +1554,12 @@ class _AnonymousRejectionTracker:
             ):
                 self._cancel_timer_locked()
                 flush_payload = self._drain_locked(now)
+                if flush_payload is not None:
+                    self._inflight_flushes += 1
             else:
                 self._arm_timer_locked()
         if flush_payload is not None:
-            self._audit_logger.log_alarm(flush_payload)
+            self._emit_payload(flush_payload)
 
     def _drain_locked(self, now_mono: float) -> dict[str, Any] | None:
         if not self._counts:
@@ -1572,17 +1586,27 @@ class _AnonymousRejectionTracker:
         with self._lock:
             self._cancel_timer_locked()
             payload = self._drain_locked(time.monotonic())
+            if payload is not None:
+                self._inflight_flushes += 1
         if payload is not None:
-            self._audit_logger.log_alarm(payload)
+            self._emit_payload(payload)
         return payload
 
     def close(self) -> dict[str, Any] | None:
         with self._lock:
             self._closed = True
-            self._cancel_timer_locked()
+            timer = self._cancel_timer_locked()
             payload = self._drain_locked(time.monotonic())
+            if payload is not None:
+                self._inflight_flushes += 1
         if payload is not None:
-            self._audit_logger.log_alarm(payload)
+            self._emit_payload(payload)
+        with self._lock:
+            self._flush_done.wait_for(
+                lambda: self._inflight_flushes <= 0, timeout=2.0
+            )
+        if timer is not None and timer is not threading.current_thread():
+            timer.join(timeout=2.0)
         return payload
 
 
@@ -1630,6 +1654,8 @@ class BusAuthMiddleware:
         )
         self._tripwire_last_flush = time.monotonic()
         self._tripwire_alarm_lock = threading.Lock()
+        self._tripwire_flush_done = threading.Condition(self._tripwire_alarm_lock)
+        self._tripwire_inflight_flushes = 0
         self._tripwire_alarm_buckets: dict[tuple[str, str], _TokenBucket] = {}
         self._tripwire_alarm_suppressed: dict[tuple[str, str], int] = {}
         self._tripwire_overflow_peers: set[str] = set()
@@ -1650,11 +1676,21 @@ class BusAuthMiddleware:
         self._tripwire_flush_timer = timer
         timer.start()
 
-    def _cancel_tripwire_timer_locked(self) -> None:
+    def _cancel_tripwire_timer_locked(self) -> threading.Timer | None:
         timer = self._tripwire_flush_timer
         self._tripwire_flush_timer = None
         if timer is not None:
             timer.cancel()
+        return timer
+
+    def _emit_tripwire_flush_payload(self, payload: dict[str, Any]) -> None:
+        try:
+            self.instance.audit_logger.log_alarm(payload)
+        finally:
+            with self._tripwire_alarm_lock:
+                self._tripwire_inflight_flushes -= 1
+                if self._tripwire_inflight_flushes <= 0:
+                    self._tripwire_flush_done.notify_all()
 
     def _timer_flush_tripwire_alarms(self) -> None:
         self.flush_tripwire_alarms()
@@ -1697,18 +1733,28 @@ class BusAuthMiddleware:
         with self._tripwire_alarm_lock:
             self._cancel_tripwire_timer_locked()
             payload = self._drain_suppressed_tripwire_locked(time.monotonic())
+            if payload is not None:
+                self._tripwire_inflight_flushes += 1
         if payload is not None:
-            self.instance.audit_logger.log_alarm(payload)
+            self._emit_tripwire_flush_payload(payload)
         return payload
 
     def close(self) -> dict[str, Any] | None:
-        """Stop any pending flush timer and synchronously flush suppressed tripwire counts."""
+        """Stop any pending flush timer, wait for in-flight flushes, and drain suppressed counts."""
         with self._tripwire_alarm_lock:
             self._tripwire_closed = True
-            self._cancel_tripwire_timer_locked()
+            timer = self._cancel_tripwire_timer_locked()
             payload = self._drain_suppressed_tripwire_locked(time.monotonic())
+            if payload is not None:
+                self._tripwire_inflight_flushes += 1
         if payload is not None:
-            self.instance.audit_logger.log_alarm(payload)
+            self._emit_tripwire_flush_payload(payload)
+        with self._tripwire_alarm_lock:
+            self._tripwire_flush_done.wait_for(
+                lambda: self._tripwire_inflight_flushes <= 0, timeout=2.0
+            )
+        if timer is not None and timer is not threading.current_thread():
+            timer.join(timeout=2.0)
         return payload
 
     def _emit_tripwire_alarm(self, record: dict[str, Any]) -> bool:
@@ -1759,6 +1805,8 @@ class BusAuthMiddleware:
                 if (now_mono - self._tripwire_last_flush) >= self._tripwire_flush_interval:
                     self._cancel_tripwire_timer_locked()
                     flush_payload = self._drain_suppressed_tripwire_locked(now_mono)
+                    if flush_payload is not None:
+                        self._tripwire_inflight_flushes += 1
                 else:
                     self._arm_tripwire_timer_locked()
                 allowed = False
@@ -1774,7 +1822,7 @@ class BusAuthMiddleware:
                     if not self._tripwire_alarm_suppressed:
                         self._cancel_tripwire_timer_locked()
         if flush_payload is not None:
-            self.instance.audit_logger.log_alarm(flush_payload)
+            self._emit_tripwire_flush_payload(flush_payload)
         if not allowed:
             return False
         payload = dict(record)

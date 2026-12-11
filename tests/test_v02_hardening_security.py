@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -648,3 +649,89 @@ def test_i9_complete_message_preserves_anonymous_ack_provenance(
             inst_shadow.close()
     finally:
         inst.close()
+
+
+def test_close_waits_for_inflight_timer_flush_before_closing_audit_logger(
+    tmp_path: Path,
+) -> None:
+    """close() must wait for an already-running flush timer to finish log_alarm() before closing."""
+    key_dir = _private_dir(tmp_path, "keys_inflight")
+    log_dir = _private_dir(tmp_path, "logs_inflight")
+    reg_path = key_dir / "auth_keys.json"
+    _tok, rec, _ = auth_server.mint_token(seat="seat-a")
+    _write_private_registry(reg_path, [rec])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "inflight.db",
+        auth_keys_path=reg_path,
+        mode="enforce",
+        log_dir=log_dir,
+        port=18858,
+    )
+    inst.anon_rejections._flush_interval = 0.05
+    inst.middleware._tripwire_flush_interval = 0.05
+
+    orig_log_alarm = inst.audit_logger.log_alarm
+    entered_anon = threading.Event()
+    entered_tw = threading.Event()
+    release_flush = threading.Event()
+
+    def _slow_log_alarm(record: dict[str, Any]) -> None:
+        ev = record.get("event")
+        if ev == "anonymous_auth_rejections_summary":
+            entered_anon.set()
+            release_flush.wait(timeout=2.0)
+        elif ev == "tripwire_alarms_suppressed_summary":
+            entered_tw.set()
+            release_flush.wait(timeout=2.0)
+        orig_log_alarm(record)
+
+    inst.audit_logger.log_alarm = _slow_log_alarm  # type: ignore[method-assign]
+
+    # Trigger both timers: 1 anon rejection + 6 tripwire alarms (5 burst + 1 suppressed)
+    inst.anon_rejections.record(auth_result="missing_auth", peer_ip="127.0.0.1")
+    for _ in range(6):
+        inst.middleware._emit_tripwire_alarm(
+            {"event": "spoofed_proxy_header_ignored", "peer_ip": "127.0.0.1"}
+        )
+
+    assert entered_anon.wait(timeout=1.5), "anon flush timer did not fire"
+    assert entered_tw.wait(timeout=1.5), "tripwire flush timer did not fire"
+
+    close_done = threading.Event()
+
+    def _do_close() -> None:
+        inst.close()
+        close_done.set()
+
+    closer = threading.Thread(target=_do_close, daemon=True)
+    closer.start()
+    # close() must still be waiting while the in-flight log_alarm calls are paused.
+    assert not close_done.wait(timeout=0.15)
+    release_flush.set()
+    closer.join(timeout=2.0)
+    assert close_done.is_set()
+
+    # Both summaries must have landed in auth-alarms.jsonl before audit_logger closed.
+    alarms = [
+        json.loads(line)
+        for line in (log_dir / "auth-alarms.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    events = [a.get("event") for a in alarms]
+    assert "anonymous_auth_rejections_summary" in events
+    assert "tripwire_alarms_suppressed_summary" in events
+
+
+def test_m9_preserves_configured_ipv6_spelling_in_host_allowlist() -> None:
+    """_build_allowed_hosts preserves validated input IPv6 spelling alongside normalized forms."""
+    hosts_mapped = server._build_allowed_hosts(port=18859, bind_host="::ffff:127.0.0.2")
+    assert "[::ffff:127.0.0.2]:18859" in hosts_mapped
+    assert "[::ffff:127.0.0.2]" in hosts_mapped
+    assert "127.0.0.2:18859" in hosts_mapped
+
+    hosts_uncomp = server._build_allowed_hosts(
+        port=18859, bind_host="0:0:0:0:0:0:0:1"
+    )
+    assert "[0:0:0:0:0:0:0:1]:18859" in hosts_uncomp
+    assert "[::1]:18859" in hosts_uncomp
