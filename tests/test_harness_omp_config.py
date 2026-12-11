@@ -7,8 +7,11 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 
+from agent_bus_mcp._credentials import credential_shape
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "docs" / "harnesses" / "omp" / "mcp.json"
+KEYED_CONFIG_PATH = REPO_ROOT / "docs" / "harnesses" / "omp" / "mcp.keyed.json"
 README_PATH = REPO_ROOT / "docs" / "harnesses" / "omp" / "README.md"
 
 
@@ -22,9 +25,22 @@ def test_omp_config_template_is_valid_loopback_mcp() -> None:
     assert parsed.hostname in {"127.0.0.1", "localhost"}
     assert parsed.path == "/mcp"
     assert "headers" not in server
+    assert credential_shape(CONFIG_PATH.read_text(encoding="utf-8")) is None
 
 
-def test_omp_readme_documents_roundtrip_and_v01_scope() -> None:
+def test_omp_keyed_template_reads_the_token_from_the_environment() -> None:
+    """The keyed template sends the bearer token by reference, never as a literal."""
+    text = KEYED_CONFIG_PATH.read_text(encoding="utf-8")
+    data = json.loads(text)
+    server = data["mcpServers"]["agent-bus"]
+    default = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    assert server["url"] == default["mcpServers"]["agent-bus"]["url"]
+    assert server["headers"] == {"Authorization": "Bearer ${BUS_BEARER_TOKEN}"}
+    assert credential_shape(text) is None
+    assert "agentbus_" not in text
+
+
+def test_omp_readme_documents_roundtrip_and_auth_scope() -> None:
     text = README_PATH.read_text(encoding="utf-8")
     for token in (
         "send_message",
@@ -33,16 +49,24 @@ def test_omp_readme_documents_roundtrip_and_v01_scope() -> None:
         "agent-bus-exit-wake",
         "mcp__agent_bus_send_message",
         "127.0.0.1",
-        "v0.1",
+        "Authentication scope",
+        "401",
+        "agent-bus-admin --registry",
+        "mcp.keyed.json",
+        "BUS_BEARER_TOKEN",
     ):
         assert token in text
+    assert "without bearer authentication" not in text
+    assert "v0.1" not in text
 
 
 def test_omp_readme_handles_exit_wake_return_codes() -> None:
     text = README_PATH.read_text(encoding="utf-8")
     assert "rc=$?" in text
-    assert '"$rc" -ne 2' in text and '"$rc" -ne 3' in text
-    assert "exit_wake.py:77-80" in text
+    assert "while :; do" in text
+    assert 'if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then\n    break' in text
+    assert "done\n```" in text
+    assert "src/agent_bus_mcp/exit_wake.py" in text
     assert "4 h" in text
     assert "mean stop without relaunching" not in text
     assert "without billing idle polling turns" not in text

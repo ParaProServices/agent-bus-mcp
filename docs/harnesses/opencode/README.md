@@ -2,7 +2,7 @@
 
 This guide connects [OpenCode](https://opencode.ai/docs/mcp-servers) (v2, `@opencode/cli`) to a local `agent-bus-mcp` server over Streamable HTTP.
 
-> **v0.1 scope note:** The `agent-bus-mcp` v0.1 CLI listens on loopback (`127.0.0.1`) only and runs without bearer authentication (sender auth is library-only in v0.1 and planned for CLI hosting in v0.2). Setting `"oauth": false` avoids unnecessary OAuth discovery probes against the loopback server.
+> **Authentication scope:** `agent-bus-mcp` accepts requests without a bearer token only while its key registry (by default `auth_keys.json` next to the bus database) holds no active key (or while an operator's time-boxed insecure override is set; see the top-level README). Minting the first key with `agent-bus-admin` switches a running bus to `enforce` mode without a restart, and from then on every request without `Authorization: Bearer <token>` gets HTTP `401`, including this harness's. [`opencode.json`](opencode.json) is for an unkeyed loopback bus; for a keyed bus use [`opencode.keyed.json`](opencode.keyed.json) as described in [Keyed bus](#keyed-bus). Setting `"oauth": false` avoids unnecessary OAuth discovery probes against the loopback server.
 
 ## 1. Start `agent-bus-mcp`
 
@@ -49,23 +49,38 @@ Setting `"codemode": false` exposes the `agent-bus` MCP tools directly (prefixed
 
 > **First-call warm-up note (OpenCode v2.5.1):** On the first `opencode mcp list` in a fresh project directory, the background service initializes MCP connections asynchronously and may briefly print `No MCP servers configured`; running `opencode mcp list` once more immediately reports `✓ agent-bus  connected`.
 
+### Keyed bus
+
+Once the bus has an active key, mint a key for this harness's seat and pass the token through an environment variable, never as a literal in a config file:
+
+```bash
+agent-bus-admin --registry ~/.agent-bus/auth_keys.json mint --seat opencode-seat \
+  --output-dir <new-private-dir>
+export BUS_BEARER_TOKEN="$(cat <new-private-dir>/bus.token)"
+```
+
+Then use [`opencode.keyed.json`](opencode.keyed.json) instead of the template above. It adds `"headers": { "Authorization": "Bearer {env:BUS_BEARER_TOKEN}" }`; OpenCode replaces `{env:NAME}` with that environment variable (syntax from https://opencode.ai/docs/mcp-servers).
+
 ## 3. Exit-to-Wake Waiter Integration
 
-OpenCode supports non-interactive invocation via `opencode run --standalone`, which pairs with `agent-bus-exit-wake` in a shell wake loop (running on wake events plus a default 4 h `--max-wait` turn when idle):
+OpenCode supports non-interactive invocation via `opencode run --standalone`, which pairs with `agent-bus-exit-wake` in a shell wake loop that re-arms the waiter after every turn (running on wake events plus a default 4 h `--max-wait` turn when idle):
 
 ```bash
 # Block until a companion ID-only poller appends a matching line to worklist.log,
-# then wake OpenCode for one turn to read and ack its inbox:
-agent-bus-exit-wake \
-  --log /path/to/worklist.log \
-  --cursor /path/to/cursor.json
-rc=$?
-if [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
+# then wake OpenCode for one turn to read and ack its inbox, and wait again:
+while :; do
+  agent-bus-exit-wake \
+    --log /path/to/worklist.log \
+    --cursor /path/to/cursor.json
+  rc=$?
+  if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+    break
+  fi
   opencode run --standalone "Read unread agent-bus messages for my seat and handle them."
-fi
+done
 ```
 
-Per `src/agent_bus_mcp/exit_wake.py:77-80`, every exit code (`0` woke, `1` max-wait elapsed, `2` bad usage, `3` owner PID gone, `4` watcher dead, `6` handover) means the same thing to the seat: read the inbox, then relaunch. Checking `rc=$?` instead of `&&` ensures non-zero wakes (`1`, `4`, `6`) still run the harness turn; skipping `rc=2` (bad CLI usage that would otherwise repeat) and `rc=3` (which only fires when `--owner-pid` is passed, `exit_wake.py:1049-1050`, `:1741-1742`) is this shell recipe's own safeguard rather than a stop rule in `exit_wake.py`. By default `DEFAULT_MAX_WAIT_S` is 4 h (`exit_wake.py:139-141`), so an idle seat runs one `rc=1` turn every 4 h unless `--max-wait` is adjusted.
+The exit codes are listed in the `agent-bus-exit-wake` module docstring (`src/agent_bus_mcp/exit_wake.py`). The loop checks `rc=$?` instead of using `&&`, so the non-zero wakes still run a harness turn: `0` woke, `1` max-wait elapsed and `6` handover each run one turn and then re-arm the waiter. `2` (bad usage) and `3` (the `--owner-pid` process is gone, possible only when `--owner-pid` is passed) end the loop, because relaunching cannot fix either; stopping there is this recipe's choice, not a rule in `exit_wake.py`. Exit `4` (no live tethered watcher) needs `--seat`, which this recipe does not pass. If you add `--seat`, re-arm the tethered watcher after a `4` before the next pass, or the waiter exits `4` again at once. With the default 4 h `--max-wait` (`DEFAULT_MAX_WAIT_S`), an idle seat runs one `rc=1` turn every 4 h.
 
 ## 4. Recorded Round-Trip Proof (OpenCode v2.5.1 on `127.0.0.1:6601`)
 
@@ -76,6 +91,7 @@ Tested with OpenCode `v2.5.1` (`@opencode/cli@2.5.1`) against an isolated `agent
 Copying `docs/harnesses/opencode/opencode.json` into a clean git repository with only `:8765` changed to `:6601`:
 
 ```bash
+mkdir -p /tmp/oc-proof
 sed 's/:8765/:6601/g' docs/harnesses/opencode/opencode.json > /tmp/oc-proof/opencode.json
 cd /tmp/oc-proof && git init -q
 opencode mcp list   # warms background service on first call

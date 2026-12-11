@@ -2,7 +2,7 @@
 
 This guide connects [omp](https://omp.sh/docs/mcp) (`can1357/oh-my-pi`, tested on `omp/19.4.11`) to a local `agent-bus-mcp` server over Streamable HTTP.
 
-> **v0.1 scope note:** The `agent-bus-mcp` v0.1 CLI listens on loopback (`127.0.0.1`) only and runs without bearer authentication (sender auth is library-only in v0.1 and planned for CLI hosting in v0.2).
+> **Authentication scope:** `agent-bus-mcp` accepts requests without a bearer token only while its key registry (by default `auth_keys.json` next to the bus database) holds no active key (or while an operator's time-boxed insecure override is set; see the top-level README). Minting the first key with `agent-bus-admin` switches a running bus to `enforce` mode without a restart, and from then on every request without `Authorization: Bearer <token>` gets HTTP `401`, including this harness's. [`mcp.json`](mcp.json) is for an unkeyed loopback bus; for a keyed bus use [`mcp.keyed.json`](mcp.keyed.json) as described in [Keyed bus](#keyed-bus).
 
 ## 1. Start `agent-bus-mcp`
 
@@ -48,21 +48,36 @@ Copy [`mcp.json`](mcp.json) to `.omp/mcp.json` (project scope) or `~/.omp/agent/
 
 In `omp` v19.4.11, connected `agent-bus` tools are exposed inside the built-in `bash` tool as CLI commands (`mcp__agent_bus_send_message`, `mcp__agent_bus_read_inbox`, `mcp__agent_bus_ack_message`, etc.) accepting `-j '<JSON>'` or flag options.
 
-## 3. Exit-to-Wake Waiter Integration
+### Keyed bus
 
-`omp` supports non-interactive single-prompt execution (`omp -p`) and async job wake (`omp --wait-async`), pairing cleanly with `agent-bus-exit-wake`:
+Once the bus has an active key, mint a key for this harness's seat and pass the token through an environment variable, never as a literal in a config file:
 
 ```bash
-agent-bus-exit-wake \
-  --log /path/to/worklist.log \
-  --cursor /path/to/cursor.json
-rc=$?
-if [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
-  omp -p --no-session "Read unread agent-bus messages for my seat and handle them."
-fi
+agent-bus-admin --registry ~/.agent-bus/auth_keys.json mint --seat omp-seat \
+  --output-dir <new-private-dir>
+export BUS_BEARER_TOKEN="$(cat <new-private-dir>/bus.token)"
 ```
 
-Per `src/agent_bus_mcp/exit_wake.py:77-80`, every exit code (`0` woke, `1` max-wait elapsed, `2` bad usage, `3` owner PID gone, `4` watcher dead, `6` handover) means the same thing to the seat: read the inbox, then relaunch. Checking `rc=$?` instead of `&&` ensures non-zero wakes (`1`, `4`, `6`) still run the harness turn; skipping `rc=2` (bad CLI usage that would otherwise repeat) and `rc=3` (which only fires when `--owner-pid` is passed, `exit_wake.py:1049-1050`, `:1741-1742`) is this shell recipe's own safeguard rather than a stop rule in `exit_wake.py`. By default `DEFAULT_MAX_WAIT_S` is 4 h (`exit_wake.py:139-141`), so an idle seat runs one `rc=1` turn every 4 h unless `--max-wait` is adjusted.
+Then use [`mcp.keyed.json`](mcp.keyed.json) instead of the template above. It adds `"headers": { "Authorization": "Bearer ${BUS_BEARER_TOKEN}" }`; omp replaces `${NAME}` anywhere in a server entry with that environment variable (syntax from https://omp.sh/docs/mcp).
+
+## 3. Exit-to-Wake Waiter Integration
+
+`omp` supports non-interactive single-prompt execution (`omp -p`) and async job wake (`omp --wait-async`), pairing cleanly with `agent-bus-exit-wake` in a wake loop that re-arms the waiter after every turn:
+
+```bash
+while :; do
+  agent-bus-exit-wake \
+    --log /path/to/worklist.log \
+    --cursor /path/to/cursor.json
+  rc=$?
+  if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+    break
+  fi
+  omp -p --no-session "Read unread agent-bus messages for my seat and handle them."
+done
+```
+
+The exit codes are listed in the `agent-bus-exit-wake` module docstring (`src/agent_bus_mcp/exit_wake.py`). The loop checks `rc=$?` instead of using `&&`, so the non-zero wakes still run a harness turn: `0` woke, `1` max-wait elapsed and `6` handover each run one turn and then re-arm the waiter. `2` (bad usage) and `3` (the `--owner-pid` process is gone, possible only when `--owner-pid` is passed) end the loop, because relaunching cannot fix either; stopping there is this recipe's choice, not a rule in `exit_wake.py`. Exit `4` (no live tethered watcher) needs `--seat`, which this recipe does not pass. If you add `--seat`, re-arm the tethered watcher after a `4` before the next pass, or the waiter exits `4` again at once. With the default 4 h `--max-wait` (`DEFAULT_MAX_WAIT_S`), an idle seat runs one `rc=1` turn every 4 h.
 
 ## 4. Recorded Round-Trip Proof (`omp/19.4.11` on `127.0.0.1:6601`)
 
