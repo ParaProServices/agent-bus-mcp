@@ -455,6 +455,58 @@ def test_slow_headers_cannot_outlast_the_deadline():
     assert not any(entry.name == "_rpc_reply" for entry in err.traceback)
 
 
+class _StalledConnect:
+    """A socket whose connect stalls for its whole timeout and then times out, standing in for a
+    listener with a full accept queue. Records (address, timeout) per attempt."""
+
+    attempts: list = []
+
+    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:  # noqa: A002
+        self._timeout = None
+
+    def settimeout(self, value) -> None:
+        self._timeout = value
+
+    def setsockopt(self, *args) -> None:
+        pass
+
+    def bind(self, *args) -> None:
+        pass
+
+    def connect(self, sockaddr) -> None:
+        _StalledConnect.attempts.append((sockaddr, self._timeout))
+        time.sleep(self._timeout if self._timeout is not None else 5.0)
+        raise TimeoutError("timed out")
+
+    def close(self) -> None:
+        pass
+
+
+def test_dual_stack_connect_is_bounded_by_the_deadline_not_per_address(monkeypatch):
+    # socket.create_connection gives EVERY resolved address the same timeout, so a localhost
+    # that resolves to ::1 and 127.0.0.1 with both listeners stalled took about twice the time
+    # left. Each attempt now gets only what remains, and none starts past the deadline.
+    deadline = time.monotonic() + 0.5
+    opener = ew._local_opener(deadline)  # built before the patch: its socket subclass is real
+    _StalledConnect.attempts = []
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 9, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9)),
+        ],
+    )
+    monkeypatch.setattr(socket, "socket", _StalledConnect)
+    t0 = time.monotonic()
+    with pytest.raises(OSError):  # urllib wraps the TimeoutError in URLError, an OSError
+        opener.open("http://localhost:9/mcp")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.8, (elapsed, _StalledConnect.attempts)
+    assert _StalledConnect.attempts, "no connect was attempted"
+    assert all(t is not None and t <= 0.5 for _, t in _StalledConnect.attempts)
+
+
 def test_slow_bus_takes_the_wake_on_error_path():
     port, _ = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
     hit = '2026-12-11T00:00:00Z [pid 1] worklist: {"agent":"seat-a","message_ids":[7]}'

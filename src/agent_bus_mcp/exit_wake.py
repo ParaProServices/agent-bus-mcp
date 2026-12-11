@@ -1220,12 +1220,40 @@ def _local_opener(deadline: float | None = None):
             arm(self)
             return super().send(*args, **kwargs)
 
+    def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
+        # socket.create_connection gives EVERY resolved address the same timeout, so a
+        # dual-stack localhost with both listeners stalled took about twice the time left.
+        # Each attempt here gets only what remains, and none starts past the deadline.
+        host, port = address
+        err: OSError | None = None
+        for family, type_, proto, _canon, sockaddr in socket.getaddrinfo(
+            host, port, 0, socket.SOCK_STREAM
+        ):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            sock = socket.socket(family, type_, proto)
+            try:
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                sock.close()
+                err = exc
+        if err is not None:
+            raise err
+        raise OSError(f"getaddrinfo returned no address for {host!r}")
+
     class _DeadlineConnection(http.client.HTTPConnection):
         def connect(self) -> None:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("bus call deadline passed")
-            self.timeout = left  # bounds the connect itself
+            self.timeout = left
+            # http.client sets this per instance to socket.create_connection (3.11 and 3.14).
+            self._create_connection = connect_by_deadline
             super().connect()
             plain = self.sock
             self.sock = _DeadlineSocket(
