@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -71,53 +72,97 @@ def test_m3_posix_fifo_rejected_without_blocking(tmp_path: Path) -> None:
 
 
 def test_m4_path_segment_consistency_layout_boundary(tmp_path: Path) -> None:
-    """M4: Seat named 'seats' and ancestor dir named 'services' are accepted; real mismatches fail."""
+    """M4: Enforce exact <bucket>/<seat>/<file> inside auth_root; leave outside paths untouched."""
+    auth_root = tmp_path / "auth-root"
+
     # 1. Seat literally named 'seats' under default seats/<seat>/seat.token layout
-    seat_named_seats = tmp_path / "auth-root" / "seats" / "seats" / "seat.token"
+    seat_named_seats = auth_root / "seats" / "seats" / "bus.token"
     auth_client._check_path_segment_consistency(
-        seat_named_seats, resolved_seat="seats", principal_kind="seat"
+        seat_named_seats, resolved_seat="seats", principal_kind="seat", auth_root=auth_root
     )
 
-    # 2. Unrelated ancestor directory named 'services' above seats/<seat>/seat.token
-    nested_under_services = (
-        tmp_path / "services" / "agent-bus-auth" / "seats" / "seat-alpha" / "seat.token"
-    )
+    # 2. Auth root itself nested under an unrelated ancestor directory named 'services'
+    services_auth_root = tmp_path / "services" / "agent-bus-auth"
+    nested_under_services = services_auth_root / "seats" / "seat-alpha" / "seat.token"
     auth_client._check_path_segment_consistency(
-        nested_under_services, resolved_seat="seat-alpha", principal_kind="seat"
+        nested_under_services,
+        resolved_seat="seat-alpha",
+        principal_kind="seat",
+        auth_root=services_auth_root,
     )
 
-    # 3. Genuine cross-seat mismatch is still rejected
-    wrong_seat = tmp_path / "auth-root" / "seats" / "seat-beta" / "seat.token"
+    # 3. Path outside auth_root with an unrelated ancestor named 'services' is accepted
+    outside_under_services = (
+        tmp_path / "home" / "u" / "services" / "proj" / "tokens" / "seat.token"
+    )
+    auth_client._check_path_segment_consistency(
+        outside_under_services,
+        resolved_seat="seat-alpha",
+        principal_kind="seat",
+        auth_root=auth_root,
+    )
+
+    # 4. Genuine cross-seat mismatch inside auth_root is rejected
+    wrong_seat = auth_root / "seats" / "seat-beta" / "seat.token"
     with pytest.raises(auth_client.BusAuthConfigError) as exc_seat:
         auth_client._check_path_segment_consistency(
-            wrong_seat, resolved_seat="seat-alpha", principal_kind="seat"
+            wrong_seat, resolved_seat="seat-alpha", principal_kind="seat", auth_root=auth_root
         )
     assert exc_seat.value.code == "token_path_mismatch"
 
-    # 4. Genuine cross-bucket mismatch is still rejected
-    wrong_bucket = tmp_path / "auth-root" / "services" / "seat-alpha" / "service.token"
+    # 5. Genuine cross-bucket mismatch inside auth_root is rejected
+    wrong_bucket = auth_root / "services" / "seat-alpha" / "service.token"
     with pytest.raises(auth_client.BusAuthConfigError) as exc_bucket:
         auth_client._check_path_segment_consistency(
-            wrong_bucket, resolved_seat="seat-alpha", principal_kind="seat"
+            wrong_bucket,
+            resolved_seat="seat-alpha",
+            principal_kind="seat",
+            auth_root=auth_root,
         )
     assert exc_bucket.value.code == "token_path_mismatch"
 
-    # 5. Nested paths inside another seat's directory are rejected
-    nested_same_tail = (
-        tmp_path / "auth-root" / "seats" / "seat-beta" / "seat-alpha" / "seat.token"
-    )
+    # 6. Nested paths inside another seat's directory are rejected
+    nested_same_tail = auth_root / "seats" / "seat-beta" / "seat-alpha" / "seat.token"
     with pytest.raises(auth_client.BusAuthConfigError) as exc_nested1:
         auth_client._check_path_segment_consistency(
-            nested_same_tail, resolved_seat="seat-alpha", principal_kind="seat"
+            nested_same_tail,
+            resolved_seat="seat-alpha",
+            principal_kind="seat",
+            auth_root=auth_root,
         )
     assert exc_nested1.value.code == "token_path_mismatch"
 
-    nested_sub = tmp_path / "auth-root" / "seats" / "seat-beta" / "sub" / "seat.token"
+    nested_sub = auth_root / "seats" / "seat-beta" / "sub" / "seat.token"
     with pytest.raises(auth_client.BusAuthConfigError) as exc_nested2:
         auth_client._check_path_segment_consistency(
-            nested_sub, resolved_seat="seat-alpha", principal_kind="seat"
+            nested_sub, resolved_seat="seat-alpha", principal_kind="seat", auth_root=auth_root
         )
     assert exc_nested2.value.code == "token_path_mismatch"
+
+    # 7. Repeated-bucket foreign enclosing directories are rejected (with and without /sub)
+    repeated_bucket = (
+        auth_root / "seats" / "seat-beta" / "seats" / "seat-alpha" / "seat.token"
+    )
+    with pytest.raises(auth_client.BusAuthConfigError) as exc_rep1:
+        auth_client._check_path_segment_consistency(
+            repeated_bucket,
+            resolved_seat="seat-alpha",
+            principal_kind="seat",
+            auth_root=auth_root,
+        )
+    assert exc_rep1.value.code == "token_path_mismatch"
+
+    repeated_bucket_sub = (
+        auth_root / "seats" / "seat-beta" / "seats" / "seat-alpha" / "sub" / "seat.token"
+    )
+    with pytest.raises(auth_client.BusAuthConfigError) as exc_rep2:
+        auth_client._check_path_segment_consistency(
+            repeated_bucket_sub,
+            resolved_seat="seat-alpha",
+            principal_kind="seat",
+            auth_root=auth_root,
+        )
+    assert exc_rep2.value.code == "token_path_mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -298,23 +343,41 @@ def test_i6_admin_rejects_out_of_range_expiry_and_list_tolerates_legacy_overflow
     assert rc2b == 1
     assert not out2b.exists()
 
-    # rotate --overlap shares parse_expires_in and must also return 1 without OverflowError
+    # rotate --overlap shares parse_expires_in: seed an existing seat-a key first so
+    # _rotate() actually reaches overlap parsing rather than exiting on an empty registry.
+    _tok_existing, rec_existing, _ = auth_server.mint_token(seat="seat-a")
+    _write_private_file(reg, json.dumps({"keys": [rec_existing]}, indent=2))
+    capsys.readouterr()
+
     out2c = out_parent / "bad-overlap-400digits"
-    rc2c = auth_admin.main(
-        [
-            "--registry",
-            str(reg),
-            "rotate",
-            "--seat",
-            "seat-a",
-            "--overlap",
-            "1" + "0" * 400 + "s",
-            "--output-dir",
-            str(out2c),
-        ]
-    )
+    rotate_argv = [
+        "--registry",
+        str(reg),
+        "rotate",
+        "--seat",
+        "seat-a",
+        "--overlap",
+        "1" + "0" * 400 + "s",
+        "--output-dir",
+        str(out2c),
+    ]
+    with pytest.raises(ValueError, match="duration exceeds maximum supported range"):
+        auth_admin._rotate(
+            argparse.Namespace(
+                seat="seat-a",
+                overlap="1" + "0" * 400 + "s",
+                expires_at=None,
+                expires_in=None,
+                output_dir=out2c,
+                no_output=False,
+            ),
+            [rec_existing],
+            time.time(),
+        )
+    rc2c = auth_admin.main(rotate_argv)
     assert rc2c == 1
     assert not out2c.exists()
+    assert "(ValueError)" in capsys.readouterr().err
 
     # 3. Pre-existing registry entry with expires_at=1e20 must not crash `list` or `list --json`
     _tok, rec, _ = auth_server.mint_token(seat="seat-legacy")

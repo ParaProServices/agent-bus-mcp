@@ -941,46 +941,52 @@ def _default_token_path(
 
 
 def _check_path_segment_consistency(
-    token_path: Path, *, resolved_seat: str, principal_kind: str
+    token_path: Path,
+    *,
+    resolved_seat: str,
+    principal_kind: str,
+    auth_root: Path | None = None,
 ) -> None:
-    """Derived consistency check (NG-2): enforce bucket/seat consistency at the layout boundary and reject nested cross-seat paths."""
-    parts = list(token_path.parts)
-    if len(parts) < 3:
-        return
-    bucket = "services" if principal_kind == "service" else "seats"
-    boundary_bucket = parts[-3].lower()
-    if boundary_bucket in ("seats", "services"):
-        path_seat = parts[-2]
-        if boundary_bucket != bucket:
-            raise BusAuthConfigError(
-                "token_path_mismatch",
-                f"token path bucket {boundary_bucket!r} disagrees with principal_kind {principal_kind!r}",
-            )
-        if path_seat != resolved_seat:
-            raise BusAuthConfigError(
-                "token_path_mismatch",
-                f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
-            )
-        return
+    """Derived consistency check (NG-2): enforce exact <bucket>/<seat>/<file> inside auth_root."""
+    root = (
+        Path(auth_root)
+        if auth_root is not None
+        else (DEFAULT_AUTH_ROOT_WIN if os.name == "nt" else DEFAULT_AUTH_ROOT_POSIX)
+    )
+    anchored_root = _anchor_token_path(root)
+    anchored_tok = _anchor_token_path(Path(token_path))
+    if os.name == "nt":
+        tok_parts = list(anchored_tok.parts)
+        root_parts = list(anchored_root.parts)
+        if len(tok_parts) < len(root_parts) or [
+            p.lower() for p in tok_parts[: len(root_parts)]
+        ] != [p.lower() for p in root_parts]:
+            return
+        rel_parts = tok_parts[len(root_parts) :]
+    else:
+        try:
+            rel_parts = list(anchored_tok.relative_to(anchored_root).parts)
+        except ValueError:
+            return
 
-    # Not directly at a <bucket>/<seat>/<file> boundary: reject any token nested under a
-    # seats/<other>/... or services/<other>/... ancestor directory.
-    for idx in range(len(parts) - 4, -1, -1):
-        seg = parts[idx].lower()
-        if seg not in ("seats", "services"):
-            continue
-        path_seat = parts[idx + 1]
-        if seg != bucket:
-            raise BusAuthConfigError(
-                "token_path_mismatch",
-                f"token path bucket {seg!r} disagrees with principal_kind {principal_kind!r}",
-            )
-        if path_seat != resolved_seat:
-            raise BusAuthConfigError(
-                "token_path_mismatch",
-                f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
-            )
-        return
+    bucket = "services" if principal_kind == "service" else "seats"
+    if len(rel_parts) != 3:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path under auth root {anchored_root} must match <bucket>/<seat>/<file>; got {anchored_tok}",
+        )
+    path_bucket = rel_parts[0].lower()
+    path_seat = rel_parts[1]
+    if path_bucket != bucket:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path bucket {path_bucket!r} disagrees with principal_kind {principal_kind!r}",
+        )
+    if path_seat != resolved_seat:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
+        )
 
 
 def _expected_sidecar_role(expected_role: str) -> str:
@@ -1066,10 +1072,14 @@ def load_auth_credentials(
         )
 
     token_path = _anchor_token_path(raw_token_path, cwd=cwd)
+    anchored_root = _anchor_token_path(root, cwd=cwd)
 
- # Path consistency runs before existence check so cross-seat paths fail clearly.
+    # Path consistency runs before existence check so cross-seat paths fail clearly.
     _check_path_segment_consistency(
-        token_path, resolved_seat=resolved_seat, principal_kind=principal_kind
+        token_path,
+        resolved_seat=resolved_seat,
+        principal_kind=principal_kind,
+        auth_root=anchored_root,
     )
 
  # R4-3: set-but-missing AGENT_BUS_TOKEN_FILE ALWAYS fails closed.
