@@ -1406,6 +1406,23 @@ def test_b5_server_config_is_sole_env_read_point_for_instance_build(
     finally:
         inst_direct.close()
 
+    # Empty explicit broadcast_inboxes=[] must not raise IndexError during key parsing
+    _, bus_rec, _ = auth_server.mint_token(seat="seat-empty-bcast")
+    with pytest.raises(ValueError, match="configured broadcast inbox"):
+        auth_server.AuthKeyStore._parse_entries(
+            [bus_rec], broadcast_inboxes=frozenset()
+        )
+    _, fac_rec, _ = auth_server.mint_token(
+        seat="ext-partner",
+        scope="facade",
+        allowed_channels=["partner-a"],
+        allowed_recipients=["seat-a"],
+    )
+    loaded_fac, _ = auth_server.AuthKeyStore._parse_entries(
+        [fac_rec], broadcast_inboxes=frozenset()
+    )
+    assert len(loaded_fac) == 1
+
 
 def test_b7_lazy_asgi_app_enforces_startup_refusals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -188,9 +188,11 @@ def _is_loopback_bind_host(host: str) -> bool:
         cleaned = cleaned[1:-1]
     candidate_ip = cleaned.split("%", 1)[0]
     try:
-        return ipaddress.ip_address(candidate_ip).is_loopback
+        ipaddress.ip_address(candidate_ip)
     except ValueError:
         pass
+    else:
+        return _is_loopback_ip(cleaned)
     try:
         infos = socket.getaddrinfo(cleaned, None, type=socket.SOCK_STREAM)
     except OSError:

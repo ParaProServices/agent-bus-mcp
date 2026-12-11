@@ -206,6 +206,13 @@ def is_scoped_service_tools(tools: frozenset[str]) -> bool:
     return "whoami" in tools and tools < ALL_SEAT_TOOLS
 
 
+def _addr_is_loopback(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if *addr* is loopback (consistent for IPv4-mapped IPv6 across Python 3.11+)."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _is_loopback_ip(ip_str: str | None) -> bool:
     if not ip_str:
         return False
@@ -220,14 +227,14 @@ def _is_loopback_ip(ip_str: str | None) -> bool:
             addr = ipaddress.ip_address(addr_part)
         except ValueError:
             return False
-        return isinstance(addr, ipaddress.IPv6Address) and addr.is_loopback
+        return isinstance(addr, ipaddress.IPv6Address) and _addr_is_loopback(addr)
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
     if bracketed and not isinstance(addr, ipaddress.IPv6Address):
         return False
-    return addr.is_loopback
+    return _addr_is_loopback(addr)
 
 
 def _is_valid_port_str(port_part: str) -> bool:
@@ -913,14 +920,14 @@ class AuthKeyStore:
                 )
             allowed_recipients = frozenset(raw_recipients)
 
-            machine = str(
-                item.get(
-                    "machine",
-                    "external"
-                    if scope == "facade"
-                    else sorted(broadcast_set)[0],
-                )
-            )
+            if "machine" in item:
+                machine = str(item["machine"])
+            elif scope == "facade":
+                machine = "external"
+            elif broadcast_set:
+                machine = sorted(broadcast_set)[0]
+            else:
+                machine = ""
 
             if scope == "service":
                 if FACADE_SEAT_RE.fullmatch(seat):
