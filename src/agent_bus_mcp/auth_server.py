@@ -1112,7 +1112,12 @@ class AuthKeyStore:
 
     def known_canonical_names(self) -> frozenset[str]:
         self.maybe_reload()
-        names = set(STATIC_RESERVED_SENDERS) | set(BROADCAST_INBOXES)
+        broadcasts = (
+            self._broadcast_inboxes
+            if self._broadcast_inboxes is not None
+            else BROADCAST_INBOXES
+        )
+        names = set(STATIC_RESERVED_SENDERS) | set(broadcasts)
         names.update(self._reserved_service_seats)
         names.add("agent-bus-idle-watchdog")
         for rec in self._records.values():
@@ -1439,7 +1444,7 @@ class BusAuthMiddleware:
     without invoking the inner app or writing to SQLite.
     """
 
-    _MAX_TRIPWIRE_ALARM_KEYS = 16
+    _MAX_TRIPWIRE_ALARM_KEYS = 64
 
     def __init__(
         self,
@@ -1448,40 +1453,102 @@ class BusAuthMiddleware:
         *,
         tripwire_alarm_rate_per_sec: float = 1.0,
         tripwire_alarm_burst: float = 5.0,
+        tripwire_alarm_flush_interval_seconds: float = 10.0,
     ) -> None:
         self.inner_app = inner_app
         self.instance = instance
         self.inner_call_count = 0
         self._tripwire_alarm_rate = max(0.0, float(tripwire_alarm_rate_per_sec))
         self._tripwire_alarm_burst = max(1.0, float(tripwire_alarm_burst))
+        self._tripwire_flush_interval = max(
+            0.5, float(tripwire_alarm_flush_interval_seconds)
+        )
+        self._tripwire_last_flush = time.monotonic()
         self._tripwire_alarm_lock = threading.Lock()
-        self._tripwire_alarm_buckets: dict[str, _TokenBucket] = {}
-        self._tripwire_alarm_suppressed: dict[str, int] = {}
+        self._tripwire_alarm_buckets: dict[tuple[str, str], _TokenBucket] = {}
+        self._tripwire_alarm_suppressed: dict[tuple[str, str], int] = {}
+
+    def _drain_suppressed_tripwire_locked(
+        self, now_mono: float
+    ) -> dict[str, Any] | None:
+        if not self._tripwire_alarm_suppressed:
+            self._tripwire_last_flush = now_mono
+            return None
+        by_event: dict[str, int] = {}
+        by_peer: dict[str, int] = {}
+        total = 0
+        for (event, peer), count in self._tripwire_alarm_suppressed.items():
+            if count <= 0:
+                continue
+            by_event[event] = by_event.get(event, 0) + count
+            by_peer[peer] = by_peer.get(peer, 0) + count
+            total += count
+        self._tripwire_alarm_suppressed.clear()
+        self._tripwire_last_flush = now_mono
+        if total <= 0:
+            return None
+        return {
+            "event": "tripwire_alarms_suppressed_summary",
+            "ts": time.time(),
+            "total_suppressed": total,
+            "by_event": by_event,
+            "by_peer": by_peer,
+        }
+
+    def flush_tripwire_alarms(self) -> dict[str, Any] | None:
+        """Flush any suppressed tripwire/scope alarm counts to ``auth-alarms.jsonl``."""
+        with self._tripwire_alarm_lock:
+            payload = self._drain_suppressed_tripwire_locked(time.monotonic())
+        if payload is not None:
+            self.instance.audit_logger.log_alarm(payload)
+        return payload
 
     def _emit_tripwire_alarm(self, record: dict[str, Any]) -> bool:
-        """Emit a tripwire/scope alarm subject to per-event token-bucket rate limiting.
+        """Emit a tripwire/scope alarm subject to per-(event, peer_ip) rate limiting.
 
         Never weakens request rejection; only bounds alarm-log writes so floods
-        cannot rotate earlier security alarms out of ``auth-alarms.jsonl``.
+        from one peer cannot silence alarms from another peer or rotate earlier
+        security alarms out of ``auth-alarms.jsonl``. Pending suppressed counts
+        flush periodically and on ``AuthenticatedBusInstance.close()``.
         """
         event = str(record.get("event", "tripwire"))
+        peer = str(record.get("peer_ip") or "<unknown>")
+        key: tuple[str, str] = (event, peer)
+        now_mono = time.monotonic()
+        flush_payload: dict[str, Any] | None = None
         with self._tripwire_alarm_lock:
-            bucket = self._tripwire_alarm_buckets.get(event)
+            bucket = self._tripwire_alarm_buckets.get(key)
             if bucket is None:
                 if len(self._tripwire_alarm_buckets) >= self._MAX_TRIPWIRE_ALARM_KEYS:
-                    event = "_overflow"
-                    bucket = self._tripwire_alarm_buckets.get(event)
+                    key = (event, "_overflow")
+                    bucket = self._tripwire_alarm_buckets.get(key)
+                    if (
+                        bucket is None
+                        and len(self._tripwire_alarm_buckets)
+                        >= self._MAX_TRIPWIRE_ALARM_KEYS + 8
+                    ):
+                        key = ("_overflow", "_overflow")
+                        bucket = self._tripwire_alarm_buckets.get(key)
                 if bucket is None:
                     bucket = _TokenBucket(
                         self._tripwire_alarm_rate, self._tripwire_alarm_burst
                     )
-                    self._tripwire_alarm_buckets[event] = bucket
+                    self._tripwire_alarm_buckets[key] = bucket
             if not bucket.allow():
-                self._tripwire_alarm_suppressed[event] = (
-                    self._tripwire_alarm_suppressed.get(event, 0) + 1
+                self._tripwire_alarm_suppressed[key] = (
+                    self._tripwire_alarm_suppressed.get(key, 0) + 1
                 )
-                return False
-            suppressed = self._tripwire_alarm_suppressed.pop(event, 0)
+                if (now_mono - self._tripwire_last_flush) >= self._tripwire_flush_interval:
+                    flush_payload = self._drain_suppressed_tripwire_locked(now_mono)
+                allowed = False
+                suppressed = 0
+            else:
+                allowed = True
+                suppressed = self._tripwire_alarm_suppressed.pop(key, 0)
+        if flush_payload is not None:
+            self.instance.audit_logger.log_alarm(flush_payload)
+        if not allowed:
+            return False
         payload = dict(record)
         if suppressed > 0:
             payload["suppressed_count"] = suppressed
@@ -1517,12 +1584,17 @@ class BusAuthMiddleware:
             await self.inner_app(scope, receive, send)
             return
         if scope_type != "http":
+            raw_client = scope.get("client")
+            scope_peer_ip = (
+                str(raw_client[0]) if raw_client and len(raw_client) >= 1 else None
+            )
             self._emit_tripwire_alarm(
                 {
                     "event": "unsupported_asgi_scope",
                     "ts": time.time(),
                     "scope_type": str(scope_type)[:64],
                     "auth_mode": self.instance.effective_mode,
+                    "peer_ip": scope_peer_ip,
                 }
             )
             if scope_type == "websocket":
@@ -1751,6 +1823,7 @@ class AuthenticatedBusInstance:
         anon_flush_threshold: int = 100,
         tripwire_alarm_rate_per_sec: float = 1.0,
         tripwire_alarm_burst: float = 5.0,
+        tripwire_alarm_flush_interval_seconds: float = 10.0,
     ) -> None:
         self.db_path = Path(db_path)
         cleaned_tunnel = (tunnel_mode or "").strip().lower() or None
@@ -1845,6 +1918,7 @@ class AuthenticatedBusInstance:
             self,
             tripwire_alarm_rate_per_sec=tripwire_alarm_rate_per_sec,
             tripwire_alarm_burst=tripwire_alarm_burst,
+            tripwire_alarm_flush_interval_seconds=tripwire_alarm_flush_interval_seconds,
         )
         self.asgi_app = self.middleware
         if self._configured_mode != "enforce" and self.insecure_override_until is not None:
@@ -1905,6 +1979,7 @@ class AuthenticatedBusInstance:
             yield
 
     def close(self) -> None:
+        self.middleware.flush_tripwire_alarms()
         self.anon_rejections.flush()
         self.audit_logger.close()
 

@@ -1293,7 +1293,7 @@ def test_b3_non_http_asgi_scopes_refused_in_off_and_enforce(
 def test_b4_tripwire_alarms_rate_limited_without_weakening_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B4: Flooding tripwire still rejects every request (403) while bounding alarm-log writes."""
+    """B4 + A1: Per-(event, peer_ip) bucketing prevents cross-peer suppression; pending counts flush on timer and close()."""
     db = _clean_bus_env(monkeypatch, tmp_path)
     log_dir = tmp_path / "b4_logs"
     inst = auth_server.AuthenticatedBusInstance(
@@ -1303,58 +1303,94 @@ def test_b4_tripwire_alarms_rate_limited_without_weakening_rejection(
         log_dir=log_dir,
         port=18832,
         tripwire_alarm_rate_per_sec=0.001,
-        tripwire_alarm_burst=3.0,
+        tripwire_alarm_burst=5.0,
+        tripwire_alarm_flush_interval_seconds=60.0,
     )
 
     async def _flood() -> None:
         async with inst.mcp.session_manager.run():
-            transport = httpx.ASGITransport(
-                app=inst.asgi_app, client=("203.0.113.77", 55300)
+            # Peer 1 floods 50 requests (exhausting its burst of 5; 45 suppressed)
+            t1 = httpx.ASGITransport(
+                app=inst.asgi_app, client=("203.0.113.1", 55300)
             )
             async with httpx.AsyncClient(
-                transport=transport, base_url="http://127.0.0.1:18832"
-            ) as client:
-                for i in range(15):
-                    r = await client.post(
+                transport=t1, base_url="http://127.0.0.1:18832"
+            ) as client1:
+                for i in range(50):
+                    r = await client1.post(
                         "/mcp",
                         headers=_mcp_headers(host="127.0.0.1:18832"),
                         json={"jsonrpc": "2.0", "id": i, "method": "tools/list"},
                     )
                     assert r.status_code == 403
-            assert inst.asgi_app.inner_call_count == 0
 
-            # Refill the bucket and send one more request to verify suppressed_count reporting
-            bucket = inst.asgi_app._tripwire_alarm_buckets[
-                "undeclared_tunnel_non_loopback_peer"
-            ]
-            bucket._tokens = 1.0
+            # Peer 2 sends 1 request -> must NOT be suppressed by Peer 1's flood
+            t2 = httpx.ASGITransport(
+                app=inst.asgi_app, client=("198.51.100.9", 55301)
+            )
             async with httpx.AsyncClient(
-                transport=transport, base_url="http://127.0.0.1:18832"
-            ) as client:
-                r_after = await client.post(
+                transport=t2, base_url="http://127.0.0.1:18832"
+            ) as client2:
+                r2 = await client2.post(
                     "/mcp",
                     headers=_mcp_headers(host="127.0.0.1:18832"),
-                    json={"jsonrpc": "2.0", "id": 99, "method": "tools/list"},
+                    json={"jsonrpc": "2.0", "id": 100, "method": "tools/list"},
                 )
-                assert r_after.status_code == 403
+                assert r2.status_code == 403
+
+            # Simulate timer expiry -> next throttled request flushes summary (45 + 1 = 46)
+            inst.asgi_app._tripwire_last_flush = time.monotonic() - 120.0
+            async with httpx.AsyncClient(
+                transport=t1, base_url="http://127.0.0.1:18832"
+            ) as client1:
+                r_timer = await client1.post(
+                    "/mcp",
+                    headers=_mcp_headers(host="127.0.0.1:18832"),
+                    json={"jsonrpc": "2.0", "id": 101, "method": "tools/list"},
+                )
+                assert r_timer.status_code == 403
+
+                # Two more throttled requests left pending for close() flush
+                for i in (102, 103):
+                    r_pend = await client1.post(
+                        "/mcp",
+                        headers=_mcp_headers(host="127.0.0.1:18832"),
+                        json={"jsonrpc": "2.0", "id": i, "method": "tools/list"},
+                    )
+                    assert r_pend.status_code == 403
+
+            assert inst.asgi_app.inner_call_count == 0
 
     try:
         asyncio.run(_flood())
-        alarms = [
-            json.loads(line)
-            for line in (log_dir / "auth-alarms.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-            if line.strip()
-        ]
-        peer_alarms = [
-            a for a in alarms if a["event"] == "undeclared_tunnel_non_loopback_peer"
-        ]
-        # 3 burst alarms + 1 post-refill alarm (12 suppressed)
-        assert len(peer_alarms) == 4
-        assert peer_alarms[-1].get("suppressed_count") == 12
     finally:
+        # close() must flush the 2 remaining pending suppressed alarms
         inst.close()
+
+    alarms = [
+        json.loads(line)
+        for line in (log_dir / "auth-alarms.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    peer_alarms = [
+        a for a in alarms if a["event"] == "undeclared_tunnel_non_loopback_peer"
+    ]
+    peer1_alarms = [a for a in peer_alarms if a.get("peer_ip") == "203.0.113.1"]
+    peer2_alarms = [a for a in peer_alarms if a.get("peer_ip") == "198.51.100.9"]
+    assert len(peer1_alarms) == 5
+    assert len(peer2_alarms) == 1
+
+    summaries = [
+        a for a in alarms if a["event"] == "tripwire_alarms_suppressed_summary"
+    ]
+    assert len(summaries) == 2
+    # First summary from timer flush (46 suppressed); second from close() flush (2 suppressed)
+    assert summaries[0]["total_suppressed"] == 46
+    assert summaries[0]["by_peer"]["203.0.113.1"] == 46
+    assert summaries[1]["total_suppressed"] == 2
+    assert summaries[1]["by_peer"]["203.0.113.1"] == 2
 
 
 def test_b5_server_config_is_sole_env_read_point_for_instance_build(
@@ -1386,6 +1422,12 @@ def test_b5_server_config_is_sole_env_read_point_for_instance_build(
         assert inst.broadcast_inboxes == frozenset({"alpha-bcast", "beta-bcast"})
         assert inst.read_byte_budget == 12345
         assert inst.mode == "off"
+        # A2: known_canonical_names uses configured broadcast_inboxes, not import-time global
+        known = inst.key_store.known_canonical_names()
+        assert "alpha-bcast" in known
+        assert "beta-bcast" in known
+        assert "fleet-primary" not in known
+        assert "mutated-bcast" not in known
     finally:
         inst.close()
 
@@ -1564,3 +1606,28 @@ def test_b7_full_request_canonicalized_default_port_origin(
         asyncio.run(_check())
     finally:
         inst.close()
+
+
+def test_a3_addr_is_loopback_ipv4_mapped_and_ipv6_cases() -> None:
+    """A3: Direct unit coverage of _addr_is_loopback for IPv4-mapped and deprecated IPv4-compatible IPv6."""
+    import ipaddress
+
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("127.0.0.1")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("127.255.255.254")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::1")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:127.0.0.1")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:127.0.0.2")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:10.0.0.1")) is False
+    assert (
+        auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:203.0.113.50"))
+        is False
+    )
+    # Deprecated IPv4-compatible IPv6 (::127.0.0.1) is NOT IPv4-mapped loopback
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::127.0.0.1")) is False
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("10.0.0.1")) is False
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("0.0.0.0")) is False
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::")) is False
+
+    assert auth_server._is_loopback_ip("::ffff:127.0.0.1") is True
+    assert auth_server._is_loopback_ip("::ffff:10.0.0.1") is False
+    assert auth_server._is_loopback_ip("::127.0.0.1") is False
