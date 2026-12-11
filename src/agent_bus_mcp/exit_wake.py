@@ -142,6 +142,10 @@ DEFAULT_MAX_WAIT_S = (
 )  # 4 h ceiling, then read_inbox + relaunch
 EXIT_WOKE, EXIT_MAX_WAIT, EXIT_USAGE, EXIT_OWNER_GONE, EXIT_WATCHER_DEAD = 0, 1, 2, 3, 4
 EXIT_HANDOVER = 6
+# Printed to stderr when a wake was delivered but its cursor could not be saved, so the next
+# arm may replay it. The harness wake recipes grep for exactly this text to back off a replay
+# instead of running a second turn (tests/test_wake_recipes.py pins them to it).
+WAKE_NOT_DURABLE_MARKER = "wake not durably consumed"
 DEFAULT_BUS_URL = "http://localhost:8765/mcp"  # default local MCP endpoint
 _BUS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ACK_CHECK_TIMEOUT_S = 3.0
@@ -1851,7 +1855,7 @@ def _wait(
                 hb.rec["wake_consumed"] = saved
             if not saved:  # still delivered above: storage trouble never drops a wake
                 print(
-                    "[buswake] wake not durably consumed (cursor not saved); "
+                    f"[buswake] {WAKE_NOT_DURABLE_MARKER} (cursor not saved); "
                     "the next arm may replay it",
                     file=sys.stderr,
                 )

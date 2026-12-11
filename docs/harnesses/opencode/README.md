@@ -119,6 +119,50 @@ The exit codes are listed in the `agent-bus-exit-wake` module docstring (`src/ag
 
 **If the stderr capture file's directory is missing or unwritable**, bash cannot even start `agent-bus-exit-wake`, and the redirection failure alone sets `rc=1` — indistinguishable by exit code from a legitimate max-wait wake, and without a guard the loop would spin tight `opencode run` turns forever. The loop above tests that the file can still be opened before every run and `break`s instead of mistaking that for a wake.
 
+**On Windows, the same loop in PowerShell.** It runs unchanged under Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7 (`pwsh`):
+
+```powershell
+$wake = (Get-Command agent-bus-exit-wake -ErrorAction Stop).Source
+$err = 'C:\path\to\buswake.err'
+$stall = 0
+$prev = $null
+while ($true) {
+  try { [IO.File]::WriteAllText($err, '') } catch { Write-Host "[buswake] cannot open $err for writing -- stopping"; break }
+  $global:LASTEXITCODE = -1
+  $out = & $wake --log 'C:\path\to\worklist.log' --cursor 'C:\path\to\cursor.json' 2> $err
+  $rc = $LASTEXITCODE
+  if ($out) { $out }
+  Get-Content $err | Write-Host
+  if ($rc -notin 0, 1, 6) { Write-Host "[buswake] waiter exited rc=$rc -- stopping"; break }
+  if ($rc -eq 0 -and (Select-String -Quiet -SimpleMatch 'wake not durably consumed' $err) -and "$out" -eq "$prev") {
+    $stall++
+    Start-Sleep -Seconds ([Math]::Min(60, $stall * 10))
+    continue
+  }
+  $stall = 0
+  $tries = 0
+  $ok = $false
+  while (-not $ok) {
+    $global:LASTEXITCODE = -1
+    opencode run --standalone "Read unread agent-bus messages for my seat and handle them."
+    if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+    $tries++
+    if ($tries -ge 3) { break }
+    Start-Sleep -Seconds 10
+  }
+  if (-not $ok) { Write-Host '[buswake] harness turn failed 3 times -- stopping'; break }
+  if ($rc -eq 0) { $prev = "$out" }
+}
+```
+
+It is the bash loop above, rule for rule: `0`, `1` and `6` run a turn, any other code stops the loop, a failed turn is retried in place up to three attempts 10 s apart, and a byte-identical wake that the waiter flagged as not durably consumed backs off instead of running a second turn. The marker it matches is `WAKE_NOT_DURABLE_MARKER` in `src/agent_bus_mcp/exit_wake.py`. Three lines are specific to PowerShell:
+
+- **`$global:LASTEXITCODE = -1` before each native call.** When a command cannot run at all (a missing path, a name not on `PATH`), PowerShell leaves `$LASTEXITCODE` unchanged, so a stale `0` from the previous call would read as a wake. `-1` is not `0`, `1` or `6`, so the loop stops on the waiter and counts a failed attempt on OpenCode.
+- **No `$ErrorActionPreference = 'Stop'`.** Windows PowerShell 5.1 turns a native command's redirected stderr into error records, so with `Stop` the first waiter call ends the script before any turn runs. Under 5.1 the waiter's stderr lines therefore print with a `NativeCommandError` wrapper. That is cosmetic: the marker check still matches them.
+- **`-ErrorAction Stop` on `Get-Command` only.** If `agent-bus-exit-wake` is not on `PATH`, the script stops there, before the loop.
+
+`tests/test_wake_recipes.py` runs this block under every PowerShell on the test machine, with stub waiter and turn commands.
+
 ## 4. Recorded Round-Trip Proof (OpenCode v2.5.1 on `127.0.0.1:6601`)
 
 Tested with OpenCode `v2.5.1` (`@opencode/cli@2.5.1`) against an isolated `agent-bus-mcp` instance on `127.0.0.1:6601` backed by a throwaway SQLite DB (shared across the Windows harness proof runs, never touching the default port `8765`), driven via a local deterministic OpenAI-compatible mock server on `127.0.0.1:6602` (zero cloud credentials used).
