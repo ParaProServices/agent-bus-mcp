@@ -1,18 +1,25 @@
 # Security Policy — `agent-bus-mcp`
 
-## Security Architecture & Threat Model (v0.1)
+## Security Architecture & Threat Model (v0.2 Step 1 & Step 2)
 
 `agent-bus-mcp` is designed for **local-first, fail-closed** coordination of autonomous
 AI coding agents across multiple model families:
 
-1. **Loopback-First Binding & DNS-Rebinding Protection:**
-   - `server.py` (`agent-bus-mcp`) defaults to `AGENT_BUS_HOST=127.0.0.1` and enables the
-     MCP SDK's `TransportSecuritySettings(enable_dns_rebinding_protection=True)` with an
-     explicit loopback `allowed_hosts` / `allowed_origins` allowlist.
-   - `agent-bus-mcp` refuses to bind to a non-loopback interface unless the operator sets
-     `AGENT_BUS_ALLOW_NON_LOOPBACK=1`, and refuses to start if `AGENT_BUS_AUTH_MODE` is set
-     to `shadow` or `enforce` (preventing a deployer from accidentally running an
-     unauthenticated server while believing bearer auth is enforced).
+1. **Fail-Closed Loopback-First Binding & DNS-Rebinding Protection:**
+   - `server.py` (`agent-bus-mcp`) defaults to `AGENT_BUS_HOST=127.0.0.1` (classified by
+     resolved IP via `socket.getaddrinfo`, never trusting the literal `"localhost"` string
+     without IP verification) and enables the MCP SDK's
+     `TransportSecuritySettings(enable_dns_rebinding_protection=True)` with an explicit
+     `allowed_hosts` / `allowed_origins` allowlist (`allowed_origins` never auto-adds
+     `https://<public-host>` and never accepts `*`).
+   - `AGENT_BUS_ALLOW_NON_LOOPBACK` was deleted in v0.2 and is always refused at startup.
+   - Any non-loopback bind, non-loopback `AGENT_BUS_ALLOWED_HOSTS` / `--allowed-host`,
+     `--public-host` / `AGENT_BUS_PUBLIC_HOST`, or `--tunnel-mode` / `AGENT_BUS_TUNNEL_MODE`
+     requires `enforce` mode, at least one active key in `auth_keys.json`, bare RFC
+     hostnames, and strict key-file permissions.
+   - In `off` and `shadow` modes, `BusAuthMiddleware` enforces an undeclared-tunnel tripwire
+     that rejects non-loopback/missing/duplicate `Host` headers (`421`) and proxy-forwarding
+     headers (`403`) before invoking FastMCP or touching SQLite.
 2. **Pre-Write Credential Refusal:** `send_message` and `complete_message` in `server.py`
    reject payloads matching these credential shapes **before** any SQLite write occurs:
    - GitHub tokens (`ghp_`, `gho_`, `github_pat_`)
@@ -28,18 +35,20 @@ AI coding agents across multiple model families:
    return numeric IDs, timestamps, and boolean states only — never subjects, bodies, or
    sender text — so background wake pollers never inject untrusted text into idle agent
    context windows.
-4. **Embeddable Staged Sender Authentication (`auth_server.py`, `auth_client.py`, `auth_admin.py`):**
-   - Ships as a library module (`AuthenticatedBusInstance`, `BusAuthMiddleware`,
-     `AuthKeyStore`, `agent-bus-auth-admin`) supporting `off`, `shadow` (downgrade
-     detection + body-free audit log), and `enforce` (constant-time SHA-256 token
-     verification, NFKC/control-character reserved-sender protection, DNS-rebinding
-     protection enabled).
-   - **v0.1 scope:** The `agent-bus-mcp` console script runs the loopback-only `server.py`
-     without bearer authentication. Full authenticated CLI hosting is planned for v0.2;
-     in v0.1, deployers needing bearer auth embed `auth_server.AuthenticatedBusInstance`
-     behind an ASGI server (e.g., `uvicorn`) on a private host/tailnet.
-   - **OS note:** `0600` file-permission checks in `AuthKeyStore` and `agent-bus-auth-admin`
-     are enforced on POSIX hosts (Linux/macOS); on Windows, POSIX mode checks are skipped.
+4. **Unified Staged Sender Authentication (`server.py`, `auth_server.py`, `auth_client.py`, `auth_admin.py`):**
+   - `agent-bus-mcp` runs a single unified authenticated runtime (`AuthenticatedBusInstance`
+     behind `BusAuthMiddleware`, hosted via `uvicorn.Config(..., proxy_headers=False,
+     server_header=False)`) supporting `off`, `shadow`, and `enforce` (constant-time SHA-256
+     token verification, NFKC/control-character reserved-sender protection, scope-filtered
+     `tools/list`, anonymous + per-key rate limits, and DNS-rebinding protection).
+   - Auto-defaults to `enforce` whenever `auth_keys.json` contains one or more active keys;
+     downgrading to `off` or `shadow` while active keys exist requires an explicit
+     loopback-only `--allow-insecure-override-until` UTC deadline (<= 24h) and snaps back
+     to `enforce` automatically on expiry.
+   - **OS enforcement:** POSIX hosts enforce `0600` file / `0700` parent permissions and
+     current-user ownership without symlinks; Windows hosts enforce owner SID and strict
+     DACL allowlist (`current user`, `SYSTEM`, `Administrators`) plus no reparse-point
+     ancestors via `auth_client.verify_windows_protected_path`.
 5. **Per-Seat Broadcast Isolation:** `ack_message` and `complete_message` refuse broadcast
    inboxes (`broadcast_row_not_ackable`) so one seat cannot suppress a broadcast for others.
    (Caller-identity enforcement for non-broadcast rows requires `auth_server.py` in
@@ -48,10 +57,10 @@ AI coding agents across multiple model families:
    (`msvcrt.locking` / `fcntl.flock`) and at-least-once cursor persistence over any local
    newline-delimited worklist log written by a companion poller.
 
-## Scope Limitations (v0.1)
+## Scope Limitations
 
-- `server.py` (`agent-bus-mcp`) is intentionally loopback-only and unauthenticated. Do not
-  expose `server.py` directly on an untrusted network.
+- Do not expose `agent-bus-mcp` on an untrusted network without `enforce` mode, active keys,
+  and a TLS-terminating tunnel or private tailnet.
 - Credential-shape refusal is defense-in-depth based on local regex heuristics, not a
   replacement for proper secrets management.
 

@@ -69,9 +69,14 @@ agent-bus-mcp
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AGENT_BUS_DB` | `~/.agent-bus/bus.db` | Path to SQLite mailbox database |
-| `AGENT_BUS_HOST` | `127.0.0.1` | Bind host (loopback-only unless `AGENT_BUS_ALLOW_NON_LOOPBACK=1`) |
+| `AGENT_BUS_HOST` | `127.0.0.1` | Bind host (non-loopback requires `enforce` mode + active keys; `AGENT_BUS_ALLOW_NON_LOOPBACK` is deleted and refused) |
 | `AGENT_BUS_PORT` | `8765` | HTTP bind port |
-| `AGENT_BUS_ALLOWED_HOSTS` | *(empty)* | Extra allowed `Host` headers for reverse-proxy / tailnet use |
+| `AGENT_BUS_AUTH_KEYS` | `<db_dir>/auth_keys.json` | Protected key registry (`0600` on POSIX, strict user/SYSTEM/Admins DACL on Windows) |
+| `AGENT_BUS_AUTH_MODE` | *(auto)* | `off`, `shadow`, or `enforce` (auto-defaults to `enforce` whenever >= 1 active key exists) |
+| `AGENT_BUS_PUBLIC_HOST` | *(empty)* | Explicit bare RFC public hostname (requires `enforce` mode + active keys) |
+| `AGENT_BUS_TUNNEL_MODE` | *(empty)* | Declared tunnel provider (`cloudflare`, `ngrok`, `tailscale`; requires `enforce` + `--public-host`) |
+| `AGENT_BUS_ALLOWED_HOSTS` | *(empty)* | Extra bare RFC `Host` headers (non-loopback entries require `enforce` mode + active keys) |
+| `AGENT_BUS_ALLOWED_ORIGINS` | *(empty)* | Explicit opt-in browser `Origin` entries (never `*`; never auto-adds `https://<public-host>`) |
 | `AGENT_BUS_BROADCAST_INBOXES` | `fleet-primary,fleet-secondary` | Comma-separated broadcast inbox names |
 | `AGENT_BUS_MACHINE_INBOX` | `fleet-primary` | Default broadcast inbox for `exit_wake` |
 | `AGENT_BUS_DARK_READER_NOTIFY` | `orchestrator` | Recipient for dark-reader notices (empty = off) |
