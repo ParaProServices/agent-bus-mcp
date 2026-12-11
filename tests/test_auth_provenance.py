@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Standalone tests for staged sender authentication & provenance engine."""
 
 from __future__ import annotations

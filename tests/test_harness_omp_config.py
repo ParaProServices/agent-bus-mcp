@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Validate the documented omp (Oh My Pi) MCP harness config template."""
 
 from __future__ import annotations

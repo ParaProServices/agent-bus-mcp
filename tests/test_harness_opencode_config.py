@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Validate the documented OpenCode v2 MCP harness config template."""
 
 from __future__ import annotations

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Unified authenticated SQLite MCP coordination bus engine (v0.2 Step 1).
 
 Single tool registry (13 bus tools including ``whoami``) behind ASGI

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Offline key administration for a protected agent-bus registry (POSIX + Windows)."""
 
 from __future__ import annotations

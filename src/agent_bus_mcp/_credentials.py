@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pure-stdlib pre-write credential-shape detector shared by server and auth modules."""
 
 from __future__ import annotations

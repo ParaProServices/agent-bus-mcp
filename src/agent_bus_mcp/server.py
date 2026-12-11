@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """agent-bus-mcp — unified authenticated SQLite MCP coordination bus.
 
 Single tool registry backed by :class:`agent_bus_mcp.auth_server.AuthenticatedBusInstance`

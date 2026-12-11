@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Standalone tests for pre-write credential-shape refusal in agent_bus_mcp.server."""
 
 from __future__ import annotations

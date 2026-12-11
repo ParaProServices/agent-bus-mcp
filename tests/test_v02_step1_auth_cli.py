@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Step 1 tests: unified authenticated CLI, scopes, rate limits, and auth_admin."""
 
 from __future__ import annotations
