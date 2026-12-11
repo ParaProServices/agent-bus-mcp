@@ -1232,15 +1232,19 @@ def _local_opener(deadline: float | None = None):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("bus call deadline passed")
-            sock = socket.socket(family, type_, proto)
+            sock = None
             try:
+                # Inside the try, as in socket.create_connection: a family this host cannot
+                # open (an IPv6 entry with IPv6 disabled) moves on to the next address.
+                sock = socket.socket(family, type_, proto)
                 sock.settimeout(left)
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sockaddr)
                 return sock
             except OSError as exc:
-                sock.close()
+                if sock is not None:
+                    sock.close()
                 err = exc
         if err is not None:
             raise err

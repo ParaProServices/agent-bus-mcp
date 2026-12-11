@@ -507,6 +507,40 @@ def test_dual_stack_connect_is_bounded_by_the_deadline_not_per_address(monkeypat
     assert all(t is not None and t <= 0.5 for _, t in _StalledConnect.attempts)
 
 
+class _NoIPv6Socket(_StalledConnect):
+    """A host without IPv6: constructing an AF_INET6 socket fails; AF_INET connects at once."""
+
+    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:  # noqa: A002
+        if family == socket.AF_INET6:
+            raise OSError(97, "Address family not supported by protocol")
+        super().__init__(family, type, proto)
+
+    def connect(self, sockaddr) -> None:
+        _StalledConnect.attempts.append((sockaddr, self._timeout))
+        raise ConnectionRefusedError(111, "Connection refused")
+
+
+def test_unopenable_address_family_falls_through_to_the_next_address(monkeypatch):
+    # socket.create_connection builds each socket inside its try, so a host that cannot open
+    # an IPv6 socket still reaches 127.0.0.1. connect_by_deadline must do the same.
+    deadline = time.monotonic() + 5.0
+    opener = ew._local_opener(deadline)  # built before the patch: its socket subclass is real
+    _StalledConnect.attempts = []
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 9, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9)),
+        ],
+    )
+    monkeypatch.setattr(socket, "socket", _NoIPv6Socket)
+    with pytest.raises(OSError):  # the IPv4 refusal, wrapped by urllib in URLError
+        opener.open("http://localhost:9/mcp")
+    # The IPv6 construction failure did not end the loop: the IPv4 address was still tried.
+    assert [addr for addr, _ in _StalledConnect.attempts] == [("127.0.0.1", 9)]
+
+
 def test_slow_bus_takes_the_wake_on_error_path():
     port, _ = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
     hit = '2026-12-11T00:00:00Z [pid 1] worklist: {"agent":"seat-a","message_ids":[7]}'
