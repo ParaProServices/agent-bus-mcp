@@ -14,16 +14,19 @@ authors = [{ name = "David O'Rourke" }]
 dependencies = [
     "mcp>=1.30.0,<2",
     "pydantic>=2.0.0",
+    "uvicorn>=0.30.0",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "httpx>=0.27.0",
     "pytest>=8.0.0",
     "ruff>=0.6.0",
 ]
 
 [project.scripts]
 agent-bus-mcp = "agent_bus_mcp.server:main"
+agent-bus-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
 

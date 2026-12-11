@@ -36,6 +36,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -426,9 +427,72 @@ def _get_win_dlls() -> tuple[Any, Any]:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     advapi32.GetTokenInformation.restype = ctypes.c_int
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
 
     _WIN_DLLS = (kernel32, advapi32)
     return _WIN_DLLS
+
+
+def current_user_sid_string() -> str:
+    """Return the Windows SID string (e.g. ``S-1-5-21-...``) of the current process user."""
+    kernel32, advapi32 = _get_win_dlls()
+    _buf, user_sid = _current_process_user_sid_buffer()
+    p_str = ctypes.c_wchar_p()
+    if not advapi32.ConvertSidToStringSidW(user_sid, ctypes.byref(p_str)):
+        raise BusAuthConfigError(
+            "token_acl_unreadable",
+            f"ConvertSidToStringSidW failed (winerr={ctypes.get_last_error()})",
+        )
+    try:
+        sid_text = p_str.value or ""
+        if not sid_text.startswith("S-"):
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                "ConvertSidToStringSidW returned an invalid SID string",
+            )
+        return sid_text
+    finally:
+        if p_str.value is not None:
+            kernel32.LocalFree(ctypes.cast(p_str, ctypes.c_void_p))
+
+
+def protect_windows_path(path: Path, *, is_dir: bool = False) -> None:
+    """Apply SE_DACL_PROTECTED + strict allowlist (current user, SYSTEM, Administrators)."""
+    if os.name != "nt":
+        return
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    user_sid = current_user_sid_string()
+    inherit = "(OI)(CI)" if is_dir else ""
+    grants = [
+        f"*{user_sid}:{inherit}F",
+        f"*S-1-5-18:{inherit}F",
+        f"*S-1-5-32-544:{inherit}F",
+    ]
+    proc = subprocess.run(
+        ["icacls", str(anchored), "/inheritance:r", "/grant:r", *grants],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise PermissionError(
+            f"failed to set protected Windows DACL on {anchored} (rc={proc.returncode})"
+        )
+    _verify_windows_dacl(anchored)
+
+
+def verify_windows_protected_path(path: Path, *, check_parent: bool = True) -> None:
+    """Verify non-reparse + protected strict Windows DACL on path (and optionally parent)."""
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    _verify_windows_dacl(anchored)
+    if check_parent:
+        _verify_parent_dir_acl(anchored.parent)
 
 
 def _current_process_user_sid_buffer() -> tuple[Any, ctypes.c_void_p]:
