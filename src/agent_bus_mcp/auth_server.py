@@ -1544,7 +1544,12 @@ class BusAuthMiddleware:
                 suppressed = 0
             else:
                 allowed = True
-                suppressed = self._tripwire_alarm_suppressed.pop(key, 0)
+                if key[0] == "_overflow" or key[1] == "_overflow":
+                    # Never attach a shared overflow bucket's suppressed count to a
+                    # specific peer's alarm row; leave it for the aggregate summary.
+                    suppressed = 0
+                else:
+                    suppressed = self._tripwire_alarm_suppressed.pop(key, 0)
         if flush_payload is not None:
             self.instance.audit_logger.log_alarm(flush_payload)
         if not allowed:

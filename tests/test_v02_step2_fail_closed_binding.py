@@ -1631,3 +1631,67 @@ def test_a3_addr_is_loopback_ipv4_mapped_and_ipv6_cases() -> None:
     assert auth_server._is_loopback_ip("::ffff:127.0.0.1") is True
     assert auth_server._is_loopback_ip("::ffff:10.0.0.1") is False
     assert auth_server._is_loopback_ip("::127.0.0.1") is False
+
+
+def test_tripwire_overflow_suppressed_count_not_attributed_to_other_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overflow bucket suppressed counts stay in the aggregate summary (by_peer['_overflow']), never on another peer's row."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    log_dir = tmp_path / "b4_overflow_logs"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=tmp_path / "no_keys.json",
+        allow_missing_keys=True,
+        log_dir=log_dir,
+        port=18837,
+        tripwire_alarm_rate_per_sec=0.001,
+        tripwire_alarm_burst=2.0,
+        tripwire_alarm_flush_interval_seconds=60.0,
+    )
+    mw = inst.asgi_app
+    event = "undeclared_tunnel_non_loopback_peer"
+
+    try:
+        # Fill the dedicated bucket cap (64 distinct peers)
+        for i in range(mw._MAX_TRIPWIRE_ALARM_KEYS):
+            assert mw._emit_tripwire_alarm(
+                {"event": event, "ts": time.time(), "peer_ip": f"203.0.113.{i + 1}"}
+            )
+
+        # Peer A hits the shared (event, "_overflow") bucket: 2 emitted (burst=2), 3 suppressed
+        for _ in range(5):
+            mw._emit_tripwire_alarm(
+                {"event": event, "ts": time.time(), "peer_ip": "198.51.100.201"}
+            )
+        assert mw._tripwire_alarm_suppressed[(event, "_overflow")] == 3
+
+        # Refill the overflow bucket; Peer B emits an alarm row -> must NOT carry Peer A's suppressed_count
+        mw._tripwire_alarm_buckets[(event, "_overflow")]._tokens = 1.0
+        assert mw._emit_tripwire_alarm(
+            {"event": event, "ts": time.time(), "peer_ip": "198.51.100.202"}
+        )
+    finally:
+        inst.close()
+
+    alarms = [
+        json.loads(line)
+        for line in (log_dir / "auth-alarms.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    peer_b_rows = [
+        a
+        for a in alarms
+        if a.get("event") == event and a.get("peer_ip") == "198.51.100.202"
+    ]
+    assert len(peer_b_rows) == 1
+    assert "suppressed_count" not in peer_b_rows[0]
+
+    summaries = [
+        a for a in alarms if a.get("event") == "tripwire_alarms_suppressed_summary"
+    ]
+    assert len(summaries) == 1
+    assert summaries[0]["total_suppressed"] == 3
+    assert summaries[0]["by_peer"].get("_overflow") == 3
