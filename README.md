@@ -69,8 +69,12 @@ the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
 
 - **No active key:** the bus starts in `off` mode and accepts requests without a bearer token.
   This is the only case where the shipped harness templates work without credentials.
-- **At least one active key:** the bus starts in `enforce` mode. A request without a valid
-  `Authorization: Bearer <token>` header gets HTTP `401`.
+- **At least one active key:** the bus starts in `enforce` mode by default, and a request without
+  a valid `Authorization: Bearer <token>` header gets HTTP `401` — unless the operator explicitly
+  requested `off`/`shadow` with a valid, not-yet-expired loopback-only
+  `--allow-insecure-override-until` / `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` deadline (see below). In
+  that case tokenless requests are accepted until the deadline passes, at which point the bus
+  snaps to `enforce` on the next request, with no restart.
 - **First key on a running bus:** the bus re-reads its registry while running, so minting the
   first key switches a bus that started in `off` mode to `enforce` without a restart. Clients
   configured without a bearer token start getting `401` at that moment.
@@ -92,9 +96,15 @@ Keys are managed offline with `agent-bus-admin` (also installed as `agent-bus-au
 ```bash
 agent-bus-admin --registry <auth_keys.json> mint --seat <seat> --output-dir <new-private-dir>
 agent-bus-admin --registry <auth_keys.json> list
-agent-bus-admin --registry <auth_keys.json> rotate --seat <seat> --output-dir <new-private-dir>
+agent-bus-admin --registry <auth_keys.json> rotate --seat <seat> --output-dir <rotated-private-dir>
 agent-bus-admin --registry <auth_keys.json> revoke --key-id <kid>
 ```
+
+Each `--output-dir` must not already exist, and its parent directory must already exist as a
+private, absolute, non-symlinked directory owned by the current user (strict DACL on Windows);
+`mint` and `rotate` both refuse to start otherwise. Use a *different*, not-yet-created
+`--output-dir` for `rotate` than the one `mint` used — `mint` already created that directory, so
+`rotate` fails on it with `Bus key administration failed (FileExistsError).`
 
 `mint` writes the bearer token to `bus.token` in the output directory. `agent-bus-admin --help`
 and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list every option.
@@ -137,7 +147,7 @@ Client library (`auth_client.py`, for Python clients that send a bearer token):
 | --- | --- | --- |
 | `AGENT_BUS_SEAT` | *(none)* | The seat this client acts as. Required in the process environment for seat clients that send or read bodies; read-only pollers may take it from a `.env.local` in the git worktree instead |
 | `AGENT_BUS_SERVICE_PRINCIPAL` | *(none)* | The principal a service daemon acts as (required for service clients) |
-| `AGENT_BUS_AUTH_ROOT` | `/etc/agent-bus-auth` (POSIX), `%PROGRAMDATA%gent-bus-auth` (Windows) | Root of the per-seat token layout |
+| `AGENT_BUS_AUTH_ROOT` | `/etc/agent-bus-auth` (POSIX), `%PROGRAMDATA%\agent-bus-auth` (Windows) | Root of the per-seat token layout |
 | `AGENT_BUS_TOKEN_FILE` | *(derived from the root)* | Explicit token file; if set and missing, the client fails closed |
 | `AGENT_BUS_REQUIRE_TOKEN` | *(unset)* | `1`, `true` or `yes` turns off the token-less fallback for seat clients; an unrecognized value is an error |
 
