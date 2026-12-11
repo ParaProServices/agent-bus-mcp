@@ -1228,7 +1228,8 @@ class AuthKeyStore:
                 raise ValueError("auth_keys.json key timestamps must be finite")
             # A record revoked as of this parse can never authenticate again, so a
             # check that depends only on the reader's broadcast set must not reject
-            # the whole registry for it (#34). Structural checks still apply to it.
+            # the whole registry for it (#34): bus/service ``machine`` and the facade's
+            # broadcast-set tests. Structural and reserved-name checks still apply to it.
             revoked = revoked_at is not None and revoked_at <= now
 
             if "machine" in item:
@@ -1277,7 +1278,9 @@ class AuthKeyStore:
                     raise ValueError(
                         f"facade key {kid!r} must have empty roles"
                     )
-                if machine != "external" or machine in broadcast_set:
+                if machine != "external" or (
+                    not revoked and machine in broadcast_set
+                ):
                     raise ValueError(
                         f"facade key {kid!r} must have machine='external'"
                     )
@@ -1292,7 +1295,7 @@ class AuthKeyStore:
                 for rec in allowed_recipients:
                     rec_canon, _ = canonicalize_sender_name(rec)
                     if (
-                        rec in broadcast_set
+                        (not revoked and rec in broadcast_set)
                         or rec_canon in STATIC_RESERVED_SENDERS
                         or _is_forever_reserved(rec_canon)
                         or rec.startswith("channel:")
