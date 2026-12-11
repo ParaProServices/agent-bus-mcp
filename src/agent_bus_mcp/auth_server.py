@@ -54,6 +54,11 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Tool as MCPTool
 from pydantic import StrictBool, StrictFloat, StrictInt
 
+try:
+    import pydantic_core as _pydantic_core
+except ImportError:  # pragma: no cover -- FastMCP depends on pydantic_core
+    _pydantic_core = None
+
 from agent_bus_mcp import auth_client
 from agent_bus_mcp._credentials import credential_shape
 
@@ -61,7 +66,24 @@ _LOGGER = logging.getLogger("bus_auth_server")
 
 VALID_AUTH_MODES = frozenset({"off", "shadow", "enforce"})
 VALID_SCOPES = frozenset({"bus", "facade", "service"})
+VALID_ROLES = frozenset({"reviewer", "operator", "admin"})
 VALID_TUNNEL_MODES = frozenset({"cloudflare", "ngrok", "tailscale"})
+
+
+def _is_valid_utf8_str(value: str) -> bool:
+    """Return True if *value* encodes cleanly as UTF-8 (rejects lone surrogates)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _mcp_json_bytes(obj: Any) -> bytes:
+    """Serialize *obj* identically to FastMCP's text-content JSON block (indent=2)."""
+    if _pydantic_core is not None:
+        return _pydantic_core.to_json(obj, fallback=str, indent=2)
+    return json.dumps(obj, indent=2, ensure_ascii=False, default=str).encode("utf-8")
 PROXY_FORWARDING_HEADERS = frozenset(
     {
         "forwarded",
@@ -495,6 +517,23 @@ def mint_token(
             f"invalid scope {resolved_scope!r}; expected one of {sorted(VALID_SCOPES)}"
         )
 
+    roles_list = list(roles)
+    if not all(isinstance(r, str) and r in VALID_ROLES for r in roles_list):
+        raise ValueError(
+            f"invalid roles {roles_list!r}; expected subset of {sorted(VALID_ROLES)}"
+        )
+    if allowed_threads is not None:
+        threads_list = list(allowed_threads)
+        if not all(
+            isinstance(t, str) and t.strip() and _is_valid_utf8_str(t)
+            for t in threads_list
+        ):
+            raise ValueError(
+                "allowed_threads must contain non-empty valid UTF-8 strings"
+            )
+    else:
+        threads_list = None
+
     if resolved_scope == "service":
         resolved_kind = "service" if principal_kind is None else principal_kind
         resolved_class = "service" if client_class is None else client_class
@@ -535,10 +574,10 @@ def mint_token(
         "principal_kind": resolved_kind,
         "client_class": resolved_class,
         "machine": resolved_machine,
-        "roles": sorted(set(roles)),
+        "roles": sorted(set(roles_list)),
         "allowed_tools": tools,
         "allowed_threads": (
-            sorted(set(allowed_threads)) if allowed_threads is not None else None
+            sorted(set(threads_list)) if threads_list is not None else None
         ),
         "allowed_channels": sorted(set(allowed_channels or ())),
         "allowed_recipients": sorted(set(allowed_recipients or ())),
@@ -851,6 +890,11 @@ class AuthKeyStore:
 
             new_revoked = p.revoked_at
             new_expires = p.expires_at
+            broadcast_set = (
+                self._broadcast_inboxes
+                if self._broadcast_inboxes is not None
+                else _broadcast_inboxes_from_env()
+            )
             for item in matching:
                 raw_secret = item.get("secret_sha256")
                 if (
@@ -860,6 +904,94 @@ class AuthKeyStore:
                         raw_secret.lower().encode("ascii"),
                         rec.secret_sha256.lower().encode("ascii"),
                     )
+                ):
+                    new_revoked = (
+                        now if new_revoked is None else min(new_revoked, now)
+                    )
+                # Tighten-only: any change to authorization/scope fields on a known key_id
+                # in a rejected registry revokes the key so narrowed authority never fails open.
+                raw_seat = item.get("seat")
+                raw_pk = item.get("principal_kind", "seat")
+                raw_scope = item.get("scope")
+                if raw_scope is None:
+                    if raw_pk == "service":
+                        eff_scope: Any = "service"
+                    elif raw_pk == "facade":
+                        eff_scope = "facade"
+                    else:
+                        eff_scope = "bus"
+                else:
+                    eff_scope = raw_scope
+                if "machine" in item:
+                    eff_machine: Any = item["machine"]
+                elif eff_scope == "facade":
+                    eff_machine = "external"
+                elif broadcast_set:
+                    eff_machine = sorted(broadcast_set)[0]
+                else:
+                    eff_machine = ""
+
+                raw_roles = item.get("roles")
+                cand_roles: frozenset[str] | None
+                if raw_roles is None:
+                    cand_roles = frozenset()
+                elif isinstance(raw_roles, list) and all(
+                    isinstance(r, str) for r in raw_roles
+                ):
+                    cand_roles = frozenset(raw_roles)
+                else:
+                    cand_roles = None
+
+                raw_tools = item.get("allowed_tools")
+                cand_tools = (
+                    frozenset(raw_tools)
+                    if isinstance(raw_tools, list)
+                    and all(isinstance(t, str) for t in raw_tools)
+                    else None
+                )
+
+                raw_threads = item.get("allowed_threads")
+                threads_malformed = False
+                if raw_threads is None:
+                    cand_threads: frozenset[str] | None = None
+                elif isinstance(raw_threads, list) and all(
+                    isinstance(t, str) for t in raw_threads
+                ):
+                    cand_threads = frozenset(raw_threads)
+                else:
+                    cand_threads = None
+                    threads_malformed = True
+
+                raw_channels = item.get("allowed_channels")
+                if raw_channels is None:
+                    cand_channels: frozenset[str] | None = frozenset()
+                elif isinstance(raw_channels, list) and all(
+                    isinstance(ch, str) for ch in raw_channels
+                ):
+                    cand_channels = frozenset(raw_channels)
+                else:
+                    cand_channels = None
+
+                raw_recipients = item.get("allowed_recipients")
+                if raw_recipients is None:
+                    cand_recipients: frozenset[str] | None = frozenset()
+                elif isinstance(raw_recipients, list) and all(
+                    isinstance(rc, str) for rc in raw_recipients
+                ):
+                    cand_recipients = frozenset(raw_recipients)
+                else:
+                    cand_recipients = None
+
+                if (
+                    raw_seat != p.seat
+                    or eff_scope != p.scope
+                    or eff_machine != p.machine
+                    or cand_roles != p.roles
+                    or cand_tools != p.allowed_tools
+                    or threads_malformed
+                    or cand_threads != p.allowed_threads
+                    or cand_channels != p.allowed_channels
+                    or cand_recipients != p.allowed_recipients
                 ):
                     new_revoked = (
                         now if new_revoked is None else min(new_revoked, now)
@@ -1000,6 +1132,12 @@ class AuthKeyStore:
                 isinstance(r, str) for r in raw_roles
             ):
                 raise ValueError(f"roles must be a list of strings for key_id={kid!r}")
+            unknown_roles = sorted(set(raw_roles) - VALID_ROLES)
+            if unknown_roles:
+                raise ValueError(
+                    f"unknown role(s) {unknown_roles!r} for key_id={kid!r}; "
+                    f"expected subset of {sorted(VALID_ROLES)}"
+                )
             roles = frozenset(raw_roles)
 
             tools = item.get("allowed_tools")
@@ -1016,10 +1154,11 @@ class AuthKeyStore:
             raw_threads = item.get("allowed_threads")
             if raw_threads is not None:
                 if not isinstance(raw_threads, list) or not all(
-                    isinstance(t, str) and t.strip() for t in raw_threads
+                    isinstance(t, str) and t.strip() and _is_valid_utf8_str(t)
+                    for t in raw_threads
                 ):
                     raise ValueError(
-                        f"allowed_threads must be a list of non-empty strings for key_id={kid!r}"
+                        f"allowed_threads must be a list of non-empty valid UTF-8 strings for key_id={kid!r}"
                     )
                 allowed_threads: frozenset[str] | None = frozenset(raw_threads)
             else:
@@ -2361,8 +2500,37 @@ class AuthenticatedBusInstance:
             }
         )
 
+    def _precreate_private_db_files(self) -> None:
+        """Atomically pre-create missing DB/WAL/SHM files with private permissions.
+
+        Eliminates the inherited-ACL window between SQLite creating ``bus.db``,
+        ``bus.db-wal``, or ``bus.db-shm`` and post-creation ACL tightening.
+        Existing files are never overwritten or truncated.
+        """
+        for p in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            if os.name == "nt":
+                auth_client.create_private_empty_file_windows(p)
+            else:
+                flags = (
+                    os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_WRONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                try:
+                    fd = os.open(str(p), flags, 0o600)
+                    os.close(fd)
+                except FileExistsError:
+                    pass
+
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
+        self._precreate_private_db_files()
+        self._protect_db_files()
         c = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
@@ -2418,16 +2586,7 @@ class AuthenticatedBusInstance:
     def _init_db(self) -> None:
         _mkdir_private_ancestors(self.db_path.parent)
         self._protect_db_files()
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(str(self.db_path), flags, 0o600)
-            os.close(fd)
-        except FileExistsError:
-            st = os.lstat(self.db_path)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise PermissionError(
-                    f"Refusing symlink or non-regular database file: {self.db_path}"
-                ) from None
+        self._precreate_private_db_files()
         self._protect_db_files()
         with self._conn() as c:
             c.execute("BEGIN")
@@ -2636,10 +2795,15 @@ class AuthenticatedBusInstance:
         *,
         ctx: AuthContext,
         alarm: bool = False,
+        swallow_errors: bool = False,
     ) -> None:
-        """Emit JSONL audit/alarm log rows and optional bus security alert best-effort.
+        """Emit JSONL audit/alarm log rows and optional bus security alert.
 
-        Never raises after a database transaction has already committed.
+        When ``swallow_errors=True`` (used by post-commit callers where the DB
+        mutation and ``auth_audit`` row have already committed atomically) and
+        ``alarm`` is False, logging faults are reported to stderr instead of
+        turning a committed write into an error. Rejection and ``alarm=True``
+        paths always propagate emission failures.
         """
         try:
             self.audit_logger.log_request(log_row)
@@ -2703,7 +2867,9 @@ class AuthenticatedBusInstance:
                             ),
                         )
                     c.execute("COMMIT")
-        except Exception as exc:  # noqa: BLE001 -- best-effort post-commit logging
+        except Exception as exc:  # noqa: BLE001 -- best-effort only for non-alarm post-commit logging
+            if not swallow_errors or alarm:
+                raise
             try:
                 sys.stderr.write(
                     f"agent-bus audit log emission failed ({type(exc).__name__})\n"
@@ -3484,7 +3650,9 @@ class AuthenticatedBusInstance:
                 }
 
             if send_audit_row is not None:
-                inst.emit_audit_log(send_audit_row, ctx=ctx, alarm=False)
+                inst.emit_audit_log(
+                    send_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                )
 
             result: dict[str, Any] = {"ok": True, "message_id": mid, "to": to_agent}
             if idem_val is not None:
@@ -3626,8 +3794,12 @@ class AuthenticatedBusInstance:
                 msgs = all_msgs
                 truncated = False
             else:
-                def _json_utf8_len(obj: Any) -> int:
-                    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+                def _mcp_json_len(obj: Any) -> int:
+                    return len(_mcp_json_bytes(obj))
+
+                def _indented_item_len(obj: Any) -> int:
+                    raw = _mcp_json_bytes(obj)
+                    return len(raw) + 4 * (raw.count(b"\n") + 1)
 
                 def _fit_str_prefix(
                     text: str,
@@ -3648,13 +3820,27 @@ class AuthenticatedBusInstance:
                     return text[:lo]
 
                 budget = inst.read_byte_budget
-                full_plain_reply: dict[str, Any] = {
-                    "ok": True,
-                    "agent": eff,
-                    "count": len(all_msgs),
-                    "messages": all_msgs,
-                }
-                if _json_utf8_len(full_plain_reply) <= budget:
+                plain_env_bytes = _mcp_json_len(
+                    {
+                        "ok": True,
+                        "agent": eff,
+                        "count": len(all_msgs),
+                        "messages": [],
+                    }
+                )
+                running_plain = plain_env_bytes
+                fits_plain = running_plain <= budget
+                cached_item_bytes: list[int] = []
+                if fits_plain:
+                    for idx, item in enumerate(all_msgs):
+                        ib = _indented_item_len(item)
+                        cached_item_bytes.append(ib)
+                        running_plain += (4 + ib) if idx == 0 else (2 + ib)
+                        if running_plain > budget:
+                            fits_plain = False
+                            break
+
+                if fits_plain:
                     msgs = all_msgs
                     truncated = False
                 else:
@@ -3671,8 +3857,8 @@ class AuthenticatedBusInstance:
                     }
                     if since_id:
                         trunc_env_sample["next_since_id"] = max_id_sample
-                    trunc_env_bytes = _json_utf8_len(trunc_env_sample) - 2
-                    if trunc_env_bytes + 2 > budget:
+                    trunc_env_bytes = _mcp_json_len(trunc_env_sample)
+                    if trunc_env_bytes > budget:
                         return {
                             "ok": False,
                             "error": "read_byte_budget_exceeded",
@@ -3684,18 +3870,22 @@ class AuthenticatedBusInstance:
                         }
 
                     msgs = []
-                    used_msgs_bytes = 2  # "[]"
+                    used_total = trunc_env_bytes
                     truncated = True
-                    for item in all_msgs:
-                        item_bytes = _json_utf8_len(item)
-                        sep = 2 if msgs else 0  # ", " between list items
-                        if (trunc_env_bytes + used_msgs_bytes + sep + item_bytes) <= budget:
+                    for idx, item in enumerate(all_msgs):
+                        item_bytes = (
+                            cached_item_bytes[idx]
+                            if idx < len(cached_item_bytes)
+                            else _indented_item_len(item)
+                        )
+                        delta = (4 + item_bytes) if not msgs else (2 + item_bytes)
+                        if (used_total + delta) <= budget:
                             msgs.append(item)
-                            used_msgs_bytes += sep + item_bytes
+                            used_total += delta
                             continue
 
                         if not msgs:
-                            item_budget = max(0, budget - trunc_env_bytes - 2)
+                            item_budget = max(0, budget - trunc_env_bytes - 4)
                             orig_body = item.get("body")
                             body_is_str = isinstance(orig_body, str)
                             fitted: dict[str, Any] | None = None
@@ -3704,10 +3894,12 @@ class AuthenticatedBusInstance:
                                 cand["body_chars"] = len(orig_body)
                                 cand["body_truncated"] = True
                                 cand["body"] = ""
-                                if _json_utf8_len(cand) <= item_budget:
+                                if _indented_item_len(cand) <= item_budget:
                                     cand["body"] = _fit_str_prefix(
                                         orig_body,
-                                        lambda s, c=cand: _json_utf8_len({**c, "body": s}),
+                                        lambda s, c=cand: _indented_item_len(
+                                            {**c, "body": s}
+                                        ),
                                         item_budget,
                                     )
                                     fitted = cand
@@ -3733,35 +3925,38 @@ class AuthenticatedBusInstance:
                                     "full_bytes": item_bytes,
                                     "note": "use get_message for full content",
                                 }
-                                if _json_utf8_len(stub) > item_budget:
+                                if _indented_item_len(stub) > item_budget:
                                     stub["from_agent"] = ""
                                     stub["from_agent_truncated"] = True
                                     stub["from_agent"] = _fit_str_prefix(
                                         orig_from,
-                                        lambda s, st=stub: _json_utf8_len(
+                                        lambda s, st=stub: _indented_item_len(
                                             {**st, "from_agent": s}
                                         ),
-                                        max(0, item_budget - 36),
+                                        max(0, item_budget - 40),
                                     )
-                                if _json_utf8_len(stub) > item_budget:
+                                if _indented_item_len(stub) > item_budget:
                                     stub["to_agent"] = ""
                                     stub["to_agent_truncated"] = True
                                     stub["to_agent"] = _fit_str_prefix(
                                         orig_to,
-                                        lambda s, st=stub: _json_utf8_len(
+                                        lambda s, st=stub: _indented_item_len(
                                             {**st, "to_agent": s}
                                         ),
                                         item_budget,
                                     )
-                                if _json_utf8_len(stub) <= item_budget:
+                                if _indented_item_len(stub) <= item_budget:
                                     if isinstance(orig_thread, str):
                                         thread_budget = max(
-                                            0, item_budget - (32 if subj_str else 0)
+                                            0, item_budget - (36 if subj_str else 0)
                                         )
-                                        if _json_utf8_len({**stub, "thread": orig_thread}) <= thread_budget:
+                                        if (
+                                            _indented_item_len({**stub, "thread": orig_thread})
+                                            <= thread_budget
+                                        ):
                                             stub["thread"] = orig_thread
                                         elif (
-                                            _json_utf8_len(
+                                            _indented_item_len(
                                                 {**stub, "thread_truncated": True, "thread": ""}
                                             )
                                             <= thread_budget
@@ -3769,16 +3964,19 @@ class AuthenticatedBusInstance:
                                             stub["thread_truncated"] = True
                                             stub["thread"] = _fit_str_prefix(
                                                 orig_thread,
-                                                lambda s, st=stub: _json_utf8_len(
+                                                lambda s, st=stub: _indented_item_len(
                                                     {**st, "thread": s}
                                                 ),
                                                 thread_budget,
                                             )
                                     if subj_str:
-                                        if _json_utf8_len({**stub, "subject": subj_str}) <= item_budget:
+                                        if (
+                                            _indented_item_len({**stub, "subject": subj_str})
+                                            <= item_budget
+                                        ):
                                             stub["subject"] = subj_str
                                         elif (
-                                            _json_utf8_len(
+                                            _indented_item_len(
                                                 {**stub, "subject_truncated": True, "subject": ""}
                                             )
                                             <= item_budget
@@ -3786,12 +3984,12 @@ class AuthenticatedBusInstance:
                                             stub["subject_truncated"] = True
                                             stub["subject"] = _fit_str_prefix(
                                                 subj_str,
-                                                lambda s, st=stub: _json_utf8_len(
+                                                lambda s, st=stub: _indented_item_len(
                                                     {**st, "subject": s}
                                                 ),
                                                 item_budget,
                                             )
-                                if _json_utf8_len(stub) > item_budget:
+                                if _indented_item_len(stub) > item_budget:
                                     minimal_with_note: dict[str, Any] = {
                                         "id": item["id"],
                                         "body_truncated": True,
@@ -3799,7 +3997,7 @@ class AuthenticatedBusInstance:
                                         "full_bytes": item_bytes,
                                         "note": "use get_message for full content",
                                     }
-                                    if _json_utf8_len(minimal_with_note) <= item_budget:
+                                    if _indented_item_len(minimal_with_note) <= item_budget:
                                         stub = minimal_with_note
                                     else:
                                         minimal_bare: dict[str, Any] = {
@@ -3808,7 +4006,7 @@ class AuthenticatedBusInstance:
                                             "oversized": True,
                                             "full_bytes": item_bytes,
                                         }
-                                        if _json_utf8_len(minimal_bare) <= item_budget:
+                                        if _indented_item_len(minimal_bare) <= item_budget:
                                             stub = minimal_bare
                                         else:
                                             return {
@@ -4320,7 +4518,9 @@ class AuthenticatedBusInstance:
                     )
                     return {"ok": False, "error": "forbidden_mutation"}
                 if ack_audit_row is not None:
-                    inst.emit_audit_log(ack_audit_row, ctx=ctx, alarm=False)
+                    inst.emit_audit_log(
+                        ack_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                    )
                 inst._touch(p.seat)
                 return {
                     "ok": True,
@@ -4588,7 +4788,9 @@ class AuthenticatedBusInstance:
                     )
                     return {"ok": False, "error": "forbidden_mutation"}
                 if complete_audit_row is not None:
-                    inst.emit_audit_log(complete_audit_row, ctx=ctx, alarm=False)
+                    inst.emit_audit_log(
+                        complete_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                    )
                 inst._touch(p.seat)
                 if outcome == "already_done":
                     return {
@@ -4715,6 +4917,15 @@ class AuthenticatedBusInstance:
             since_ts: StrictInt | StrictFloat = 0.0,
             limit: StrictInt = 50,
         ) -> dict[str, Any]:
+            """Read completed tasks (``done=1``), scoped under ``enforce``.
+
+            Under ``enforce`` (I10): seat keys see rows where they are a
+            participant (``from_agent`` or ``to_agent``) or a broadcast
+            recipient (``to_agent == machine``), matching ``get_message``.
+            Keys with ``allowed_threads`` see only those threads. Keys with
+            ``operator`` or ``admin`` roles see all completed rows unless
+            further narrowed by ``allowed_threads``.
+            """
             ctx = inst._current_ctx()
             p = ctx.principal
             enforced = inst._is_enforced(ctx, claimed_agent=agent or None)
@@ -4790,16 +5001,10 @@ class AuthenticatedBusInstance:
                     own_clauses = [
                         "from_agent=?",
                         "to_agent=?",
-                        "done_by=?",
-                        "authenticated_from_principal=?",
-                        "done_auth_principal=?",
                     ]
                     own_params: list[Any] = [
                         p.seat,
                         p.seat,
-                        p.seat,
-                        p.principal_id,
-                        p.principal_id,
                     ]
                     if p.machine in inst.broadcast_inboxes:
                         own_clauses.append("to_agent=?")

@@ -7,6 +7,7 @@ import asyncio
 import datetime
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ from typing import Any
 import httpx
 import pytest
 
-from agent_bus_mcp import auth_client, auth_server, server
+from agent_bus_mcp import auth_admin, auth_client, auth_server, server
 
 
 def _private_dir(tmp_path: Path, name: str) -> Path:
@@ -405,15 +406,16 @@ def test_i2_m2_read_inbox_serialized_budget_and_oversized_stub(tmp_path: Path) -
 
         # 5) Multi-message page whose complete plain reply fits budget is NOT truncated
         inst.tools["send_message"](
-            from_agent="seat-a", to_agent="seat-fit", subject="m1", body="a" * 200
+            from_agent="seat-a", to_agent="seat-fit", subject="m1", body="a" * 100
         )
         inst.tools["send_message"](
-            from_agent="seat-a", to_agent="seat-fit", subject="m2", body="b" * 200
+            from_agent="seat-a", to_agent="seat-fit", subject="m2", body="b" * 100
         )
         page_fit = inst.tools["read_inbox"](agent="seat-fit", unread_only=True)
         assert page_fit["ok"] is True
         assert page_fit["count"] == 2
         assert "truncated" not in page_fit
+        assert len(auth_server._mcp_json_bytes(page_fit)) <= 1000
         assert len(json.dumps(page_fit, ensure_ascii=False).encode("utf-8")) <= 1000
     finally:
         inst.close()
@@ -831,7 +833,7 @@ def test_read_changelog_allowed_threads_exact_nul_matching(
     tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b")
     tok_rev, rec_rev, _ = auth_server.mint_token(
         seat="seat-rev",
-        roles=["seat", "reviewer"],
+        roles=["reviewer"],
         allowed_threads=["prefix\x00suffix"],
     )
     auth_server.write_auth_keys_file(reg_path, [rec_a, rec_b, rec_rev])
@@ -935,3 +937,443 @@ def test_read_inbox_budget_strict_for_long_agent_and_long_sender_thread(
         assert len(raw2) <= 1000, f"bounded error exceeded 1000 bytes: {len(raw2)}"
     finally:
         inst.close()
+
+
+def _parse_mcp_raw_result(resp: httpx.Response) -> dict[str, Any]:
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    ctype = resp.headers.get("content-type", "")
+    if "text/event-stream" in ctype:
+        data_lines = [
+            line[len("data:") :].strip()
+            for line in resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        payload = json.loads(data_lines[-1])
+    else:
+        payload = resp.json()
+    return payload["result"]
+
+
+async def _call_tool_raw(
+    client: httpx.AsyncClient,
+    *,
+    token: str | None,
+    name: str,
+    arguments: dict[str, Any],
+    host: str,
+) -> dict[str, Any]:
+    resp = await client.post(
+        "/mcp",
+        headers=_mcp_headers(token, host=host),
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    return _parse_mcp_raw_result(resp)
+
+
+def test_read_inbox_mcp_text_block_stays_within_budget(tmp_path: Path) -> None:
+    """T2 #1 / CodeRabbit 4892819670: FastMCP indent=2 text block obeys read_byte_budget."""
+    # Case A: 1 oversized message (5,000-char body) at budget=1000
+    inst1 = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus_mcp_budget1.db",
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_mcp_budget1"),
+        mode="off",
+        port=18791,
+        read_byte_budget=1000,
+    )
+    # Case B: 40 short messages (20-char bodies) at budget=4000
+    inst2 = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus_mcp_budget2.db",
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_mcp_budget2"),
+        mode="off",
+        port=18792,
+        read_byte_budget=4000,
+    )
+    try:
+        assert inst1.tools["send_message"](
+            from_agent="seat-a",
+            to_agent="seat-b",
+            subject="big",
+            body="x" * 5000,
+        )["ok"]
+        for i in range(40):
+            assert inst2.tools["send_message"](
+                from_agent="seat-a",
+                to_agent="seat-b",
+                subject=f"msg-{i}",
+                body="y" * 20,
+            )["ok"]
+
+        async def _run() -> None:
+            async with inst1.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst1.asgi_app),
+                    base_url="http://127.0.0.1:18791",
+                ) as client:
+                    raw1 = await _call_tool_raw(
+                        client,
+                        token=None,
+                        name="read_inbox",
+                        arguments={"agent": "seat-b", "unread_only": True},
+                        host="127.0.0.1:18791",
+                    )
+                    text1 = raw1["content"][0]["text"]
+                    assert len(text1.encode("utf-8")) <= 1000, (
+                        f"1-msg MCP text block exceeded 1000 bytes: {len(text1.encode('utf-8'))}"
+                    )
+
+            async with inst2.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst2.asgi_app),
+                    base_url="http://127.0.0.1:18792",
+                ) as client:
+                    raw2 = await _call_tool_raw(
+                        client,
+                        token=None,
+                        name="read_inbox",
+                        arguments={"agent": "seat-b", "unread_only": True, "limit": 40},
+                        host="127.0.0.1:18792",
+                    )
+                    text2 = raw2["content"][0]["text"]
+                    assert len(text2.encode("utf-8")) <= 4000, (
+                        f"40-msg MCP text block exceeded 4000 bytes: {len(text2.encode('utf-8'))}"
+                    )
+
+        asyncio.run(_run())
+    finally:
+        inst1.close()
+        inst2.close()
+
+
+def test_read_inbox_short_circuits_oversized_page_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CodeRabbit 4892819680: plain-page sizing stops as soon as running bytes exceed budget."""
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus_shortcircuit.db",
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_shortcircuit"),
+        mode="off",
+        read_byte_budget=1000,
+    )
+    try:
+        for i in range(20):
+            assert inst.tools["send_message"](
+                from_agent="seat-a",
+                to_agent="seat-b",
+                subject=f"big-{i}",
+                body="z" * 2000,
+            )["ok"]
+
+        real_ser = auth_server._mcp_json_bytes
+        measured_msg_ids: set[int] = set()
+
+        def _spy_ser(obj: Any) -> bytes:
+            if isinstance(obj, dict) and "id" in obj and "body" in obj:
+                measured_msg_ids.add(int(obj["id"]))
+            return real_ser(obj)
+
+        monkeypatch.setattr(auth_server, "_mcp_json_bytes", _spy_ser)
+        res = inst.tools["read_inbox"](agent="seat-b", unread_only=True, limit=20)
+        assert res["ok"] is True
+        assert res["truncated"] is True
+        assert len(measured_msg_ids) == 1, (
+            f"expected short-circuit after 1 oversized item, serialized {len(measured_msg_ids)}"
+        )
+    finally:
+        inst.close()
+
+
+def test_read_changelog_refuses_off_era_done_by_non_participant(
+    tmp_path: Path,
+) -> None:
+    """T2 #2: read_changelog matches get_message — off-era done_by non-participant is excluded."""
+    db = tmp_path / "bus_off_era.db"
+    key_dir = _private_dir(tmp_path, "keys_off_era")
+    reg_path = key_dir / "auth_keys.json"
+    tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b")
+    tok_c, rec_c, _ = auth_server.mint_token(seat="seat-c")
+    tok_x, rec_x, _ = auth_server.mint_token(seat="seat-x")
+    auth_server.write_auth_keys_file(reg_path, [rec_b, rec_c, rec_x])
+
+    # Seed an off-era message seat-b -> seat-c completed by seat-x
+    off_inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_off_era_seed"),
+        mode="off",
+    )
+    try:
+        sent = off_inst.tools["send_message"](
+            from_agent="seat-b",
+            to_agent="seat-c",
+            subject="private-bc",
+            body="secret-bc-body",
+            thread="private-thread",
+        )
+        mid = sent["message_id"]
+        assert off_inst.tools["complete_message"](
+            agent="seat-x", message_id=mid, result="completed-off-era"
+        )["ok"]
+    finally:
+        off_inst.close()
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=reg_path,
+        log_dir=_private_dir(tmp_path, "logs_off_era_enf"),
+        mode="enforce",
+        port=18793,
+    )
+    try:
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst.asgi_app),
+                    base_url="http://127.0.0.1:18793",
+                ) as client:
+                    gm = await _call_tool(
+                        client,
+                        token=tok_x,
+                        name="get_message",
+                        arguments={"agent": "seat-x", "message_id": mid},
+                        host="127.0.0.1:18793",
+                    )
+                    assert gm["ok"] is False
+                    assert gm["error"] == "forbidden_read"
+
+                    cl = await _call_tool(
+                        client,
+                        token=tok_x,
+                        name="read_changelog",
+                        arguments={},
+                        host="127.0.0.1:18793",
+                    )
+                    assert cl["ok"] is True
+                    assert cl["entries"] == []
+
+                    # Participants still see it
+                    cl_b = await _call_tool(
+                        client,
+                        token=tok_b,
+                        name="read_changelog",
+                        arguments={},
+                        host="127.0.0.1:18793",
+                    )
+                    assert [e["id"] for e in cl_b["entries"]] == [mid]
+
+        asyncio.run(_run())
+    finally:
+        inst.close()
+
+
+def test_alarm_audit_emission_failure_propagates_while_post_commit_swallows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T2 #3: alarm=True rejection paths propagate logging errors; post-commit ok logs swallow."""
+    key_dir = _private_dir(tmp_path, "keys_alarm_prop")
+    reg_path = key_dir / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b")
+    auth_server.write_auth_keys_file(reg_path, [rec_a, rec_b])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus_alarm_prop.db",
+        auth_keys_path=reg_path,
+        log_dir=_private_dir(tmp_path, "logs_alarm_prop"),
+        mode="enforce",
+        port=18794,
+    )
+    try:
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst.asgi_app),
+                    base_url="http://127.0.0.1:18794",
+                ) as client:
+                    # 1. Post-commit send_message swallows log_request failure and returns committed id
+                    real_log_req = inst.audit_logger.log_request
+
+                    def _fail_req(_row: dict[str, Any]) -> None:
+                        raise OSError("disk full")
+
+                    monkeypatch.setattr(inst.audit_logger, "log_request", _fail_req)
+                    sent = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="send_message",
+                        arguments={
+                            "from_agent": "seat-a",
+                            "to_agent": "seat-b",
+                            "subject": "ok",
+                            "body": "committed",
+                        },
+                        host="127.0.0.1:18794",
+                    )
+                    assert sent["ok"] is True
+                    mid = sent["message_id"]
+                    monkeypatch.setattr(inst.audit_logger, "log_request", real_log_req)
+
+                    # 2. alarm=True rejection (forbidden_mutation) propagates log_alarm failure
+                    def _fail_alarm(_row: dict[str, Any]) -> None:
+                        raise RuntimeError("alarm sink down")
+
+                    monkeypatch.setattr(inst.audit_logger, "log_alarm", _fail_alarm)
+                    raw_rej = await _call_tool_raw(
+                        client,
+                        token=tok_a,
+                        name="ack_message",
+                        arguments={"agent": "seat-a", "message_id": mid},
+                        host="127.0.0.1:18794",
+                    )
+                    assert raw_rej.get("isError") is True
+                    assert "alarm sink down" in raw_rej["content"][0]["text"]
+
+        asyncio.run(_run())
+    finally:
+        inst.close()
+
+
+def test_unknown_roles_and_surrogate_threads_rejected(tmp_path: Path) -> None:
+    """T2 #4 & CodeRabbit 4892819693: unknown roles and lone-surrogate threads fail validation."""
+    with pytest.raises(ValueError, match="invalid roles"):
+        auth_server.mint_token(seat="seat-a", roles=("custom",))
+
+    with pytest.raises(ValueError, match="UTF-8"):
+        auth_server.mint_token(
+            seat="seat-a", roles=("reviewer",), allowed_threads=("bad\ud800",)
+        )
+
+    # Registry parse rejects unknown role
+    _, rec_ok, _ = auth_server.mint_token(seat="seat-a")
+    bad_role_rec = dict(rec_ok, roles=["custom"])
+    with pytest.raises(ValueError, match="unknown role"):
+        auth_server.AuthKeyStore._parse_entries([bad_role_rec])
+
+    # Registry parse rejects lone surrogate in allowed_threads
+    bad_thread_rec = dict(rec_ok, roles=["reviewer"], allowed_threads=["ok", "bad\ud800"])
+    with pytest.raises(ValueError, match="UTF-8"):
+        auth_server.AuthKeyStore._parse_entries([bad_thread_rec])
+
+    # CLI rejects unknown --role
+    reg_dir = _private_dir(tmp_path, "reg_bad_role")
+    with pytest.raises(SystemExit) as exc_info:
+        auth_admin.main(
+            [
+                "--registry",
+                str(reg_dir / "auth_keys.json"),
+                "mint",
+                "--seat",
+                "seat-a",
+                "--role",
+                "custom",
+                "--output-dir",
+                str(tmp_path / "out_bad_role"),
+            ]
+        )
+    assert exc_info.value.code != 0
+
+
+def test_defensive_revocation_on_narrowed_authority_in_rejected_registry(
+    tmp_path: Path,
+) -> None:
+    """T2 #5: rejected registry narrowing roles/tools/threads revokes those keys; unchanged sibling stays active."""
+    key_dir = _private_dir(tmp_path, "keys_narrow")
+    reg_path = key_dir / "auth_keys.json"
+    tok_op, rec_op, _ = auth_server.mint_token(seat="seat-op", roles=("operator",))
+    tok_tools, rec_tools, _ = auth_server.mint_token(seat="seat-tools")
+    tok_rev, rec_rev, _ = auth_server.mint_token(
+        seat="seat-rev", roles=("reviewer",), allowed_threads=("t1", "t2")
+    )
+    tok_keep, rec_keep, _ = auth_server.mint_token(seat="seat-keep")
+    auth_server.write_auth_keys_file(reg_path, [rec_op, rec_tools, rec_rev, rec_keep])
+
+    store = auth_server.AuthKeyStore(reg_path)
+    assert store.verify_bearer(f"Bearer {tok_op}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_tools}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_rev}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_keep}")[1] == "ok"
+
+    # Rewrite with narrowed roles/tools/threads alongside an invalid sibling entry
+    narrowed_op = dict(rec_op, roles=[])
+    narrowed_tools = dict(rec_tools, allowed_tools=["whoami"])
+    narrowed_rev = dict(rec_rev, allowed_threads=["t1"])
+    broken_entry = {"key_id": "bad!kid", "seat": "bad"}
+    auth_server.write_auth_keys_file(
+        reg_path, [narrowed_op, narrowed_tools, narrowed_rev, rec_keep, broken_entry]
+    )
+    store._stamp = None
+    with pytest.raises(ValueError):
+        store.reload()
+
+    assert store.verify_bearer(f"Bearer {tok_op}")[1] == "revoked_token"
+    assert store.verify_bearer(f"Bearer {tok_tools}")[1] == "revoked_token"
+    assert store.verify_bearer(f"Bearer {tok_rev}")[1] == "revoked_token"
+    assert store.verify_bearer(f"Bearer {tok_keep}")[1] == "ok"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only zero-window DACL test")
+def test_issue32_windows_db_and_sidecars_protected_before_first_sqlite_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T2 #6 (#32 AC1): bus.db, -wal, and -shm already carry SE_DACL_PROTECTED before sqlite3.connect."""
+    shared_dir = tmp_path / "shared_zero_window"
+    shared_dir.mkdir()
+    subprocess.run(
+        [
+            auth_client._windows_icacls_exe(),
+            str(shared_dir),
+            "/grant",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    db_path = shared_dir / "bus.db"
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+
+    real_connect = sqlite3.connect
+    checked_calls: list[int] = []
+
+    def _spy_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        if Path(str(database)) == db_path:
+            for f in (db_path, wal_path, shm_path):
+                assert f.exists(), f"{f.name} did not exist before sqlite3.connect"
+                auth_client._verify_windows_dacl(f)
+            checked_calls.append(1)
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(auth_server.sqlite3, "connect", _spy_connect)
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db_path,
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_zero_win_1"),
+        mode="off",
+    )
+    try:
+        assert len(checked_calls) >= 1
+    finally:
+        inst.close()
+
+    # After close(), SQLite removes -wal/-shm; restart must pre-create them protected before connect
+    assert not wal_path.exists() and not shm_path.exists()
+    checked_calls.clear()
+    inst2 = auth_server.AuthenticatedBusInstance(
+        db_path=db_path,
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_zero_win_2"),
+        mode="off",
+    )
+    try:
+        assert len(checked_calls) >= 1
+    finally:
+        inst2.close()

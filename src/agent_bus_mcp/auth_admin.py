@@ -403,6 +403,11 @@ def _validate_and_mint(
             raise ValueError(
                 f"machine {machine!r} must be one of the configured broadcast inboxes"
             )
+        unknown_roles = sorted(set(roles) - server.VALID_ROLES)
+        if unknown_roles:
+            raise ValueError(
+                f"unknown role(s) {unknown_roles!r}; expected subset of {sorted(server.VALID_ROLES)}"
+            )
         if "reviewer" in roles and not allowed_threads:
             raise ValueError("reviewer role requires at least one --allow-thread")
         if allowed_tools is not None:
@@ -679,7 +684,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     mint_cmd.add_argument("--client-class", default=None)
     mint_cmd.add_argument("--machine", default=None)
-    mint_cmd.add_argument("--role", action="append", default=[])
+    mint_cmd.add_argument(
+        "--role",
+        action="append",
+        choices=sorted(server.VALID_ROLES),
+        default=[],
+        help=(
+            "bus key role (reviewer: thread-scoped reads via --allow-thread; "
+            "operator/admin: full read_changelog visibility)"
+        ),
+    )
     mint_cmd.add_argument("--allow-tool", action="append", default=[])
     mint_cmd.add_argument("--allow-thread", action="append", default=None)
     mint_cmd.add_argument("--allow-channel", action="append", default=[])
