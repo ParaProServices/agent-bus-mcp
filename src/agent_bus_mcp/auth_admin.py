@@ -585,6 +585,15 @@ def _rotate(
                 if old_exp is None or float(old_exp) > cap_ts:
                     rec["expires_at"] = cap_ts
 
+    rotated_recipients = list(template.get("allowed_recipients") or ())
+    if scope == "facade":
+        seat_canon, _ = server.canonicalize_sender_name(args.seat)
+        rotated_recipients = [
+            rec
+            for rec in rotated_recipients
+            if server.canonicalize_sender_name(rec)[0] != seat_canon
+        ]
+
     key_id, _ = _validate_and_mint(
         registry=args.registry,
         records=updated_records,
@@ -600,7 +609,7 @@ def _rotate(
             else None
         ),
         allowed_channels=list(template.get("allowed_channels") or ()),
-        allowed_recipients=list(template.get("allowed_recipients") or ()),
+        allowed_recipients=rotated_recipients,
         expires_at=expires_at,
         output_dir=args.output_dir,
         now=now,

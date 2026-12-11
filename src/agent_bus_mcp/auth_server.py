@@ -52,8 +52,8 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import TextContent, ToolAnnotations
 from mcp.types import Tool as MCPTool
+from mcp.types import ToolAnnotations
 from pydantic import StrictBool, StrictFloat, StrictInt
 
 try:
@@ -706,7 +706,15 @@ def mint_token(
     secret = secrets.token_urlsafe(32)
     raw_token = f"agentbus_{kid}.{secret}"
     secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    if isinstance(issued_at, bool):
+        raise ValueError("issued_at must be a finite numeric timestamp, not bool")
     now = time.time() if issued_at is None else float(issued_at)
+    if not math.isfinite(now) or (resolved_scope == "facade" and now <= 0.0):
+        raise ValueError(
+            "facade key requires a positive finite issued_at timestamp"
+            if resolved_scope == "facade"
+            else "issued_at must be finite"
+        )
     if allowed_tools is None:
         if resolved_scope == "facade":
             tools = sorted(FACADE_SCOPE_TOOLS - {"ack_items"})
@@ -1357,8 +1365,11 @@ class AuthKeyStore:
                 )
             allowed_recipients = frozenset(raw_recipients)
 
+            raw_issued_at = item.get("issued_at")
+            if isinstance(raw_issued_at, bool):
+                raise ValueError("auth_keys.json issued_at must be numeric, not bool")
             try:
-                issued_at = float(item.get("issued_at", 0.0))
+                issued_at = 0.0 if raw_issued_at is None else float(raw_issued_at)
                 expires_at = (
                     float(item["expires_at"])
                     if item.get("expires_at") is not None
@@ -1369,7 +1380,7 @@ class AuthKeyStore:
                     if item.get("revoked_at") is not None
                     else None
                 )
-            except OverflowError:
+            except (TypeError, ValueError, OverflowError):
                 raise ValueError(
                     "auth_keys.json key timestamps must be finite"
                 ) from None
@@ -1418,6 +1429,10 @@ class AuthKeyStore:
                     )
                 service_seats.add(seat_canon)
             elif scope == "facade":
+                if raw_issued_at is None or issued_at <= 0.0:
+                    raise ValueError(
+                        f"facade key {kid!r} requires a positive finite issued_at timestamp"
+                    )
                 if principal_kind != "facade" or client_class != "facade":
                     raise ValueError(
                         f"facade key {kid!r} requires principal_kind='facade' and client_class='facade'"
@@ -2040,12 +2055,7 @@ class _ScopeFilteredFastMCP(FastMCP):
                         ),
                     )
                 err = "unauthorized" if p is None else "forbidden_tool"
-                return [
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"ok": False, "error": err}),
-                    )
-                ]
+                return {"ok": False, "error": err}
         if (
             p is not None
             and p.scope == "facade"
@@ -3117,6 +3127,8 @@ class AuthenticatedBusInstance:
                             "AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator"
                         ).split(",")
                         if r.strip()
+                        and not r.strip().startswith("channel:")
+                        and not FACADE_SEAT_RE.fullmatch(r.strip())
                     ):
                         c.execute(
                             """
@@ -3363,6 +3375,8 @@ class AuthenticatedBusInstance:
     @staticmethod
     def _facade_visible_where(p: Principal) -> tuple[str, list[Any]]:
         """Return parameterized SQL predicate for messages visible to facade *p*."""
+        if not math.isfinite(p.issued_at) or p.issued_at <= 0.0:
+            return "1 = 0", []
         channel_targets = [
             f"channel:{ch}"
             for ch in sorted(p.allowed_channels)
@@ -3373,11 +3387,17 @@ class AuthenticatedBusInstance:
             placeholders = ",".join("?" for _ in channel_targets)
             clause = (
                 f"((m.to_agent IN ({placeholders}) "
-                f"OR (m.to_agent=? AND m.thread=?)) AND m.ts>=?)"
+                f"OR (m.to_agent=? AND m.thread=?)) AND m.ts>=? "
+                f"AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security' "
+                f"AND COALESCE(m.thread, '') != 'security-alerts')"
             )
             params: list[Any] = [*channel_targets, p.seat, task_thread, p.issued_at]
         else:
-            clause = "((m.to_agent=? AND m.thread=?) AND m.ts>=?)"
+            clause = (
+                "((m.to_agent=? AND m.thread=?) AND m.ts>=? "
+                "AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security' "
+                "AND COALESCE(m.thread, '') != 'security-alerts')"
+            )
             params = [p.seat, task_thread, p.issued_at]
         return clause, params
 
@@ -3409,6 +3429,46 @@ class AuthenticatedBusInstance:
         )
         p = ctx.principal
         raw_claimed = (claimed_agent or "").strip()
+
+        # Reserved channel:* namespace is always enforced across off/shadow/enforce.
+        if raw_claimed.startswith("channel:"):
+            if p is None:
+                self.record_audit(
+                    ctx=ctx,
+                    tool=tool,
+                    claimed_agent=raw_claimed,
+                    target_message_id=target_message_id,
+                    auth_result=ctx.auth_status,
+                    alarm=True,
+                )
+                return None, {"ok": False, "error": "unauthorized"}, True
+            ch_name = raw_claimed[len("channel:") :]
+            if tool not in p.allowed_tools:
+                self.record_audit(
+                    ctx=ctx,
+                    tool=tool,
+                    claimed_agent=raw_claimed,
+                    target_message_id=target_message_id,
+                    auth_result="forbidden_tool",
+                    alarm=True,
+                )
+                return None, {"ok": False, "error": "forbidden_tool"}, True
+            if not (
+                allow_allowed_channels
+                and p.scope == "bus"
+                and bool(CHANNEL_NAME_RE.fullmatch(ch_name))
+                and ch_name in p.allowed_channels
+            ):
+                self.record_audit(
+                    ctx=ctx,
+                    tool=tool,
+                    claimed_agent=raw_claimed,
+                    target_message_id=target_message_id,
+                    auth_result="forbidden_channel",
+                    alarm=True,
+                )
+                return None, {"ok": False, "error": "forbidden_channel"}, True
+            return raw_claimed, None, False
 
         if p is None:
             if enforced:
@@ -3461,40 +3521,29 @@ class AuthenticatedBusInstance:
         if not raw_claimed:
             return p.seat, None, False
 
-        is_channel_claim = allow_allowed_channels and raw_claimed.startswith("channel:")
-        if is_channel_claim:
-            ch_name = raw_claimed[len("channel:") :]
-            allowed_match = (
-                p.scope == "bus"
-                and bool(CHANNEL_NAME_RE.fullmatch(ch_name))
-                and ch_name in p.allowed_channels
-            )
-        else:
-            allowed_match = raw_claimed == p.seat or (
-                allow_machine_broadcast
-                and raw_claimed == p.machine
-                and p.machine in self.broadcast_inboxes
-            )
+        allowed_match = raw_claimed == p.seat or (
+            allow_machine_broadcast
+            and raw_claimed == p.machine
+            and p.machine in self.broadcast_inboxes
+        )
         if not allowed_match:
-            reject_reason = "forbidden_channel" if is_channel_claim else "seat_mismatch"
-            reject_error = "forbidden_channel" if is_channel_claim else mismatch_error
             if enforced:
                 self.record_audit(
                     ctx=ctx,
                     tool=tool,
                     claimed_agent=raw_claimed,
                     target_message_id=target_message_id,
-                    auth_result=reject_reason,
+                    auth_result="seat_mismatch",
                     alarm=True,
                 )
-                return None, {"ok": False, "error": reject_error}, True
+                return None, {"ok": False, "error": mismatch_error}, True
             if self.mode == "shadow":
                 self.record_audit(
                     ctx=ctx,
                     tool=tool,
                     claimed_agent=raw_claimed,
                     target_message_id=target_message_id,
-                    auth_result=f"shadow_would_reject:{reject_reason}",
+                    auth_result="shadow_would_reject:seat_mismatch",
                     alarm=False,
                 )
                 return raw_claimed, None, True
@@ -4753,7 +4802,14 @@ class AuthenticatedBusInstance:
                     )
                 inst._touch(p.seat)
             else:
-                if row is None or eff not in (row["to_agent"], row["from_agent"]):
+                if (
+                    row is None
+                    or (
+                        isinstance(row["to_agent"], str)
+                        and row["to_agent"].startswith("channel:")
+                    )
+                    or eff not in (row["to_agent"], row["from_agent"])
+                ):
                     return {"ok": False, "error": f"message {mid} not found for {eff}"}
                 inst._touch(eff)
 
@@ -5721,7 +5777,7 @@ class AuthenticatedBusInstance:
             page_rows = rows[:limit_val]
             budget = inst.read_byte_budget
             items: list[dict[str, Any]] = []
-            for r in page_rows:
+            for idx, r in enumerate(page_rows):
                 to_dest = str(r["to_agent"] or "")
                 ch = (
                     to_dest[len("channel:") :]
@@ -5739,11 +5795,12 @@ class AuthenticatedBusInstance:
                     "body": raw_body,
                     "acked": bool(r["facade_acked"]),
                 }
+                cand_has_more = (idx < len(page_rows) - 1) or has_more
                 cand_env = {
                     "ok": True,
                     "items": [*items, item],
                     "next_cursor": item["id"],
-                    "has_more": True,
+                    "has_more": cand_has_more,
                 }
                 if len(_mcp_json_bytes(cand_env)) <= budget:
                     items.append(item)
@@ -5752,6 +5809,7 @@ class AuthenticatedBusInstance:
                     has_more = True
                     break
                 # Single item exceeds read_byte_budget: emit a safe stub so cursor advances.
+                stub_has_more = (len(page_rows) > 1) or has_more
                 stub: dict[str, Any] = {
                     "id": item["id"],
                     "ts": item["ts"],
@@ -5764,52 +5822,46 @@ class AuthenticatedBusInstance:
                     "body_chars": len(raw_body),
                     "acked": item["acked"],
                 }
-                if (
-                    len(
-                        _mcp_json_bytes(
-                            {
-                                "ok": True,
-                                "items": [stub],
-                                "next_cursor": stub["id"],
-                                "has_more": True,
-                            }
-                        )
-                    )
-                    > budget
-                ):
-                    stub["subject"] = ""
-                    stub["subject_truncated"] = True
-                    if (
+
+                def _stub_fits(candidate: dict[str, Any]) -> bool:
+                    return (
                         len(
                             _mcp_json_bytes(
                                 {
                                     "ok": True,
-                                    "items": [stub],
-                                    "next_cursor": stub["id"],
-                                    "has_more": True,
+                                    "items": [candidate],
+                                    "next_cursor": candidate["id"],
+                                    "has_more": stub_has_more,
                                 }
                             )
                         )
-                        > budget
-                    ):
-                        inst.record_audit(
-                            ctx=ctx,
-                            tool="poll",
-                            claimed_agent=p.seat,
-                            target_message_id=None,
-                            auth_result="ok",
-                            alarm=False,
-                        )
-                        return {
-                            "ok": False,
-                            "error": "read_byte_budget_exceeded",
-                            "items": [],
-                            "next_cursor": cursor_val,
-                            "has_more": True,
-                        }
+                        <= budget
+                    )
+
+                if not _stub_fits(stub):
+                    stub["subject"] = ""
+                    stub["subject_truncated"] = True
+                if not _stub_fits(stub):
+                    stub["from_agent"] = ""
+                    stub["from_agent_truncated"] = True
+                if not _stub_fits(stub):
+                    inst.record_audit(
+                        ctx=ctx,
+                        tool="poll",
+                        claimed_agent=p.seat,
+                        target_message_id=None,
+                        auth_result="ok",
+                        alarm=False,
+                    )
+                    return {
+                        "ok": False,
+                        "error": "read_byte_budget_exceeded",
+                        "items": [],
+                        "next_cursor": cursor_val,
+                        "has_more": True,
+                    }
                 items.append(stub)
-                if len(page_rows) > 1:
-                    has_more = True
+                has_more = stub_has_more
                 break
 
             next_cursor = int(items[-1]["id"]) if items else cursor_val
@@ -6068,21 +6120,38 @@ class AuthenticatedBusInstance:
                     conn=c,
                     emit_log=False,
                 )
+                forbidden_audit_row = (
+                    inst.record_audit(
+                        ctx=ctx,
+                        tool="ack_items",
+                        claimed_agent=p.seat,
+                        target_message_id=first_forbidden_id,
+                        auth_result="forbidden_ack_item",
+                        alarm=True,
+                        conn=c,
+                        emit_log=False,
+                    )
+                    if first_forbidden_id is not None
+                    else None
+                )
                 c.execute("COMMIT")
 
             if ack_audit_row is not None:
                 inst.emit_audit_log(
                     ack_audit_row, ctx=ctx, alarm=False, swallow_errors=True
                 )
-            if first_forbidden_id is not None:
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="ack_items",
-                    claimed_agent=p.seat,
-                    target_message_id=first_forbidden_id,
-                    auth_result="forbidden_ack_item",
-                    alarm=True,
-                )
+            if forbidden_audit_row is not None:
+                try:
+                    inst.emit_audit_log(
+                        forbidden_audit_row, ctx=ctx, alarm=True, swallow_errors=False
+                    )
+                except Exception as exc:  # noqa: BLE001 -- committed receipt must not become an error
+                    try:
+                        sys.stderr.write(
+                            f"agent-bus ack_items alarm delivery failed ({type(exc).__name__})\n"
+                        )
+                    except Exception:  # noqa: BLE001 -- never fail on stderr
+                        pass
             return {
                 "ok": True,
                 "acked_ids": acked_ids,

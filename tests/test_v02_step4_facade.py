@@ -1216,7 +1216,7 @@ def test_facade_list_agents_coarse_and_per_key_rate_limit(tmp_path: Path) -> Non
         db_path=db_path,
         auth_keys_path=reg,
         log_dir=_private_dir(tmp_path, "logs"),
-        per_key_rate_per_sec=1.0,
+        per_key_rate_per_sec=0.001,
         per_key_burst=2.0,
     )
     now = time.time()
@@ -1522,3 +1522,366 @@ def test_facade_internal_send_channel_cli_mint_and_tiny_budget(
         asyncio.run(_run_tiny())
     finally:
         inst_tiny.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Facade issued_at floor fail-closed validation (mint, reload, SQL helper)
+# ---------------------------------------------------------------------------
+
+
+def test_facade_requires_positive_finite_issued_at_floor(tmp_path: Path) -> None:
+    for bad_ts in (0.0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            auth_server.mint_token(
+                seat="ext-floor-bad",
+                scope="facade",
+                allowed_channels=["partner-updates"],
+                issued_at=bad_ts,  # type: ignore[arg-type]
+            )
+
+    _, base_rec, _ = auth_server.mint_token(
+        seat="ext-floor-check",
+        scope="facade",
+        allowed_channels=["partner-updates"],
+        allowed_recipients=["seat-target"],
+    )
+
+    for label, mutator in (
+        ("missing", lambda r: r.pop("issued_at", None)),
+        ("null", lambda r: r.__setitem__("issued_at", None)),
+        ("zero", lambda r: r.__setitem__("issued_at", 0.0)),
+        ("negative", lambda r: r.__setitem__("issued_at", -10.0)),
+        ("bool", lambda r: r.__setitem__("issued_at", True)),
+    ):
+        rec = dict(base_rec)
+        mutator(rec)
+        reg_dir = _private_dir(tmp_path, f"reg-{label}")
+        reg = _make_registry(reg_dir, [rec])
+        with pytest.raises(ValueError):
+            auth_server.AuthKeyStore(reg, broadcast_inboxes=["fleet-primary"])
+
+    # Defense-in-depth: _facade_visible_where fails closed on non-positive / non-finite issued_at.
+    for bad_floor in (0.0, -1.0, float("nan"), float("inf")):
+        synth = auth_server.Principal(
+            key_id="ksynth",
+            scope="facade",
+            principal_id="facade:ext-synth",
+            seat="ext-synth",
+            principal_kind="facade",
+            client_class="facade",
+            machine="external",
+            roles=frozenset(),
+            allowed_tools=frozenset({"poll"}),
+            allowed_threads=None,
+            allowed_channels=frozenset({"partner-updates"}),
+            allowed_recipients=frozenset(),
+            issued_at=bad_floor,
+        )
+        clause, params = auth_server.AuthenticatedBusInstance._facade_visible_where(synth)
+        assert clause == "1 = 0"
+        assert params == []
+
+
+# ---------------------------------------------------------------------------
+# 12. Security & boundary hardening regressions (review round 2)
+# ---------------------------------------------------------------------------
+
+
+def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # (a) Legacy facade key with self in allowed_recipients still loads and rotates cleanly
+    # while stripping self from the replacement key.
+    _, legacy_rec, _ = auth_server.mint_token(
+        seat="ext-legacy",
+        scope="facade",
+        allowed_channels=["partner-updates"],
+        allowed_recipients=["seat-bridge"],
+    )
+    legacy_rec["allowed_recipients"] = ["ext-legacy", "seat-bridge"]
+    reg_rot_dir = _private_dir(tmp_path, "rot-reg")
+    reg_rot = reg_rot_dir / "auth_keys.json"
+    auth_server.write_auth_keys_file(reg_rot, [legacy_rec])
+    store = auth_server.AuthKeyStore(reg_rot, broadcast_inboxes=["fleet-primary"])
+    store.reload()
+    out_rot = _private_dir(tmp_path, "rot-out") / "ext-legacy"
+    rc = auth_admin.main(
+        [
+            "--registry",
+            str(reg_rot),
+            "rotate",
+            "--seat",
+            "ext-legacy",
+            "--output-dir",
+            str(out_rot),
+        ]
+    )
+    assert rc == 0
+    rotated_doc = json.loads(reg_rot.read_text(encoding="utf-8"))
+    new_rec = [r for r in rotated_doc["keys"] if r["key_id"] != legacy_rec["key_id"]][0]
+    assert new_rec["allowed_recipients"] == ["seat-bridge"]
+
+    # (b) Channel read_inbox fails closed in off/shadow modes; structured denial after tools/list;
+    # security alerts never appear in facade poll even if env includes a granted channel;
+    # poll respects final-page has_more=False byte budget and advances past oversized from_agent;
+    # ack_items commits receipt + forbidden_ack_item audit atomically even if alarm delivery raises.
+    monkeypatch.setenv("AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "channel:partner-updates,orchestrator")
+    floor = time.time() - 5.0
+    tok_ext, rec_ext, _ = auth_server.mint_token(
+        seat="ext-hardened",
+        scope="facade",
+        allowed_channels=["partner-updates"],
+        allowed_recipients=["seat-bridge"],
+        allowed_tools=sorted(auth_server.FACADE_SCOPE_TOOLS),
+        issued_at=floor,
+    )
+    tok_plain, rec_plain, _ = auth_server.mint_token(
+        seat="seat-plain",
+        scope="bus",
+        machine="fleet-primary",
+    )
+    tok_bridge, rec_bridge, _ = auth_server.mint_token(
+        seat="seat-bridge",
+        scope="bus",
+        machine="fleet-primary",
+        allowed_channels=["partner-updates"],
+    )
+    reg = _make_registry(tmp_path, [rec_ext, rec_plain, rec_bridge])
+    db_path = tmp_path / "bus.db"
+
+    # First check read_inbox("channel:partner-updates") is denied in BOTH off and shadow modes
+    # for anonymous and ungranted bus callers, while allowed for granted bridge seat.
+    for mode in ("off", "shadow"):
+        inst_m = auth_server.AuthenticatedBusInstance(
+            db_path=db_path,
+            auth_keys_path=reg,
+            log_dir=_private_dir(tmp_path, f"logs-{mode}"),
+            mode=mode,
+            broadcast_inboxes=["fleet-primary"],
+            insecure_override_until=_iso_utc(time.time() + 3600.0),
+        )
+
+        async def _run_mode() -> None:
+            async with inst_m.mcp.session_manager.run():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst_m.asgi_app),
+                    base_url="http://127.0.0.1:8765",
+                ) as client:
+                    if mode == "off":
+                        # Seed a channel message once via facade publish.
+                        rp = await _rpc_call(
+                            client,
+                            "tools/call",
+                            {
+                                "name": "publish",
+                                "arguments": {
+                                    "channel": "partner-updates",
+                                    "body": "channel secret",
+                                },
+                            },
+                            token=tok_ext,
+                            req_id=1,
+                        )
+                        assert _parse_tool_result(rp)["ok"] is True
+                    # Anonymous read_inbox on channel:* denied
+                    r_anon = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {
+                            "name": "read_inbox",
+                            "arguments": {"agent": "channel:partner-updates"},
+                        },
+                        token=None,
+                        req_id=2,
+                    )
+                    assert _parse_tool_result(r_anon) == {
+                        "ok": False,
+                        "error": "unauthorized",
+                        "messages": [],
+                    }
+                    # Ungranted bus seat denied
+                    r_plain = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {
+                            "name": "read_inbox",
+                            "arguments": {"agent": "channel:partner-updates"},
+                        },
+                        token=tok_plain,
+                        req_id=3,
+                    )
+                    assert _parse_tool_result(r_plain) == {
+                        "ok": False,
+                        "error": "forbidden_channel",
+                        "messages": [],
+                    }
+                    # Granted bus bridge allowed
+                    r_br = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {
+                            "name": "read_inbox",
+                            "arguments": {"agent": "channel:partner-updates"},
+                        },
+                        token=tok_bridge,
+                        req_id=4,
+                    )
+                    d_br = _parse_tool_result(r_br)
+                    assert d_br["ok"] is True
+                    assert len(d_br["messages"]) >= 1
+
+        try:
+            asyncio.run(_run_mode())
+        finally:
+            inst_m.close()
+
+    # Now test structured denial after facade tools/list, security-alert exclusion,
+    # exact final-page budget, oversized from_agent stub advancement, and ack_items atomicity.
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db_path,
+        auth_keys_path=reg,
+        log_dir=_private_dir(tmp_path, "logs-enforce"),
+        mode="enforce",
+        broadcast_inboxes=["fleet-primary"],
+        read_byte_budget=1000,
+    )
+    # Seed a foreign private row + an oversized-from_agent channel row + an exact-boundary row.
+    with sqlite3.connect(str(db_path)) as c:
+        cur = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) VALUES(?,?,?,?,?,?)",
+            (time.time(), "seat-plain", "seat-bridge", "private", "secret", "internal"),
+        )
+        foreign_id = int(cur.lastrowid)
+        cur2 = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) VALUES(?,?,?,?,?,?)",
+            (
+                time.time() + 0.1,
+                "x" * 1500,
+                "channel:partner-updates",
+                "big-sender",
+                "body",
+                "channel:partner-updates",
+            ),
+        )
+        oversized_sender_id = int(cur2.lastrowid)
+        cur3 = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) VALUES(?,?,?,?,?,?)",
+            (
+                time.time() + 0.2,
+                "seat-bridge",
+                "channel:partner-updates",
+                "after-big",
+                "reached",
+                "channel:partner-updates",
+            ),
+        )
+        after_id = int(cur3.lastrowid)
+        c.commit()
+
+    async def _run_enforce() -> None:
+        async with inst.mcp.session_manager.run():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:8765",
+            ) as client:
+                # 1. Facade lists tools (caches outputSchema on server), then bus calls publish ->
+                # must return clean structured forbidden_tool, not Output validation error.
+                r_list = await _rpc_call(client, "tools/list", {}, token=tok_ext, req_id=10)
+                assert r_list.status_code == 200
+                r_deny = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "publish",
+                        "arguments": {"channel": "partner-updates", "body": "nope"},
+                    },
+                    token=tok_plain,
+                    req_id=11,
+                )
+                assert r_deny.status_code == 200
+                assert _parse_tool_result(r_deny) == {
+                    "ok": False,
+                    "error": "forbidden_tool",
+                }
+
+                # 2. Foreign get_result triggers security alert, but alert MUST NOT land in
+                # channel:partner-updates or appear in facade poll.
+                r_for = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {"name": "get_result", "arguments": {"task_id": foreign_id}},
+                    token=tok_ext,
+                    req_id=12,
+                )
+                assert _parse_tool_result(r_for) == {"ok": False, "error": "not_found"}
+
+                # 3. Poll advances across oversized_sender_id via from_agent_truncated stub
+                # and reaches after_id, never exceeding read_byte_budget (1000) and never
+                # returning any security-alert row.
+                cursor = 0
+                seen_ids: list[int] = []
+                saw_truncated_sender = False
+                for step in range(10):
+                    rp = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {"name": "poll", "arguments": {"cursor": cursor, "limit": 50}},
+                        token=tok_ext,
+                        req_id=20 + step,
+                    )
+                    dp = _parse_tool_result(rp)
+                    assert dp["ok"] is True
+                    assert len(auth_server._mcp_json_bytes(dp)) <= 1000
+                    for it in dp["items"]:
+                        assert it["from_agent"] != "agent-bus-security"
+                        seen_ids.append(it["id"])
+                        if it["id"] == oversized_sender_id:
+                            assert it.get("from_agent_truncated") is True
+                            saw_truncated_sender = True
+                    cursor = dp["next_cursor"]
+                    if not dp["has_more"]:
+                        break
+                assert saw_truncated_sender is True
+                assert after_id in seen_ids
+
+                # 4. ack_items with 1 visible + 1 foreign ID commits receipt and forbidden audit
+                # atomically even when post-commit alarm emission raises.
+                orig_emit = inst.emit_audit_log
+
+                def _flaky_emit(row: dict[str, Any], **kwargs: Any) -> None:
+                    if kwargs.get("alarm"):
+                        raise OSError("simulated alarm disk error")
+                    orig_emit(row, **kwargs)
+
+                monkeypatch.setattr(inst, "emit_audit_log", _flaky_emit)
+                r_ack = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "ack_items",
+                        "arguments": {"message_ids": [after_id, foreign_id]},
+                    },
+                    token=tok_ext,
+                    req_id=40,
+                )
+                d_ack = _parse_tool_result(r_ack)
+                assert d_ack == {
+                    "ok": True,
+                    "acked_ids": [after_id],
+                    "already_acked_ids": [],
+                    "ignored_ids": [foreign_id],
+                }
+
+    try:
+        asyncio.run(_run_enforce())
+    finally:
+        inst.close()
+
+    # Verify forbidden_ack_item row was atomically committed in auth_audit.
+    with sqlite3.connect(str(db_path)) as c:
+        c.row_factory = sqlite3.Row
+        rows = c.execute(
+            "SELECT auth_result, target_message_id FROM auth_audit WHERE tool='ack_items'"
+        ).fetchall()
+    assert any(
+        r["auth_result"] == "forbidden_ack_item" and r["target_message_id"] == foreign_id
+        for r in rows
+    )
