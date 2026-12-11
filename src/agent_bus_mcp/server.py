@@ -411,13 +411,14 @@ def _build_allowed_origins(
     return list(dict.fromkeys(origins))
 
 
-def _probe_has_active_keys(
+def _probe_key_state(
     keys_path: Path,
     *,
     is_explicit: bool,
     check_perms: bool = True,
     broadcast_inboxes: frozenset[str] | None = None,
-) -> bool:
+) -> tuple[bool, bool]:
+    """Return ``(has_active_keys, has_key_history)`` for ``keys_path``."""
     from agent_bus_mcp.auth_server import AuthKeyStore
 
     if os.path.islink(keys_path):
@@ -427,11 +428,27 @@ def _probe_has_active_keys(
             raise FileNotFoundError(
                 f"Configured auth_keys.json does not exist: {keys_path}"
             )
-        return False
+        return False, False
     store = AuthKeyStore(
         keys_path, check_perms=check_perms, broadcast_inboxes=broadcast_inboxes
     )
-    return store.has_active_keys()
+    return store.has_active_keys(), store.has_key_history()
+
+
+def _probe_has_active_keys(
+    keys_path: Path,
+    *,
+    is_explicit: bool,
+    check_perms: bool = True,
+    broadcast_inboxes: frozenset[str] | None = None,
+) -> bool:
+    has_active, _ = _probe_key_state(
+        keys_path,
+        is_explicit=is_explicit,
+        check_perms=check_perms,
+        broadcast_inboxes=broadcast_inboxes,
+    )
+    return has_active
 
 
 def _resolve_db_path(db_path: Path | str | None) -> Path:
@@ -586,7 +603,7 @@ def resolve_server_config(
         else _read_budget_from_env()
     )
 
-    has_active_keys = _probe_has_active_keys(
+    has_active_keys, has_key_history = _probe_key_state(
         eff_keys,
         is_explicit=eff_explicit,
         check_perms=check_key_file_perms,
@@ -601,6 +618,7 @@ def resolve_server_config(
     effective_mode, _ = resolve_effective_auth_mode(
         explicit_mode=eff_mode,
         has_active_keys=has_active_keys,
+        has_key_history=has_key_history,
         is_exposed=is_exposed,
         insecure_override_until=eff_override,
     )

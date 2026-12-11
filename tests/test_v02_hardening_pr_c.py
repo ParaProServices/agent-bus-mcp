@@ -1,0 +1,691 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for v0.2 hardening PR-C (I10, A1, I2/M2, I8, M1, and #32)."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from agent_bus_mcp import auth_client, auth_server, server
+
+
+def _private_dir(tmp_path: Path, name: str) -> Path:
+    d = tmp_path / name
+    d.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(d, 0o700)
+    else:
+        auth_client.protect_windows_path(d, is_dir=True)
+    return d
+
+
+def _iso_utc(offset_seconds: float) -> str:
+    dt = datetime.datetime.fromtimestamp(
+        time.time() + offset_seconds, tz=datetime.timezone.utc
+    )
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _mcp_headers(token: str | None, *, host: str = "127.0.0.1:18781") -> dict[str, str]:
+    headers = {
+        "Host": host,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _parse_mcp_tool_result(resp: httpx.Response) -> dict[str, Any]:
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    ctype = resp.headers.get("content-type", "")
+    if "text/event-stream" in ctype:
+        data_lines = [
+            line[len("data:") :].strip()
+            for line in resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        payload = json.loads(data_lines[-1])
+    else:
+        payload = resp.json()
+    res = payload["result"]
+    if isinstance(res.get("structuredContent"), dict):
+        sc = res["structuredContent"]
+        return sc["result"] if "result" in sc and "ok" not in sc else sc
+    content = res.get("content") or [{}]
+    return json.loads(content[0]["text"])
+
+
+async def _call_tool(
+    client: httpx.AsyncClient,
+    *,
+    token: str | None,
+    name: str,
+    arguments: dict[str, Any],
+    host: str = "127.0.0.1:18781",
+) -> dict[str, Any]:
+    r = await client.post(
+        "/mcp",
+        headers=_mcp_headers(token, host=host),
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    return _parse_mcp_tool_result(r)
+
+
+# ---------------------------------------------------------------------------
+# I10: read_changelog principal scoping
+# ---------------------------------------------------------------------------
+
+
+def test_i10_read_changelog_scoped_by_seat_thread_and_operator(tmp_path: Path) -> None:
+    d = _private_dir(tmp_path, "i10")
+    reg = d / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a", machine="ws-a")
+    tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b", machine="ws-a")
+    tok_c, rec_c, _ = auth_server.mint_token(seat="seat-c", machine="ws-b")
+    tok_rev, rec_rev, _ = auth_server.mint_token(
+        seat="seat-rev",
+        machine="ws-a",
+        roles=("reviewer",),
+        allowed_threads=("thread-review",),
+    )
+    tok_op, rec_op, _ = auth_server.mint_token(
+        seat="seat-op",
+        machine="ws-a",
+        roles=("operator",),
+    )
+    auth_server.write_auth_keys_file(reg, [rec_a, rec_b, rec_c, rec_rev, rec_op])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=d / "bus.db",
+        auth_keys_path=reg,
+        log_dir=d / "logs",
+        mode="enforce",
+        broadcast_inboxes=frozenset({"ws-a", "ws-b"}),
+        allowed_hosts=("127.0.0.1:18781",),
+        allowed_origins=("http://127.0.0.1:18781",),
+    )
+    try:
+        now = time.time()
+        with inst._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = [
+                # 1: seat-a -> seat-b on thread-ab (visible to seat-a and seat-b, not seat-c/rev)
+                ("seat-a", "seat-b", "ab-task", "thread-ab", "seat-b", "ab-done", "bus:seat-a", "bus:seat-b"),
+                # 2: seat-b -> seat-c on thread-bc (private to b/c; hidden from seat-a)
+                ("seat-b", "seat-c", "bc-secret", "thread-bc", "seat-c", "bc-done", "bus:seat-b", "bus:seat-c"),
+                # 3: seat-b -> seat-c on thread-review (visible to reviewer on thread-review)
+                ("seat-b", "seat-c", "rev-task", "thread-review", "seat-c", "rev-done", "bus:seat-b", "bus:seat-c"),
+                # 4: broadcast on ws-a (visible to ws-a seats, not ws-b seat-c or thread-limited rev)
+                ("seat-b", "ws-a", "bcast-a", "thread-bcast-a", "seat-b", "bcast-a-done", "bus:seat-b", "bus:seat-b"),
+                # 5: broadcast on ws-b (visible to ws-b seat-c, hidden from ws-a seat-a)
+                ("seat-c", "ws-b", "bcast-b", "thread-bcast-b", "seat-c", "bcast-b-done", "bus:seat-c", "bus:seat-c"),
+            ]
+            for idx, (frm, to, subj, thr, done_by, res, auth_p, done_p) in enumerate(rows, 1):
+                c.execute(
+                    """
+                    INSERT INTO messages(
+                        ts, from_agent, to_agent, subject, body, thread,
+                        acked, acked_ts, done, done_ts, done_by, result,
+                        authenticated_from_principal, done_auth_principal
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        now + idx,
+                        frm,
+                        to,
+                        subj,
+                        "body",
+                        thr,
+                        1,
+                        now + idx,
+                        1,
+                        now + idx,
+                        done_by,
+                        res,
+                        auth_p,
+                        done_p,
+                    ),
+                )
+            c.execute("COMMIT")
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                transport = httpx.ASGITransport(app=inst.asgi_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:18781"
+                ) as client:
+                    # Standard seat key (seat-a on ws-a) sees own + ws-a broadcast only
+                    out_a = await _call_tool(
+                        client, token=tok_a, name="read_changelog", arguments={}
+                    )
+                    assert out_a["ok"] is True
+                    subjs_a = {e["subject"] for e in out_a["entries"]}
+                    assert subjs_a == {"ab-task", "bcast-a"}
+
+                    # seat-a probing agent=seat-c or thread=thread-bc still sees nothing private
+                    probe_agent = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="read_changelog",
+                        arguments={"agent": "seat-c"},
+                    )
+                    assert probe_agent["ok"] is True
+                    assert probe_agent["entries"] == []
+
+                    probe_thread = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="read_changelog",
+                        arguments={"thread": "thread-bc"},
+                    )
+                    assert probe_thread["ok"] is True
+                    assert probe_thread["entries"] == []
+
+                    # Thread-limited reviewer sees ONLY allowed_threads
+                    out_rev = await _call_tool(
+                        client, token=tok_rev, name="read_changelog", arguments={}
+                    )
+                    assert out_rev["ok"] is True
+                    assert {e["subject"] for e in out_rev["entries"]} == {"rev-task"}
+
+                    # Operator sees everything
+                    out_op = await _call_tool(
+                        client, token=tok_op, name="read_changelog", arguments={}
+                    )
+                    assert out_op["ok"] is True
+                    assert {e["subject"] for e in out_op["entries"]} == {
+                        "ab-task",
+                        "bc-secret",
+                        "rev-task",
+                        "bcast-a",
+                        "bcast-b",
+                    }
+
+                    # Negative since_ts rejected before ok audit
+                    bad_ts = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="read_changelog",
+                        arguments={"since_ts": -1.0},
+                    )
+                    assert bad_ts["ok"] is False
+
+        asyncio.run(_run())
+    finally:
+        inst.close()
+
+
+# ---------------------------------------------------------------------------
+# A1: Refuse unkeyed restart when registry has key history
+# ---------------------------------------------------------------------------
+
+
+def test_a1_refuses_unkeyed_restart_with_revoked_or_expired_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGENT_BUS_AUTH_MODE", raising=False)
+    monkeypatch.delenv("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", raising=False)
+    monkeypatch.delenv("AGENT_BUS_AUTH_KEYS", raising=False)
+
+    # Case 1: Registry with only a revoked key
+    d_rev = _private_dir(tmp_path, "revoked_history")
+    reg_rev = d_rev / "auth_keys.json"
+    _, rec_rev, _ = auth_server.mint_token(seat="seat-a")
+    rec_rev["revoked_at"] = time.time() - 60.0
+    auth_server.write_auth_keys_file(reg_rev, [rec_rev])
+
+    with pytest.raises(ValueError, match="key history"):
+        server.resolve_server_config(
+            db_path=d_rev / "bus.db",
+            auth_keys_path=reg_rev,
+            host="127.0.0.1",
+            port=18782,
+        )
+
+    with pytest.raises(ValueError, match="key history"):
+        auth_server.AuthenticatedBusInstance(
+            db_path=d_rev / "bus.db",
+            auth_keys_path=reg_rev,
+            log_dir=d_rev / "logs",
+            mode=None,
+        )
+
+    # Explicit off/shadow without override is also refused
+    with pytest.raises(ValueError, match="key history"):
+        auth_server.AuthenticatedBusInstance(
+            db_path=d_rev / "bus.db",
+            auth_keys_path=reg_rev,
+            log_dir=d_rev / "logs",
+            mode="off",
+        )
+
+    # With explicit time-limited override, auto mode starts in off and snaps to enforce on expiry
+    inst_ov = auth_server.AuthenticatedBusInstance(
+        db_path=d_rev / "bus.db",
+        auth_keys_path=reg_rev,
+        log_dir=d_rev / "logs",
+        mode=None,
+        insecure_override_until=_iso_utc(600),
+    )
+    try:
+        assert inst_ov.mode == "off"
+        inst_ov._override_monotonic_deadline = time.monotonic() - 1.0
+        assert inst_ov.mode == "enforce"
+    finally:
+        inst_ov.close()
+
+    # Case 2: Registry with only an expired key
+    d_exp = _private_dir(tmp_path, "expired_history")
+    reg_exp = d_exp / "auth_keys.json"
+    _, rec_exp, _ = auth_server.mint_token(seat="seat-a", expires_at=time.time() - 10.0)
+    auth_server.write_auth_keys_file(reg_exp, [rec_exp])
+
+    with pytest.raises(ValueError, match="key history"):
+        server.resolve_server_config(
+            db_path=d_exp / "bus.db",
+            auth_keys_path=reg_exp,
+            host="127.0.0.1",
+            port=18783,
+        )
+
+
+# ---------------------------------------------------------------------------
+# I2 / M2: Serialized JSON byte budget + oversized stub
+# ---------------------------------------------------------------------------
+
+
+def test_i2_m2_read_inbox_serialized_budget_and_oversized_stub(tmp_path: Path) -> None:
+    d = _private_dir(tmp_path, "budget")
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=d / "bus.db",
+        auth_keys_path=None,
+        log_dir=d / "logs",
+        mode="off",
+        read_byte_budget=1000,
+    )
+    try:
+        # 1) Quote-heavy body expands 2x under JSON escaping
+        inst.tools["send_message"](
+            from_agent="seat-a",
+            to_agent="seat-quotes",
+            subject="quotes",
+            body='"' * 1500,
+        )
+        page_q = inst.tools["read_inbox"](agent="seat-quotes", unread_only=True)
+        assert page_q["ok"] is True
+        assert page_q["truncated"] is True
+        assert page_q["messages"][0]["body_truncated"] is True
+        raw_q = json.dumps(page_q, ensure_ascii=False).encode("utf-8")
+        assert len(raw_q) <= 1000
+
+        # 2) Control-char body expands 6x under JSON escaping
+        inst.tools["send_message"](
+            from_agent="seat-a",
+            to_agent="seat-ctrl",
+            subject="ctrl",
+            body="\x00" * 500,
+        )
+        page_c = inst.tools["read_inbox"](agent="seat-ctrl", unread_only=True)
+        assert page_c["ok"] is True
+        assert page_c["truncated"] is True
+        raw_c = json.dumps(page_c, ensure_ascii=False).encode("utf-8")
+        assert len(raw_c) <= 1000
+
+        # 3) 3000-char subject + huge thread returns explicit oversized stub within budget
+        send_res = inst.tools["send_message"](
+            from_agent="seat-a",
+            to_agent="seat-subj",
+            subject="S" * 3000,
+            body="full-body-value",
+            thread="T" * 1500,
+        )
+        assert send_res["ok"] is True
+        mid = send_res["message_id"]
+
+        page_s = inst.tools["read_inbox"](agent="seat-subj", unread_only=True)
+        assert page_s["ok"] is True
+        assert page_s["truncated"] is True
+        msg_s = page_s["messages"][0]
+        assert msg_s["oversized"] is True
+        assert msg_s["subject_truncated"] is True
+        assert msg_s["body_truncated"] is True
+        assert msg_s["full_bytes"] > 3000
+        raw_s = json.dumps(page_s, ensure_ascii=False).encode("utf-8")
+        assert len(raw_s) <= 1000
+
+        # Full content remains retrievable via get_message
+        full = inst.tools["get_message"](message_id=mid, agent="seat-subj")
+        assert full["ok"] is True
+        assert full["message"]["subject"] == "S" * 3000
+        assert full["message"]["body"] == "full-body-value"
+    finally:
+        inst.close()
+
+
+# ---------------------------------------------------------------------------
+# I8: send_message atomic DB commit + resilient post-commit audit log
+# ---------------------------------------------------------------------------
+
+
+def test_i8_send_message_audit_atomicity_and_post_commit_log_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = _private_dir(tmp_path, "i8")
+    reg = d / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    auth_server.write_auth_keys_file(reg, [rec_a])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=d / "bus.db",
+        auth_keys_path=reg,
+        log_dir=d / "logs",
+        mode="enforce",
+        allowed_hosts=("127.0.0.1:18784",),
+        allowed_origins=("http://127.0.0.1:18784",),
+    )
+    try:
+        # Case 1: JSONL audit logger raises OSError after SQLite COMMIT -> send still succeeds
+        def _boom(_row: dict[str, Any]) -> None:
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(inst.audit_logger, "log_request", _boom)
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                transport = httpx.ASGITransport(app=inst.asgi_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:18784"
+                ) as client:
+                    # Case 1: JSONL audit logger raises OSError after SQLite COMMIT -> send still succeeds
+                    res = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="send_message",
+                        arguments={
+                            "from_agent": "seat-a",
+                            "to_agent": "seat-b",
+                            "subject": "committed",
+                            "body": "ok-despite-log-error",
+                        },
+                        host="127.0.0.1:18784",
+                    )
+                    assert res["ok"] is True
+                    committed_id = res["message_id"]
+
+                    with inst._conn() as c:
+                        msg_row = c.execute(
+                            "SELECT id FROM messages WHERE id=?", (committed_id,)
+                        ).fetchone()
+                        aud_row = c.execute(
+                            "SELECT target_message_id, auth_result FROM auth_audit WHERE target_message_id=?",
+                            (committed_id,),
+                        ).fetchone()
+                    assert msg_row is not None
+                    assert aud_row is not None
+                    assert aud_row["auth_result"] == "ok"
+
+                    # Case 2: SQLite error on auth_audit insert rolls back messages insert atomically
+                    with inst._conn() as c:
+                        c.execute("BEGIN IMMEDIATE")
+                        c.execute(
+                            """
+                            CREATE TRIGGER fail_audit_insert
+                            BEFORE INSERT ON auth_audit
+                            BEGIN
+                                SELECT RAISE(ABORT, 'simulated audit db failure');
+                            END
+                            """
+                        )
+                        c.execute("COMMIT")
+
+                    resp_fail = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(tok_a, host="127.0.0.1:18784"),
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "send_message",
+                                "arguments": {
+                                    "from_agent": "seat-a",
+                                    "to_agent": "seat-b",
+                                    "subject": "must-rollback",
+                                    "body": "should-not-persist",
+                                },
+                            },
+                        },
+                    )
+                    assert resp_fail.status_code == 200
+                    with inst._conn() as c:
+                        orphan = c.execute(
+                            "SELECT id FROM messages WHERE subject='must-rollback'"
+                        ).fetchone()
+                    assert orphan is None
+
+        asyncio.run(_run())
+    finally:
+        inst.close()
+
+
+# ---------------------------------------------------------------------------
+# M1: since_id >= 2**63 and negative bounds rejected before ok audit
+# ---------------------------------------------------------------------------
+
+
+def test_m1_since_id_overflow_and_negative_bounds_rejected_before_audit(
+    tmp_path: Path,
+) -> None:
+    d = _private_dir(tmp_path, "m1")
+    reg = d / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    auth_server.write_auth_keys_file(reg, [rec_a])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=d / "bus.db",
+        auth_keys_path=reg,
+        log_dir=d / "logs",
+        mode="enforce",
+        allowed_hosts=("127.0.0.1:18785",),
+        allowed_origins=("http://127.0.0.1:18785",),
+    )
+    try:
+        async def _run() -> None:
+            async with inst.lifespan():
+                transport = httpx.ASGITransport(app=inst.asgi_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:18785"
+                ) as client:
+                    r_over = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="read_inbox",
+                        arguments={"agent": "seat-a", "since_id": 2**63},
+                        host="127.0.0.1:18785",
+                    )
+                    assert r_over["ok"] is False
+
+                    r_neg = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="read_inbox",
+                        arguments={"agent": "seat-a", "since_id": -5},
+                        host="127.0.0.1:18785",
+                    )
+                    assert r_neg["ok"] is False
+
+                    r_stale = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="list_agents",
+                        arguments={"stale_after_seconds": -10},
+                        host="127.0.0.1:18785",
+                    )
+                    assert r_stale["ok"] is False
+
+                    # Unauthenticated 401 also carries X-Content-Type-Options: nosniff
+                    r_401 = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(None, host="127.0.0.1:18785"),
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    assert r_401.status_code == 401
+                    assert r_401.headers.get("x-content-type-options") == "nosniff"
+
+        asyncio.run(_run())
+
+        with inst._conn() as c:
+            ok_rows = c.execute(
+                "SELECT tool, auth_result FROM auth_audit WHERE auth_result='ok'"
+            ).fetchall()
+        assert ok_rows == []
+    finally:
+        inst.close()
+
+
+# ---------------------------------------------------------------------------
+# Issue #32: Defensive revocation for changed secret_sha256 & unparseable expires_at
+# ---------------------------------------------------------------------------
+
+
+def test_issue32_defensive_revocation_changed_secret_and_unparseable_expiry(
+    tmp_path: Path,
+) -> None:
+    d = _private_dir(tmp_path, "issue32_rev")
+    reg = d / "auth_keys.json"
+    tok_sec, rec_sec, _ = auth_server.mint_token(seat="seat-sec")
+    tok_exp, rec_exp, _ = auth_server.mint_token(seat="seat-exp")
+    tok_keep, rec_keep, _ = auth_server.mint_token(seat="seat-keep")
+    auth_server.write_auth_keys_file(reg, [rec_sec, rec_exp, rec_keep])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=d / "bus.db",
+        auth_keys_path=reg,
+        log_dir=d / "logs",
+        mode="enforce",
+    )
+    try:
+        # Verify all three keys start active
+        for tok in (tok_sec, tok_exp, tok_keep):
+            p, status = inst.key_store.verify_bearer(f"Bearer {tok}")
+            assert p is not None and status == "ok"
+
+        # Rewrite registry with a bad sibling entry (causing full reload rejection),
+        # while changing secret_sha256 on rec_sec and corrupting expires_at on rec_exp.
+        mutated_sec = dict(rec_sec)
+        mutated_sec["secret_sha256"] = "0" * 64
+        mutated_exp = dict(rec_exp)
+        mutated_exp["expires_at"] = "not-a-timestamp"
+        bad_sibling = dict(rec_keep)
+        bad_sibling["key_id"] = "k_bad_sibling"
+        bad_sibling["seat"] = "seat-bad"
+        bad_sibling["machine"] = "not-a-configured-broadcast"
+        auth_server.write_auth_keys_file(
+            reg, [mutated_sec, mutated_exp, rec_keep, bad_sibling]
+        )
+
+        # Trigger reload via verify_bearer
+        p_sec, st_sec = inst.key_store.verify_bearer(f"Bearer {tok_sec}")
+        assert p_sec is None and st_sec == "revoked_token"
+
+        p_exp, st_exp = inst.key_store.verify_bearer(f"Bearer {tok_exp}")
+        assert p_exp is None and st_exp == "expired_token"
+
+        # Unchanged valid key remains active
+        p_keep, st_keep = inst.key_store.verify_bearer(f"Bearer {tok_keep}")
+        assert p_keep is not None and st_keep == "ok"
+
+        # Alarm logged both defensively tightened key IDs
+        inst.audit_logger.close()
+        alarms_path = d / "logs" / "auth-alarms.jsonl"
+        alarms = [
+            json.loads(line)
+            for line in alarms_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        def_events = [
+            a
+            for a in alarms
+            if a.get("event") == "auth_key_defensive_revocation_applied"
+        ]
+        assert def_events
+        revoked_ids = set(def_events[-1]["revoked_key_ids"])
+        assert rec_sec["key_id"] in revoked_ids
+        assert rec_exp["key_id"] in revoked_ids
+        assert rec_keep["key_id"] not in revoked_ids
+    finally:
+        inst.close()
+
+
+# ---------------------------------------------------------------------------
+# Issue #32: Windows DB files private even inside an existing shared directory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows existing-dir DB ACL test")
+def test_issue32_windows_existing_shared_dir_db_files_are_private(
+    tmp_path: Path,
+) -> None:
+    shared_dir = tmp_path / "existing_shared_dir"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    # Explicitly grant Users (S-1-5-32-545) inherited Read+Execute on the existing parent dir
+    proc = subprocess.run(
+        [
+            auth_client._windows_icacls_exe(),
+            str(shared_dir),
+            "/grant",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    db_path = shared_dir / "bus.db"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db_path,
+        auth_keys_path=None,
+        log_dir=tmp_path / "logs",
+        mode="off",
+    )
+    try:
+        # Perform a write so bus.db, bus.db-wal, and bus.db-shm are all materialized
+        res = inst.tools["send_message"](
+            from_agent="seat-a",
+            to_agent="seat-b",
+            subject="acl-check",
+            body="private-db",
+        )
+        assert res["ok"] is True
+
+        # Keep a live SQLite connection open to ensure -wal and -shm exist during verification
+        with inst._conn() as c:
+            assert c.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+            for p in (
+                db_path,
+                Path(f"{db_path}-wal"),
+                Path(f"{db_path}-shm"),
+            ):
+                assert p.exists(), f"expected {p.name} to exist"
+                auth_client._verify_windows_dacl(p)
+    finally:
+        inst.close()
+        # Verify bus.db stays private after close as well
+        auth_client._verify_windows_dacl(db_path)
