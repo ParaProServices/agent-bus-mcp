@@ -35,10 +35,15 @@ def test_opencode_readme_documents_roundtrip_and_v01_scope() -> None:
     ):
         assert token in text
 
+
 def test_opencode_readme_handles_exit_wake_return_codes() -> None:
     text = README_PATH.read_text(encoding="utf-8")
     assert "rc=$?" in text
     assert '"$rc" -ne 2' in text and '"$rc" -ne 3' in text
+    assert "exit_wake.py:77-80" in text
+    assert "4 h" in text
+    assert "mean stop without relaunching" not in text
+    assert "without billing idle polling turns" not in text
     assert "&& opencode" not in text
     assert "&& openclaw" not in text
     assert "&& omp" not in text
