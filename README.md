@@ -133,12 +133,14 @@ another reader rejects: a starting bus refuses it, a running bus rejects the rel
 `Bus key administration failed (ValueError): registry record key_id=<kid> rejected (reason=machine_not_in_broadcast_set).`
 To recover, revoke that key from an environment in which the whole registry validates, because
 `revoke` checks every record before it changes one. There, `AGENT_BUS_BROADCAST_INBOXES` must contain
-the rejected key's `machine` and the `machine` of every other active bus and service key, and must
-not contain a recipient of any active facade key. If the other keys use the default set, that is
+the rejected key's `machine` and the `machine` of every other bus and service key that is not revoked,
+expired keys included, and must not contain a recipient of any facade key that is not revoked. If the
+other keys use the default set, that is
 `fleet-primary,fleet-secondary,<the rejected key's machine>`. The last environment that validated the
 whole registry also works. Then mint the replacement from the bus's own environment. A revoked key can never
 authenticate, so readers skip the broadcast-set check for it; every other check on the record still
-applies. A key whose `revoked_at` is still in the future counts as active and is checked in full.
+applies. A key whose `revoked_at` is still in the future, or an expired key that was never revoked, is
+checked in full.
 
 ## Environment Variables
 
