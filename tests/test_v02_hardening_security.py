@@ -785,6 +785,62 @@ def test_b4_defensive_revocation_matches_numeric_key_id(
     assert p2 is None and r2 == "revoked_token"
 
 
+def test_b4_defensive_revocation_removes_all_keys_when_candidate_has_no_key_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B4: A protected rewrite with no usable key_ids (e.g. {'keys':[{'seat':'broken'}]}) removes all loaded keys."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    key_dir = _private_dir(tmp_path, "keys_empty_by_kid")
+    log_dir = _private_dir(tmp_path, "logs_empty_by_kid")
+    reg_path = key_dir / "auth_keys.json"
+
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b")
+    _write_private_registry(reg_path, [rec_a, rec_b])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=reg_path,
+        mode="enforce",
+        log_dir=log_dir,
+        port=18864,
+    )
+    try:
+        pa, ra = inst.key_store.verify_bearer(f"Bearer {tok_a}")
+        pb, rb = inst.key_store.verify_bearer(f"Bearer {tok_b}")
+        assert pa is not None and ra == "ok"
+        assert pb is not None and rb == "ok"
+
+        # Rewrite to a valid JSON object whose keys list yields no usable key_id.
+        _write_private_registry(reg_path, [{"seat": "broken"}])
+        inst.key_store._stamp = None
+        inst.key_store.maybe_reload()
+
+        pa2, ra2 = inst.key_store.verify_bearer(f"Bearer {tok_a}")
+        pb2, rb2 = inst.key_store.verify_bearer(f"Bearer {tok_b}")
+        assert pa2 is None and ra2 == "unknown_token"
+        assert pb2 is None and rb2 == "unknown_token"
+    finally:
+        inst.close()
+
+    alarms = [
+        json.loads(line)
+        for line in (log_dir / "auth-alarms.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    defensive = [
+        rec for rec in alarms if rec.get("event") == "auth_key_defensive_revocation_applied"
+    ]
+    assert defensive, f"expected defensive revocation alarm, got: {alarms}"
+    assert set(defensive[-1].get("revoked_key_ids", [])) == {
+        rec_a["key_id"],
+        rec_b["key_id"],
+    }
+
+
 def test_timer_start_runtime_error_does_not_break_close(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

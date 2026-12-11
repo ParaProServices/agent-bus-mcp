@@ -822,8 +822,6 @@ class AuthKeyStore:
                     kid_str = str(kid_raw)
                     if kid_str:
                         by_kid.setdefault(kid_str, []).append(item)
-        if not by_kid:
-            return []
 
         new_records = dict(self._records)
         affected: list[str] = []
@@ -1614,9 +1612,7 @@ class _AnonymousRejectionTracker:
         if payload is not None:
             self._emit_payload(payload)
         with self._lock:
-            self._flush_done.wait_for(
-                lambda: self._inflight_flushes <= 0, timeout=2.0
-            )
+            self._flush_done.wait_for(lambda: self._inflight_flushes <= 0)
         if timer is not None and timer is not threading.current_thread():
             timer.join(timeout=2.0)
         return payload
@@ -1766,7 +1762,7 @@ class BusAuthMiddleware:
             self._emit_tripwire_flush_payload(payload)
         with self._tripwire_alarm_lock:
             self._tripwire_flush_done.wait_for(
-                lambda: self._tripwire_inflight_flushes <= 0, timeout=2.0
+                lambda: self._tripwire_inflight_flushes <= 0
             )
         if timer is not None and timer is not threading.current_thread():
             timer.join(timeout=2.0)
