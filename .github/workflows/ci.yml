@@ -40,13 +40,55 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
-  # The single required check. It fails unless every matrix job succeeded, so a
-  # skipped or cancelled test job cannot count as a pass.
+  # The CLA check matches commits to signatures by GitHub account. A commit whose author or
+  # committer email is not linked to any account is reported as "unknown" and does not fail
+  # that check, so an unsigned contribution would pass. This job closes that gap.
+  commit-authors:
+    name: commit authors are GitHub accounts
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Every commit author and committer is a GitHub account
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          set -euo pipefail
+          # The pull request commits API lists at most 250 commits.
+          if [ "$COMMITS" -gt 250 ]; then
+            echo "::error::This pull request has $COMMITS commits; at most 250 can be checked. Squash it."
+            exit 1
+          fi
+          gh api --paginate "repos/$REPO/pulls/$PR/commits"             --jq '.[] | select(.author == null or .committer == null) | .sha' > unlinked.txt
+          checked=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" --jq '.[].sha' | wc -l)
+          if [ "$checked" -ne "$COMMITS" ]; then
+            echo "::error::Checked $checked commits but the pull request has $COMMITS."
+            exit 1
+          fi
+          if [ -s unlinked.txt ]; then
+            # Only SHAs are printed: author names are untrusted input.
+            echo "::error::A commit author or committer is not a GitHub account, so the CLA check cannot match it to a signature. Commit with an email address that is on your GitHub account, then re-create these commits:"
+            cat unlinked.txt
+            exit 1
+          fi
+          echo "All $checked commits have a GitHub account as author and committer."
+
+  # The single required check. It fails unless every matrix job succeeded (and, on a pull
+  # request, the commit-authors job), so a skipped or cancelled job cannot count as a pass.
   ci:
     name: ci
     if: always()
-    needs: [test]
+    needs: [test, commit-authors]
     runs-on: ubuntu-latest
     steps:
       - name: All test jobs succeeded
         run: test "${{ needs.test.result }}" = "success"
+      - name: Commit authors are GitHub accounts
+        if: github.event_name == 'pull_request'
+        run: test "${{ needs.commit-authors.result }}" = "success"
