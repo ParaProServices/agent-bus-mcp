@@ -10,8 +10,11 @@ This guide connects [OpenCode](https://opencode.ai/docs/mcp-servers) (v2, `@open
 # Default local bus (127.0.0.1:8765)
 agent-bus-mcp
 
-# Or an isolated test bus on a dedicated port with a throwaway DB:
-AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=/tmp/bus-test.db agent-bus-mcp
+# Or an isolated test bus on a dedicated port with a throwaway DB in a private
+# directory (agent-bus-admin refuses a registry whose parent isn't private --
+# see Keyed bus below):
+mkdir -p -m 700 ~/.agent-bus-test
+AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=~/.agent-bus-test/bus-test.db agent-bus-mcp
 ```
 
 ## 2. Configure OpenCode
@@ -51,19 +54,19 @@ Setting `"codemode": false` exposes the `agent-bus` MCP tools directly (prefixed
 
 ### Keyed bus
 
-Once the bus has an active key, mint a key for this harness's seat and pass the token through an environment variable, never as a literal in a config file. **Point `--registry` at the registry the running bus is actually watching** — a bus with no explicit `--auth-keys` / `AGENT_BUS_AUTH_KEYS` watches the `auth_keys.json` next to its own `AGENT_BUS_DB` (`src/agent_bus_mcp/server.py`'s `_discover_auth_keys_path`), so the registry path tracks *which* bus you started in step 1: the default bus watches `~/.agent-bus/auth_keys.json`, while the isolated test bus (`AGENT_BUS_DB=/tmp/bus-test.db`) watches `/tmp/auth_keys.json`. Minting into the wrong registry can silently flip a different, unrelated running bus from `off` to `enforce` instead of the one you meant to key.
+Once the bus has an active key, mint a key for this harness's seat and pass the token through an environment variable, never as a literal in a config file. **Point `--registry` at the registry the running bus is actually watching** — a bus with no explicit `--auth-keys` / `AGENT_BUS_AUTH_KEYS` watches the `auth_keys.json` next to its own `AGENT_BUS_DB` (`src/agent_bus_mcp/server.py`'s `_discover_auth_keys_path`), so the registry path tracks *which* bus you started in step 1: the default bus watches `~/.agent-bus/auth_keys.json`, while the isolated test bus (`AGENT_BUS_DB=~/.agent-bus-test/bus-test.db`) watches `~/.agent-bus-test/auth_keys.json` — a private, mode-700 directory (the `mkdir` in step 1 creates it; `agent-bus-admin` refuses a registry whose parent isn't private, which rules out a shared, usually root-owned directory like `/tmp`). Minting into the wrong registry can silently flip a different, unrelated running bus from `off` to `enforce` instead of the one you meant to key.
 
 ```bash
 # Default bus from step 1 (registry is next to the default AGENT_BUS_DB):
 agent-bus-admin --registry ~/.agent-bus/auth_keys.json mint --seat opencode-seat \
   --output-dir <new-private-dir>
 # Isolated test bus from step 1 instead? Use its own AGENT_BUS_DB's sibling registry:
-#   agent-bus-admin --registry /tmp/auth_keys.json mint --seat opencode-seat \
+#   agent-bus-admin --registry ~/.agent-bus-test/auth_keys.json mint --seat opencode-seat \
 #     --output-dir <new-private-dir>
 export BUS_BEARER_TOKEN="$(cat <new-private-dir>/bus.token)"
 ```
 
-Then use [`opencode.keyed.json`](opencode.keyed.json) instead of the template above. It adds `"headers": { "Authorization": "Bearer {env:BUS_BEARER_TOKEN}" }`; OpenCode replaces `{env:NAME}` with that environment variable (syntax from https://opencode.ai/docs/mcp-servers).
+Then use [`opencode.keyed.json`](opencode.keyed.json) instead of the template above — if you minted against the isolated test bus from step 1, first change its `:8765` to `:6601` (or whichever port you chose) to match. It adds `"headers": { "Authorization": "Bearer {env:BUS_BEARER_TOKEN}" }`; OpenCode replaces `{env:NAME}` with that environment variable (syntax from https://opencode.ai/docs/mcp-servers).
 
 ## 3. Exit-to-Wake Waiter Integration
 
@@ -73,20 +76,29 @@ OpenCode supports non-interactive invocation via `opencode run --standalone`, wh
 # Block until a companion ID-only poller appends a matching line to worklist.log,
 # then wake OpenCode for one turn to read and ack its inbox, and wait again:
 stall=0
+prev_wake=""
 while :; do
-  agent-bus-exit-wake \
+  if ! : > /path/to/buswake.err 2>/dev/null; then
+    echo "[buswake] cannot open /path/to/buswake.err for writing -- stopping" >&2
+    break
+  fi
+  out=$(agent-bus-exit-wake \
     --log /path/to/worklist.log \
     --cursor /path/to/cursor.json \
-    2>/path/to/buswake.err
+    2>/path/to/buswake.err)
   rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
   cat /path/to/buswake.err >&2
   if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
     break
   fi
-  if [ "$rc" -eq 0 ] && grep -q 'cursor not saved' /path/to/buswake.err; then
-    stall=$((stall + 1))
-    sleep $((stall > 6 ? 60 : stall * 10))
-    continue
+  if [ "$rc" -eq 0 ]; then
+    if grep -q 'wake not durably consumed' /path/to/buswake.err && [ "$out" = "$prev_wake" ]; then
+      stall=$((stall + 1))
+      sleep $((stall > 6 ? 60 : stall * 10))
+      continue
+    fi
+    prev_wake=$out
   fi
   stall=0
   opencode run --standalone "Read unread agent-bus messages for my seat and handle them."
@@ -95,7 +107,9 @@ done
 
 The exit codes are listed in the `agent-bus-exit-wake` module docstring (`src/agent_bus_mcp/exit_wake.py`). The loop checks `rc=$?` instead of using `&&`, so the non-zero wakes still run a harness turn: `0` woke, `1` max-wait elapsed and `6` handover each run one turn and then re-arm the waiter. `2` (bad usage) and `3` (the `--owner-pid` process is gone, possible only when `--owner-pid` is passed) end the loop, because relaunching cannot fix either; stopping there is this recipe's choice, not a rule in `exit_wake.py`. Exit `4` (no live tethered watcher) needs `--seat`, which this recipe does not pass. If you add `--seat`, re-arm the tethered watcher after a `4` before the next pass, or the waiter exits `4` again at once. With the default 4 h `--max-wait` (`DEFAULT_MAX_WAIT_S`), an idle seat runs one `rc=1` turn every 4 h.
 
-**If the cursor file cannot be written** (a locked/scanned file, a storage fault), `agent-bus-exit-wake` still returns `0` (woke) and prints a `cursor not saved` diagnostic to stderr (`exit_wake.py:243`, `:255`, `:1732-1737`) — the next arm reloads the unchanged on-disk cursor and replays the same worklist line, which without a safeguard would start a fresh harness turn on every poll interval. The loop above captures `agent-bus-exit-wake`'s stderr to a file, still surfaces it (`cat ... >&2`), and when a woke exit (`rc=0`) carries that diagnostic it backs off with an increasing sleep instead of calling `opencode run` again immediately.
+**If the cursor file cannot be written** (a locked/scanned file, a storage fault), `save_cursor` prints a generic `cursor not saved` diagnostic to stderr on any failed save, including a routine idle re-save that never affects delivery (`exit_wake.py:243`, `:255`). Only when the hit it just delivered fails to save does `agent-bus-exit-wake` also print the wake-specific `wake not durably consumed (cursor not saved); the next arm may replay it` line (`exit_wake.py:1732-1737`) while still returning `0` (woke) — the next arm then reloads the unchanged on-disk cursor and replays the same worklist line. The loop above greps for that wake-specific phrase, not the generic one, so a stale idle-save failure earlier in the same run never mislabels a wake whose own save succeeded. It always runs the turn on a wake's first appearance — the hit is already on stdout even when the save failed, and skipping the turn would drop it outright — and treats only a second, byte-identical wake (the unchanged cursor replaying the same worklist line) as a replay, backing off with an increasing sleep instead of calling `opencode run` again for a wake it already handled.
+
+**If the stderr capture file's directory is missing or unwritable**, bash cannot even start `agent-bus-exit-wake`, and the redirection failure alone sets `rc=1` — indistinguishable by exit code from a legitimate max-wait wake, and without a guard the loop would spin tight `opencode run` turns forever. The loop above tests that the file can still be opened before every run and `break`s instead of mistaking that for a wake.
 
 ## 4. Recorded Round-Trip Proof (OpenCode v2.5.1 on `127.0.0.1:6601`)
 

@@ -67,14 +67,21 @@ agent-bus-mcp
 The `agent-bus-mcp` CLI decides its auth mode from its key registry: `auth_keys.json` next to
 the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
 
-- **No active key:** the bus starts in `off` mode and accepts requests without a bearer token.
-  This is the only case where the shipped harness templates work without credentials.
+- **No active key:** `off` is the bus's default when no `--auth-mode` / `AGENT_BUS_AUTH_MODE` is
+  given, and it accepts requests without a bearer token. An operator who explicitly requests
+  `shadow` instead (still with no active key) also accepts every request, but records audit
+  entries that `off` does not (`resolve_effective_auth_mode()` in `auth_server.py`). This, and the
+  loopback-only override below, are the only cases where the shipped harness templates work
+  without credentials.
 - **At least one active key:** the bus starts in `enforce` mode by default, and a request without
-  a valid `Authorization: Bearer <token>` header gets HTTP `401` — unless the operator explicitly
-  requested `off`/`shadow` with a valid, not-yet-expired loopback-only
-  `--allow-insecure-override-until` / `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` deadline (see below). In
-  that case tokenless requests are accepted until the deadline passes, at which point the bus
-  snaps to `enforce` on the next request, with no restart.
+  a valid `Authorization: Bearer <token>` header gets HTTP `401`, except a tokenless `GET /mcp`
+  that does not send `Accept: text/event-stream` — a plain liveness/health-check probe — which
+  gets `406` instead (the `is_liveness_probe` check in `auth_server.py`).
+  Both are overridden when the operator explicitly requested `off`/`shadow` with a valid,
+  not-yet-expired loopback-only `--allow-insecure-override-until` /
+  `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` deadline (see below). In that case tokenless requests are
+  accepted until the deadline passes, at which point the bus snaps to `enforce` on the next
+  request, with no restart.
 - **First key on a running bus:** the bus re-reads its registry while running, so minting the
   first key switches a bus that started in `off` mode to `enforce` without a restart. Clients
   configured without a bearer token start getting `401` at that moment.
