@@ -1194,3 +1194,504 @@ def test_posix_parent_uid_check_and_broken_symlink_refusal(
     )
     with pytest.raises(PermissionError, match="symlink"):
         auth_server.AuthKeyStore(key_file, allow_missing=True)
+
+
+# ---------------------------------------------------------------------------
+# Follow-up hardening tests (B3-B5, B7)
+# ---------------------------------------------------------------------------
+
+
+def test_b3_non_http_asgi_scopes_refused_in_off_and_enforce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3: BusAuthMiddleware passes lifespan, closes websocket (1008), and refuses unknown scopes."""
+    db_off = _clean_bus_env(monkeypatch, tmp_path)
+    log_off = tmp_path / "b3_logs_off"
+    inst_off = server.build_server_instance(
+        host="127.0.0.1",
+        port=18830,
+        db_path=db_off,
+        log_dir=log_off,
+    )
+
+    reg, _tok, _rec = _write_active_registry(tmp_path, "b3_enforce")
+    log_enf = tmp_path / "b3_logs_enf"
+    inst_enf = server.build_server_instance(
+        host="127.0.0.1",
+        port=18831,
+        db_path=tmp_path / "b3_enf.db",
+        auth_keys_path=reg,
+        mode="enforce",
+        log_dir=log_enf,
+    )
+
+    async def _exercise(inst: auth_server.AuthenticatedBusInstance) -> None:
+        sent: list[dict[str, object]] = []
+
+        async def _receive() -> dict[str, object]:
+            return {"type": "websocket.connect"}
+
+        async def _send(msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+        # WebSocket scope must be rejected before accept with code 1008 without touching inner_app
+        await inst.asgi_app(
+            {
+                "type": "websocket",
+                "path": "/mcp",
+                "headers": [(b"host", b"127.0.0.1:18830")],
+                "client": ("127.0.0.1", 55200),
+            },
+            _receive,
+            _send,
+        )
+        assert sent == [{"type": "websocket.close", "code": 1008}]
+        assert inst.asgi_app.inner_call_count == 0
+
+        # Unknown ASGI scope type must fail closed without touching inner_app
+        with pytest.raises(RuntimeError, match="Unsupported ASGI scope type"):
+            await inst.asgi_app({"type": "custom-proto", "path": "/mcp"}, _receive, _send)
+        assert inst.asgi_app.inner_call_count == 0
+
+    try:
+        asyncio.run(_exercise(inst_off))
+        asyncio.run(_exercise(inst_enf))
+
+        # Lifespan scope still passes through to inner_app
+        lifespan_calls: list[dict[str, object]] = []
+
+        async def _fake_inner(
+            scope: dict[str, object], _recv: object, _send: object
+        ) -> None:
+            lifespan_calls.append(scope)
+
+        mw = auth_server.BusAuthMiddleware(_fake_inner, inst_off)
+
+        async def _noop(*_a: object, **_k: object) -> dict[str, object]:
+            return {}
+
+        asyncio.run(mw({"type": "lifespan"}, _noop, _noop))
+        assert len(lifespan_calls) == 1
+        assert lifespan_calls[0]["type"] == "lifespan"
+
+        # Sanitized unsupported_asgi_scope alarms emitted in both modes
+        for log_dir in (log_off, log_enf):
+            alarms = [
+                json.loads(line)
+                for line in (log_dir / "auth-alarms.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            events = [a["event"] for a in alarms]
+            assert "unsupported_asgi_scope" in events
+    finally:
+        inst_off.close()
+        inst_enf.close()
+
+
+def test_b4_tripwire_alarms_rate_limited_without_weakening_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B4 + A1: Per-(event, peer_ip) bucketing prevents cross-peer suppression; pending counts flush on timer and close()."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    log_dir = tmp_path / "b4_logs"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=tmp_path / "no_keys.json",
+        allow_missing_keys=True,
+        log_dir=log_dir,
+        port=18832,
+        tripwire_alarm_rate_per_sec=0.001,
+        tripwire_alarm_burst=5.0,
+        tripwire_alarm_flush_interval_seconds=60.0,
+    )
+
+    async def _flood() -> None:
+        async with inst.mcp.session_manager.run():
+            # Peer 1 floods 50 requests (exhausting its burst of 5; 45 suppressed)
+            t1 = httpx.ASGITransport(
+                app=inst.asgi_app, client=("203.0.113.1", 55300)
+            )
+            async with httpx.AsyncClient(
+                transport=t1, base_url="http://127.0.0.1:18832"
+            ) as client1:
+                for i in range(50):
+                    r = await client1.post(
+                        "/mcp",
+                        headers=_mcp_headers(host="127.0.0.1:18832"),
+                        json={"jsonrpc": "2.0", "id": i, "method": "tools/list"},
+                    )
+                    assert r.status_code == 403
+
+            # Peer 2 sends 1 request -> must NOT be suppressed by Peer 1's flood
+            t2 = httpx.ASGITransport(
+                app=inst.asgi_app, client=("198.51.100.9", 55301)
+            )
+            async with httpx.AsyncClient(
+                transport=t2, base_url="http://127.0.0.1:18832"
+            ) as client2:
+                r2 = await client2.post(
+                    "/mcp",
+                    headers=_mcp_headers(host="127.0.0.1:18832"),
+                    json={"jsonrpc": "2.0", "id": 100, "method": "tools/list"},
+                )
+                assert r2.status_code == 403
+
+            # Simulate timer expiry -> next throttled request flushes summary (45 + 1 = 46)
+            inst.asgi_app._tripwire_last_flush = time.monotonic() - 120.0
+            async with httpx.AsyncClient(
+                transport=t1, base_url="http://127.0.0.1:18832"
+            ) as client1:
+                r_timer = await client1.post(
+                    "/mcp",
+                    headers=_mcp_headers(host="127.0.0.1:18832"),
+                    json={"jsonrpc": "2.0", "id": 101, "method": "tools/list"},
+                )
+                assert r_timer.status_code == 403
+
+                # Two more throttled requests left pending for close() flush
+                for i in (102, 103):
+                    r_pend = await client1.post(
+                        "/mcp",
+                        headers=_mcp_headers(host="127.0.0.1:18832"),
+                        json={"jsonrpc": "2.0", "id": i, "method": "tools/list"},
+                    )
+                    assert r_pend.status_code == 403
+
+            assert inst.asgi_app.inner_call_count == 0
+
+    try:
+        asyncio.run(_flood())
+    finally:
+        # close() must flush the 2 remaining pending suppressed alarms
+        inst.close()
+
+    alarms = [
+        json.loads(line)
+        for line in (log_dir / "auth-alarms.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    peer_alarms = [
+        a for a in alarms if a["event"] == "undeclared_tunnel_non_loopback_peer"
+    ]
+    peer1_alarms = [a for a in peer_alarms if a.get("peer_ip") == "203.0.113.1"]
+    peer2_alarms = [a for a in peer_alarms if a.get("peer_ip") == "198.51.100.9"]
+    assert len(peer1_alarms) == 5
+    assert len(peer2_alarms) == 1
+
+    summaries = [
+        a for a in alarms if a["event"] == "tripwire_alarms_suppressed_summary"
+    ]
+    assert len(summaries) == 2
+    # First summary from timer flush (46 suppressed); second from close() flush (2 suppressed)
+    assert summaries[0]["total_suppressed"] == 46
+    assert summaries[0]["by_peer"]["203.0.113.1"] == 46
+    assert summaries[1]["total_suppressed"] == 2
+    assert summaries[1]["by_peer"]["203.0.113.1"] == 2
+
+
+def test_b5_server_config_is_sole_env_read_point_for_instance_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B5: Mutating process env after resolve_server_config() does not affect _build_instance_from_config()."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", "alpha-bcast,beta-bcast")
+    monkeypatch.setenv("AGENT_BUS_READ_BYTE_BUDGET", "12345")
+
+    cfg = server.resolve_server_config(
+        host="127.0.0.1",
+        port=18833,
+        db_path=db,
+        auth_keys_path=tmp_path / "absent_keys.json",
+        is_explicit_keys=False,
+    )
+    assert cfg.broadcast_inboxes == frozenset({"alpha-bcast", "beta-bcast"})
+    assert cfg.read_byte_budget == 12345
+
+    # Mutate all env knobs AFTER config resolution
+    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", "mutated-bcast")
+    monkeypatch.setenv("AGENT_BUS_READ_BYTE_BUDGET", "99999")
+    monkeypatch.setenv("AGENT_BUS_AUTH_MODE", "enforce")
+    monkeypatch.setenv("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", "2099-01-01T00:00:00Z")
+
+    inst = server._build_instance_from_config(cfg)
+    try:
+        assert inst.broadcast_inboxes == frozenset({"alpha-bcast", "beta-bcast"})
+        assert inst.read_byte_budget == 12345
+        assert inst.mode == "off"
+        # A2: known_canonical_names uses configured broadcast_inboxes, not import-time global
+        known = inst.key_store.known_canonical_names()
+        assert "alpha-bcast" in known
+        assert "beta-bcast" in known
+        assert "fleet-primary" not in known
+        assert "mutated-bcast" not in known
+    finally:
+        inst.close()
+
+    # Direct AuthenticatedBusInstance construction with mode=None also ignores env
+    inst_direct = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "direct_b5.db",
+        auth_keys_path=tmp_path / "absent_direct.json",
+        allow_missing_keys=True,
+        mode=None,
+        port=18834,
+    )
+    try:
+        assert inst_direct.mode == "off"
+        assert inst_direct.broadcast_inboxes == frozenset(
+            {"fleet-primary", "fleet-secondary"}
+        )
+        assert inst_direct.read_byte_budget == 24_000
+    finally:
+        inst_direct.close()
+
+    # Empty explicit broadcast_inboxes=[] must not raise IndexError during key parsing
+    _, bus_rec, _ = auth_server.mint_token(seat="seat-empty-bcast")
+    with pytest.raises(ValueError, match="configured broadcast inbox"):
+        auth_server.AuthKeyStore._parse_entries(
+            [bus_rec], broadcast_inboxes=frozenset()
+        )
+    _, fac_rec, _ = auth_server.mint_token(
+        seat="ext-partner",
+        scope="facade",
+        allowed_channels=["partner-a"],
+        allowed_recipients=["seat-a"],
+    )
+    loaded_fac, _ = auth_server.AuthKeyStore._parse_entries(
+        [fac_rec], broadcast_inboxes=frozenset()
+    )
+    assert len(loaded_fac) == 1
+
+
+def test_b7_lazy_asgi_app_enforces_startup_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B7: Lazy server.asgi_app accessor enforces deleted env and exposed-off refusals."""
+    _clean_bus_env(monkeypatch, tmp_path)
+    prev_default = server._DEFAULT_INSTANCE
+    server._DEFAULT_INSTANCE = None
+    try:
+        monkeypatch.setenv("AGENT_BUS_ALLOW_NON_LOOPBACK", "1")
+        with pytest.raises(ValueError, match="AGENT_BUS_ALLOW_NON_LOOPBACK"):
+            _ = server.asgi_app
+
+        monkeypatch.delenv("AGENT_BUS_ALLOW_NON_LOOPBACK", raising=False)
+        monkeypatch.setenv("AGENT_BUS_HOST", "0.0.0.0")
+        monkeypatch.setenv("AGENT_BUS_AUTH_MODE", "off")
+        with pytest.raises(ValueError, match="enforce"):
+            _ = server.asgi_app
+    finally:
+        if server._DEFAULT_INSTANCE is not None:
+            server._DEFAULT_INSTANCE.close()
+        server._DEFAULT_INSTANCE = prev_default
+
+
+def test_b7_tripwire_none_peer_and_ipv4_mapped_ipv6_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B7: Missing scope['client'] (peer_ip=None) and public IPv4-mapped IPv6 are rejected 403; ::ffff:127.0.0.1 is loopback."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    inst = server.build_server_instance(
+        host="127.0.0.1",
+        port=18835,
+        db_path=db,
+        log_dir=tmp_path / "b7_peer_logs",
+    )
+
+    async def _raw_http_status(client_tuple: tuple[str, int] | None) -> int:
+        messages: list[dict[str, object]] = []
+
+        async def _recv() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg: dict[str, object]) -> None:
+            messages.append(msg)
+
+        scope: dict[str, object] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"127.0.0.1:18835"),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json, text/event-stream"),
+            ],
+            "client": client_tuple,
+        }
+        await inst.asgi_app(scope, _recv, _send)
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        return int(start["status"])  # type: ignore[arg-type]
+
+    async def _check() -> None:
+        async with inst.mcp.session_manager.run():
+            # peer_ip=None -> 403, inner_app untouched
+            assert await _raw_http_status(None) == 403
+            assert inst.asgi_app.inner_call_count == 0
+
+            # Public IPv4-mapped IPv6 peer -> 403, inner_app untouched
+            assert await _raw_http_status(("::ffff:203.0.113.50", 55400)) == 403
+            assert inst.asgi_app.inner_call_count == 0
+
+            # Loopback IPv4-mapped IPv6 peer -> passes tripwire
+            transport = httpx.ASGITransport(
+                app=inst.asgi_app, client=("::ffff:127.0.0.1", 55401)
+            )
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:18835"
+            ) as client:
+                r = await client.post(
+                    "/mcp",
+                    headers=_mcp_headers(host="127.0.0.1:18835"),
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                assert r.status_code == 200
+                assert inst.asgi_app.inner_call_count == 1
+
+    try:
+        asyncio.run(_check())
+    finally:
+        inst.close()
+
+
+def test_b7_full_request_canonicalized_default_port_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B7: Configuring --allowed-origin https://ui.example.com:443 accepts browser Origin: https://ui.example.com."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    reg, tok, _rec = _write_active_registry(tmp_path, "b7_origin")
+    inst = server.build_server_instance(
+        host="127.0.0.1",
+        port=18836,
+        db_path=db,
+        auth_keys_path=reg,
+        mode="enforce",
+        extra_origins=["https://ui.example.com:443"],
+        log_dir=tmp_path / "b7_origin_logs",
+    )
+
+    async def _check() -> None:
+        async with inst.mcp.session_manager.run():
+            transport = httpx.ASGITransport(
+                app=inst.asgi_app, client=("127.0.0.1", 55450)
+            )
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:18836"
+            ) as client:
+                headers_ok = _mcp_headers(tok, host="127.0.0.1:18836")
+                headers_ok["Origin"] = "https://ui.example.com"
+                r_ok = await client.post(
+                    "/mcp",
+                    headers=headers_ok,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                assert r_ok.status_code == 200
+
+                headers_bad = _mcp_headers(tok, host="127.0.0.1:18836")
+                headers_bad["Origin"] = "https://evil.example.com"
+                r_bad = await client.post(
+                    "/mcp",
+                    headers=headers_bad,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                )
+                assert r_bad.status_code == 403
+
+    try:
+        asyncio.run(_check())
+    finally:
+        inst.close()
+
+
+def test_a3_addr_is_loopback_ipv4_mapped_and_ipv6_cases() -> None:
+    """A3: Direct unit coverage of _addr_is_loopback for IPv4-mapped and deprecated IPv4-compatible IPv6."""
+    import ipaddress
+
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("127.0.0.1")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("127.255.255.254")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::1")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:127.0.0.1")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:127.0.0.2")) is True
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:10.0.0.1")) is False
+    assert (
+        auth_server._addr_is_loopback(ipaddress.ip_address("::ffff:203.0.113.50"))
+        is False
+    )
+    # Deprecated IPv4-compatible IPv6 (::127.0.0.1) is NOT IPv4-mapped loopback
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::127.0.0.1")) is False
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("10.0.0.1")) is False
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("0.0.0.0")) is False
+    assert auth_server._addr_is_loopback(ipaddress.ip_address("::")) is False
+
+    assert auth_server._is_loopback_ip("::ffff:127.0.0.1") is True
+    assert auth_server._is_loopback_ip("::ffff:10.0.0.1") is False
+    assert auth_server._is_loopback_ip("::127.0.0.1") is False
+
+
+def test_tripwire_overflow_suppressed_count_not_attributed_to_other_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overflow bucket suppressed counts stay in the aggregate summary (by_peer['_overflow']), never on another peer's row."""
+    db = _clean_bus_env(monkeypatch, tmp_path)
+    log_dir = tmp_path / "b4_overflow_logs"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=tmp_path / "no_keys.json",
+        allow_missing_keys=True,
+        log_dir=log_dir,
+        port=18837,
+        tripwire_alarm_rate_per_sec=0.001,
+        tripwire_alarm_burst=2.0,
+        tripwire_alarm_flush_interval_seconds=60.0,
+    )
+    mw = inst.asgi_app
+    event = "undeclared_tunnel_non_loopback_peer"
+
+    try:
+        # Fill the dedicated bucket cap (64 distinct peers)
+        for i in range(mw._MAX_TRIPWIRE_ALARM_KEYS):
+            assert mw._emit_tripwire_alarm(
+                {"event": event, "ts": time.time(), "peer_ip": f"203.0.113.{i + 1}"}
+            )
+
+        # Peer A hits the shared (event, "_overflow") bucket: 2 emitted (burst=2), 3 suppressed
+        for _ in range(5):
+            mw._emit_tripwire_alarm(
+                {"event": event, "ts": time.time(), "peer_ip": "198.51.100.201"}
+            )
+        assert mw._tripwire_alarm_suppressed[(event, "_overflow")] == 3
+
+        # Refill the overflow bucket; Peer B emits an alarm row -> must NOT carry Peer A's suppressed_count
+        mw._tripwire_alarm_buckets[(event, "_overflow")]._tokens = 1.0
+        assert mw._emit_tripwire_alarm(
+            {"event": event, "ts": time.time(), "peer_ip": "198.51.100.202"}
+        )
+    finally:
+        inst.close()
+
+    alarms = [
+        json.loads(line)
+        for line in (log_dir / "auth-alarms.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    peer_b_rows = [
+        a
+        for a in alarms
+        if a.get("event") == event and a.get("peer_ip") == "198.51.100.202"
+    ]
+    assert len(peer_b_rows) == 1
+    assert "suppressed_count" not in peer_b_rows[0]
+
+    summaries = [
+        a for a in alarms if a.get("event") == "tripwire_alarms_suppressed_summary"
+    ]
+    assert len(summaries) == 1
+    assert summaries[0]["total_suppressed"] == 3
+    assert summaries[0]["by_peer"].get("_overflow") == 3

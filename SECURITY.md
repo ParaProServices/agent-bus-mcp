@@ -18,8 +18,11 @@ AI coding agents across multiple model families:
      requires `enforce` mode, at least one active key in `auth_keys.json`, bare RFC
      hostnames, and strict key-file permissions.
    - In `off` and `shadow` modes, `BusAuthMiddleware` enforces an undeclared-tunnel tripwire
-     that rejects non-loopback/missing/duplicate `Host` headers (`421`) and proxy-forwarding
-     headers (`403`) before invoking FastMCP or touching SQLite.
+     that rejects non-loopback or missing peer IPs (`403`), non-loopback/missing/duplicate
+     `Host` headers (`421`), and proxy-forwarding headers (`403`) with rate-limited alarm
+     logging before invoking FastMCP or touching SQLite. In all modes, `BusAuthMiddleware`
+     passes only `http` and `lifespan` ASGI scopes and refuses `websocket` (`1008`) and
+     any other non-HTTP scope before invoking FastMCP.
 2. **Pre-Write Credential Refusal:** `send_message` and `complete_message` in `server.py`
    reject payloads matching these credential shapes **before** any SQLite write occurs:
    - GitHub tokens (`ghp_`, `gho_`, `github_pat_`)

@@ -206,6 +206,13 @@ def is_scoped_service_tools(tools: frozenset[str]) -> bool:
     return "whoami" in tools and tools < ALL_SEAT_TOOLS
 
 
+def _addr_is_loopback(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if *addr* is loopback (consistent for IPv4-mapped IPv6 across Python 3.11+)."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _is_loopback_ip(ip_str: str | None) -> bool:
     if not ip_str:
         return False
@@ -220,14 +227,14 @@ def _is_loopback_ip(ip_str: str | None) -> bool:
             addr = ipaddress.ip_address(addr_part)
         except ValueError:
             return False
-        return isinstance(addr, ipaddress.IPv6Address) and addr.is_loopback
+        return isinstance(addr, ipaddress.IPv6Address) and _addr_is_loopback(addr)
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
     if bracketed and not isinstance(addr, ipaddress.IPv6Address):
         return False
-    return addr.is_loopback
+    return _addr_is_loopback(addr)
 
 
 def _is_valid_port_str(port_part: str) -> bool:
@@ -616,6 +623,7 @@ class AuthKeyStore:
         check_perms: bool = True,
         allow_missing: bool = False,
         on_reload_error: Callable[[str], None] | None = None,
+        broadcast_inboxes: Iterable[str] | None = None,
     ) -> None:
         self._path = Path(keys_path) if keys_path is not None else None
         self._allowed_seats = (
@@ -623,6 +631,11 @@ class AuthKeyStore:
         )
         self._check_perms = check_perms
         self._allow_missing = bool(allow_missing)
+        self._broadcast_inboxes: frozenset[str] | None = (
+            frozenset(s.strip() for s in broadcast_inboxes if s.strip())
+            if broadcast_inboxes is not None
+            else None
+        )
         self._ever_loaded = False
         self._on_reload_error = on_reload_error
         self._stamp: tuple[int, int, int, int, int] | None = None
@@ -761,7 +774,9 @@ class AuthKeyStore:
         entries = raw.get("keys")
         if not isinstance(entries, list):
             raise ValueError("auth_keys.json 'keys' must be a list")
-        loaded, service_seats = self._parse_entries(entries)
+        loaded, service_seats = self._parse_entries(
+            entries, broadcast_inboxes=self._broadcast_inboxes
+        )
         self._records = loaded
         self._reserved_service_seats |= service_seats
         self._stamp = (
@@ -777,14 +792,21 @@ class AuthKeyStore:
 
     @classmethod
     def _parse_entries(
-        cls, entries: list[Any]
+        cls,
+        entries: list[Any],
+        *,
+        broadcast_inboxes: frozenset[str] | None = None,
     ) -> tuple[dict[str, _KeyRecord], set[str]]:
         if not isinstance(entries, list):
             raise ValueError("auth_keys.json 'keys' must be a list")
         loaded: dict[str, _KeyRecord] = {}
         service_seats: set[str] = set()
         seen_seat_scope: dict[str, str] = {}
-        broadcast_set = _broadcast_inboxes_from_env()
+        broadcast_set = (
+            broadcast_inboxes
+            if broadcast_inboxes is not None
+            else _broadcast_inboxes_from_env()
+        )
         for item in entries:
             if not isinstance(item, dict):
                 raise ValueError("auth_keys.json key entry must be an object")
@@ -898,14 +920,14 @@ class AuthKeyStore:
                 )
             allowed_recipients = frozenset(raw_recipients)
 
-            machine = str(
-                item.get(
-                    "machine",
-                    "external"
-                    if scope == "facade"
-                    else sorted(broadcast_set)[0],
-                )
-            )
+            if "machine" in item:
+                machine = str(item["machine"])
+            elif scope == "facade":
+                machine = "external"
+            elif broadcast_set:
+                machine = sorted(broadcast_set)[0]
+            else:
+                machine = ""
 
             if scope == "service":
                 if FACADE_SEAT_RE.fullmatch(seat):
@@ -1090,7 +1112,12 @@ class AuthKeyStore:
 
     def known_canonical_names(self) -> frozenset[str]:
         self.maybe_reload()
-        names = set(STATIC_RESERVED_SENDERS) | set(BROADCAST_INBOXES)
+        broadcasts = (
+            self._broadcast_inboxes
+            if self._broadcast_inboxes is not None
+            else BROADCAST_INBOXES
+        )
+        names = set(STATIC_RESERVED_SENDERS) | set(broadcasts)
         names.update(self._reserved_service_seats)
         names.add("agent-bus-idle-watchdog")
         for rec in self._records.values():
@@ -1417,10 +1444,121 @@ class BusAuthMiddleware:
     without invoking the inner app or writing to SQLite.
     """
 
-    def __init__(self, inner_app: Any, instance: AuthenticatedBusInstance) -> None:
+    _MAX_TRIPWIRE_ALARM_KEYS = 64
+
+    def __init__(
+        self,
+        inner_app: Any,
+        instance: AuthenticatedBusInstance,
+        *,
+        tripwire_alarm_rate_per_sec: float = 1.0,
+        tripwire_alarm_burst: float = 5.0,
+        tripwire_alarm_flush_interval_seconds: float = 10.0,
+    ) -> None:
         self.inner_app = inner_app
         self.instance = instance
         self.inner_call_count = 0
+        self._tripwire_alarm_rate = max(0.0, float(tripwire_alarm_rate_per_sec))
+        self._tripwire_alarm_burst = max(1.0, float(tripwire_alarm_burst))
+        self._tripwire_flush_interval = max(
+            0.5, float(tripwire_alarm_flush_interval_seconds)
+        )
+        self._tripwire_last_flush = time.monotonic()
+        self._tripwire_alarm_lock = threading.Lock()
+        self._tripwire_alarm_buckets: dict[tuple[str, str], _TokenBucket] = {}
+        self._tripwire_alarm_suppressed: dict[tuple[str, str], int] = {}
+
+    def _drain_suppressed_tripwire_locked(
+        self, now_mono: float
+    ) -> dict[str, Any] | None:
+        if not self._tripwire_alarm_suppressed:
+            self._tripwire_last_flush = now_mono
+            return None
+        by_event: dict[str, int] = {}
+        by_peer: dict[str, int] = {}
+        total = 0
+        for (event, peer), count in self._tripwire_alarm_suppressed.items():
+            if count <= 0:
+                continue
+            by_event[event] = by_event.get(event, 0) + count
+            by_peer[peer] = by_peer.get(peer, 0) + count
+            total += count
+        self._tripwire_alarm_suppressed.clear()
+        self._tripwire_last_flush = now_mono
+        if total <= 0:
+            return None
+        return {
+            "event": "tripwire_alarms_suppressed_summary",
+            "ts": time.time(),
+            "total_suppressed": total,
+            "by_event": by_event,
+            "by_peer": by_peer,
+        }
+
+    def flush_tripwire_alarms(self) -> dict[str, Any] | None:
+        """Flush any suppressed tripwire/scope alarm counts to ``auth-alarms.jsonl``."""
+        with self._tripwire_alarm_lock:
+            payload = self._drain_suppressed_tripwire_locked(time.monotonic())
+        if payload is not None:
+            self.instance.audit_logger.log_alarm(payload)
+        return payload
+
+    def _emit_tripwire_alarm(self, record: dict[str, Any]) -> bool:
+        """Emit a tripwire/scope alarm subject to per-(event, peer_ip) rate limiting.
+
+        Never weakens request rejection; only bounds alarm-log writes so floods
+        from one peer cannot silence alarms from another peer or rotate earlier
+        security alarms out of ``auth-alarms.jsonl``. Pending suppressed counts
+        flush periodically and on ``AuthenticatedBusInstance.close()``.
+        """
+        event = str(record.get("event", "tripwire"))
+        peer = str(record.get("peer_ip") or "<unknown>")
+        key: tuple[str, str] = (event, peer)
+        now_mono = time.monotonic()
+        flush_payload: dict[str, Any] | None = None
+        with self._tripwire_alarm_lock:
+            bucket = self._tripwire_alarm_buckets.get(key)
+            if bucket is None:
+                if len(self._tripwire_alarm_buckets) >= self._MAX_TRIPWIRE_ALARM_KEYS:
+                    key = (event, "_overflow")
+                    bucket = self._tripwire_alarm_buckets.get(key)
+                    if (
+                        bucket is None
+                        and len(self._tripwire_alarm_buckets)
+                        >= self._MAX_TRIPWIRE_ALARM_KEYS + 8
+                    ):
+                        key = ("_overflow", "_overflow")
+                        bucket = self._tripwire_alarm_buckets.get(key)
+                if bucket is None:
+                    bucket = _TokenBucket(
+                        self._tripwire_alarm_rate, self._tripwire_alarm_burst
+                    )
+                    self._tripwire_alarm_buckets[key] = bucket
+            if not bucket.allow():
+                self._tripwire_alarm_suppressed[key] = (
+                    self._tripwire_alarm_suppressed.get(key, 0) + 1
+                )
+                if (now_mono - self._tripwire_last_flush) >= self._tripwire_flush_interval:
+                    flush_payload = self._drain_suppressed_tripwire_locked(now_mono)
+                allowed = False
+                suppressed = 0
+            else:
+                allowed = True
+                if key[0] == "_overflow" or key[1] == "_overflow":
+                    # Never attach a shared overflow bucket's suppressed count to a
+                    # specific peer's alarm row; leave it for the aggregate summary.
+                    suppressed = 0
+                else:
+                    suppressed = self._tripwire_alarm_suppressed.pop(key, 0)
+        if flush_payload is not None:
+            self.instance.audit_logger.log_alarm(flush_payload)
+        if not allowed:
+            return False
+        payload = dict(record)
+        if suppressed > 0:
+            payload["suppressed_count"] = suppressed
+        self.instance.audit_logger.log_alarm(payload)
+        return True
 
     async def _send_json(
         self,
@@ -1446,9 +1584,29 @@ class BusAuthMiddleware:
         await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
             await self.inner_app(scope, receive, send)
             return
+        if scope_type != "http":
+            raw_client = scope.get("client")
+            scope_peer_ip = (
+                str(raw_client[0]) if raw_client and len(raw_client) >= 1 else None
+            )
+            self._emit_tripwire_alarm(
+                {
+                    "event": "unsupported_asgi_scope",
+                    "ts": time.time(),
+                    "scope_type": str(scope_type)[:64],
+                    "auth_mode": self.instance.effective_mode,
+                    "peer_ip": scope_peer_ip,
+                }
+            )
+            if scope_type == "websocket":
+                # Fail closed before accept (RFC 6455 code 1008 = Policy Violation)
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            raise RuntimeError(f"Unsupported ASGI scope type: {scope_type!r}")
 
         header_lists: dict[str, list[str]] = {}
         for raw_k, raw_v in scope.get("headers", ()):
@@ -1476,7 +1634,7 @@ class BusAuthMiddleware:
         # invoking FastMCP or touching SQLite.
         if mode in ("off", "shadow"):
             if not peer_ip or not _is_loopback_ip(peer_ip):
-                self.instance.audit_logger.log_alarm(
+                self._emit_tripwire_alarm(
                     {
                         "event": "undeclared_tunnel_non_loopback_peer",
                         "ts": time.time(),
@@ -1493,7 +1651,7 @@ class BusAuthMiddleware:
                 return
 
             if host_header is None or not _is_loopback_host_header(host_header):
-                self.instance.audit_logger.log_alarm(
+                self._emit_tripwire_alarm(
                     {
                         "event": "undeclared_tunnel_non_loopback_host",
                         "ts": time.time(),
@@ -1514,7 +1672,7 @@ class BusAuthMiddleware:
                 hdr for hdr in PROXY_FORWARDING_HEADERS if hdr in header_lists
             )
             if matched_forwarding:
-                self.instance.audit_logger.log_alarm(
+                self._emit_tripwire_alarm(
                     {
                         "event": "undeclared_tunnel_forwarding_header",
                         "ts": time.time(),
@@ -1668,6 +1826,9 @@ class AuthenticatedBusInstance:
         per_key_burst: float = 120.0,
         anon_flush_interval_seconds: float = 10.0,
         anon_flush_threshold: int = 100,
+        tripwire_alarm_rate_per_sec: float = 1.0,
+        tripwire_alarm_burst: float = 5.0,
+        tripwire_alarm_flush_interval_seconds: float = 10.0,
     ) -> None:
         self.db_path = Path(db_path)
         cleaned_tunnel = (tunnel_mode or "").strip().lower() or None
@@ -1697,12 +1858,12 @@ class AuthenticatedBusInstance:
         self.broadcast_inboxes = (
             frozenset(s.strip() for s in broadcast_inboxes if s.strip())
             if broadcast_inboxes is not None
-            else _broadcast_inboxes_from_env()
+            else frozenset({"fleet-primary", "fleet-secondary"})
         )
         self.read_byte_budget = (
             max(1_000, int(read_byte_budget))
             if read_byte_budget is not None
-            else _read_budget_from_env()
+            else 24_000
         )
         self.audit_logger = _SanitizedAuditLogger(
             log_dir, alarm_window_seconds=alarm_window_seconds
@@ -1727,15 +1888,10 @@ class AuthenticatedBusInstance:
             check_perms=check_key_file_perms,
             allow_missing=allow_missing_keys,
             on_reload_error=self._log_key_reload_failure,
+            broadcast_inboxes=self.broadcast_inboxes,
         )
-        explicit_mode = (
-            os.environ.get("AGENT_BUS_AUTH_MODE") if mode is None else mode
-        )
-        override_raw = (
-            os.environ.get("AGENT_BUS_INSECURE_OVERRIDE_UNTIL")
-            if insecure_override_until is None
-            else insecure_override_until
-        )
+        explicit_mode = mode
+        override_raw = insecure_override_until
         now_wall = time.time()
         resolved_mode, override_deadline = resolve_effective_auth_mode(
             explicit_mode=explicit_mode,
@@ -1762,7 +1918,13 @@ class AuthenticatedBusInstance:
             )
         self._init_db()
         self.inner_app = self.mcp.streamable_http_app()
-        self.middleware = BusAuthMiddleware(self.inner_app, self)
+        self.middleware = BusAuthMiddleware(
+            self.inner_app,
+            self,
+            tripwire_alarm_rate_per_sec=tripwire_alarm_rate_per_sec,
+            tripwire_alarm_burst=tripwire_alarm_burst,
+            tripwire_alarm_flush_interval_seconds=tripwire_alarm_flush_interval_seconds,
+        )
         self.asgi_app = self.middleware
         if self._configured_mode != "enforce" and self.insecure_override_until is not None:
             self.audit_logger.log_alarm(
@@ -1822,6 +1984,7 @@ class AuthenticatedBusInstance:
             yield
 
     def close(self) -> None:
+        self.middleware.flush_tripwire_alarms()
         self.anon_rejections.flush()
         self.audit_logger.close()
 
