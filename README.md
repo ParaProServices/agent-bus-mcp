@@ -69,8 +69,11 @@ the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
 
 - **No active key:** `off` is the bus's default when no `--auth-mode` / `AGENT_BUS_AUTH_MODE` is
   given, and it accepts requests without a bearer token. An operator who explicitly requests
-  `shadow` instead (still with no active key) also accepts every request, but records audit
-  entries that `off` does not (`resolve_effective_auth_mode()` in `auth_server.py`). This, and the
+  `shadow` instead (still with no active key) also accepts requests without a valid bearer token,
+  but records audit entries that `off` does not (`resolve_effective_auth_mode()` in
+  `auth_server.py`). Both modes still apply the undeclared-tunnel tripwire in `auth_server.py`: a
+  non-loopback peer or any proxy forwarding header gets `403`, and a non-loopback, missing or
+  duplicate `Host` gets `421`. This, and the
   loopback-only override below, are the only cases where the shipped harness templates work
   without credentials.
 - **At least one active key:** the bus starts in `enforce` mode by default, and a request without
@@ -100,7 +103,9 @@ The CLI refuses to start when:
 - an explicitly configured registry file does not exist.
 
 Keys are managed offline with `agent-bus-admin` (also installed as `agent-bus-auth-admin`).
-`--registry` is required and goes before the subcommand:
+`--registry` is required and goes before the subcommand. Give it an absolute path: its parent
+directory must be absolute and private to the current user, so a bare `--registry auth_keys.json`
+fails (`_check_private_directory` / `_ensure_private_directory` in `auth_admin.py`):
 
 ```bash
 agent-bus-admin --registry <auth_keys.json> mint --seat <seat> --output-dir <new-private-dir>
@@ -115,7 +120,8 @@ private, absolute, non-symlinked directory owned by the current user (strict DAC
 `--output-dir` for `rotate` than the one `mint` used — `mint` already created that directory, so
 `rotate` fails on it with `Bus key administration failed (FileExistsError).`
 
-`mint` writes the bearer token to `bus.token` in the output directory. `agent-bus-admin --help`
+`mint` writes the bearer token to `bus.token` in the output directory, or to `service.token` with
+`--scope service` (each with its `bus.seat.json` / `service.seat.json` sidecar). `agent-bus-admin --help`
 and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list every option.
 
 ## Environment Variables
@@ -154,7 +160,7 @@ Client library (`auth_client.py`, for Python clients that send a bearer token):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AGENT_BUS_SEAT` | *(none)* | The seat this client acts as. Required in the process environment for seat clients that send or read bodies; read-only pollers may take it from a `.env.local` in the git worktree instead |
+| `AGENT_BUS_SEAT` | *(none)* | The seat this client acts as. Required in the process environment by default. A `.env.local` in the git worktree is used instead only when the caller passes `require_session_anchor=False` to `load_auth_credentials`; with the default arguments, pollers also need it in the process environment |
 | `AGENT_BUS_SERVICE_PRINCIPAL` | *(none)* | The principal a service daemon acts as (required for service clients) |
 | `AGENT_BUS_AUTH_ROOT` | `/etc/agent-bus-auth` (POSIX), `%PROGRAMDATA%\agent-bus-auth` (Windows) | Root of the per-seat token layout |
 | `AGENT_BUS_TOKEN_FILE` | *(derived from the root)* | Explicit token file; if set and missing, the client fails closed |

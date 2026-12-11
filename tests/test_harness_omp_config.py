@@ -66,11 +66,16 @@ def test_omp_readme_handles_exit_wake_return_codes() -> None:
     assert "while :; do" in text
     # Round 3 (#30): only 0/1/6 run a turn; every other code, including an
     # undocumented one such as bash's 127, ends the loop.
-    assert '0|1|6) ;;' in text
+    assert "0|1|6) ;;" in text
     assert '*) echo "[buswake] waiter exited rc=$rc -- stopping" >&2; break ;;' in text
     assert 'if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then' not in text
     # prev_wake advances only after a successful turn.
     assert '[ "$rc" -eq 0 ] && prev_wake=$out' in text
+    # Round 4 (#30): a failed turn is retried in place, at most three
+    # attempts, because the waiter has usually consumed the wake already.
+    assert "[buswake] harness turn failed 3 times -- stopping" in text
+    assert "break 2" in text
+    assert "a failed turn is retried on the replay" not in text
     assert "done\n```" in text
     assert "src/agent_bus_mcp/exit_wake.py" in text
     assert "4 h" in text
