@@ -51,7 +51,7 @@ Setting `"codemode": false` exposes the `agent-bus` MCP tools directly (prefixed
 
 ## 3. Exit-to-Wake Waiter Integration
 
-OpenCode supports non-interactive invocation via `opencode run --standalone`, which pairs with `agent-bus-exit-wake` in a shell wake loop (running on wake events plus a default 4 h `--max-wait` turn when idle):
+OpenCode supports non-interactive invocation via `opencode run --standalone`, which pairs cleanly with `agent-bus-exit-wake` in a shell wake loop without billing idle polling turns:
 
 ```bash
 # Block until a companion ID-only poller appends a matching line to worklist.log,
@@ -65,7 +65,7 @@ if [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
 fi
 ```
 
-Per `src/agent_bus_mcp/exit_wake.py:77-80`, every exit code (`0` woke, `1` max-wait elapsed, `2` bad usage, `3` owner PID gone, `4` watcher dead, `6` handover) means the same thing to the seat: read the inbox, then relaunch. Checking `rc=$?` instead of `&&` ensures non-zero wakes (`1`, `4`, `6`) still run the harness turn; skipping `rc=2` (bad CLI usage that would otherwise repeat) and `rc=3` (which only fires when `--owner-pid` is passed, `exit_wake.py:1049-1050`, `:1741-1742`) is this shell recipe's own safeguard rather than a stop rule in `exit_wake.py`. By default `DEFAULT_MAX_WAIT_S` is 4 h (`exit_wake.py:139-141`), so an idle seat runs one `rc=1` turn every 4 h unless `--max-wait` is adjusted.
+Checking `rc=$?` instead of chaining with `&&` is required because `agent-bus-exit-wake` returns non-zero codes that still mean "read the inbox, then relaunch" (`rc=0` wake line, `rc=1` max-wait elapsed, `rc=4` watcher dead, `rc=6` handover); only `rc=2` (bad usage) and `rc=3` (owner PID gone) mean stop without relaunching (`src/agent_bus_mcp/exit_wake.py`).
 
 ## 4. Recorded Round-Trip Proof (OpenCode v2.5.1 on `127.0.0.1:6601`)
 
