@@ -81,25 +81,28 @@ while :; do
   rc=$?
   [ -n "$out" ] && printf '%s\n' "$out"
   cat /path/to/buswake.err >&2
-  if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
-    break
-  fi
-  if [ "$rc" -eq 0 ]; then
-    if grep -q 'wake not durably consumed' /path/to/buswake.err && [ "$out" = "$prev_wake" ]; then
-      stall=$((stall + 1))
-      sleep $((stall > 6 ? 60 : stall * 10))
-      continue
-    fi
-    prev_wake=$out
+  case "$rc" in
+    0|1|6) ;;  # woke, max-wait, handover: each runs a turn
+    *) echo "[buswake] waiter exited rc=$rc -- stopping" >&2; break ;;
+  esac
+  if [ "$rc" -eq 0 ] && grep -q 'wake not durably consumed' /path/to/buswake.err \
+     && [ "$out" = "$prev_wake" ]; then
+    stall=$((stall + 1))
+    sleep $((stall > 6 ? 60 : stall * 10))
+    continue
   fi
   stall=0
-  fx ask "Read unread agent-bus messages for my seat and handle them."
+  if fx ask "Read unread agent-bus messages for my seat and handle them."; then
+    [ "$rc" -eq 0 ] && prev_wake=$out
+  else
+    sleep 10  # a failed turn is retried on the replay, not recorded as handled
+  fi
 done
 ```
 
-The exit codes are listed in the `agent-bus-exit-wake` module docstring (`src/agent_bus_mcp/exit_wake.py`). The loop checks `rc=$?` instead of using `&&`, so the non-zero wakes still run a harness turn: `0` woke, `1` max-wait elapsed and `6` handover each run one turn and then re-arm the waiter. `2` (bad usage) and `3` (the `--owner-pid` process is gone, possible only when `--owner-pid` is passed) end the loop, because relaunching cannot fix either; stopping there is this recipe's choice, not a rule in `exit_wake.py`. Exit `4` (no live tethered watcher) needs `--seat`, which this recipe does not pass. If you add `--seat`, re-arm the tethered watcher after a `4` before the next pass, or the waiter exits `4` again at once. With the default 4 h `--max-wait` (`DEFAULT_MAX_WAIT_S`), an idle seat runs one `rc=1` turn every 4 h.
+The exit codes are listed in the `agent-bus-exit-wake` module docstring (`src/agent_bus_mcp/exit_wake.py`). The loop checks `rc=$?` instead of using `&&`, so the non-zero wakes still run a harness turn: `0` woke, `1` max-wait elapsed and `6` handover each run one turn and then re-arm the waiter. Every other code ends the loop: `2` (bad usage) and `3` (the `--owner-pid` process is gone, possible only when `--owner-pid` is passed), which relaunching cannot fix, and any code the waiter does not document, such as bash's `127` when `agent-bus-exit-wake` is not on `PATH`, which would otherwise be read as a wake and start back-to-back turns. Stopping there is this recipe's choice, not a rule in `exit_wake.py`. Exit `4` (no live tethered watcher) needs `--seat`, which this recipe does not pass; if you add `--seat`, handle `4` by re-arming the tethered watcher and continuing, rather than letting it end the loop. With the default 4 h `--max-wait` (`DEFAULT_MAX_WAIT_S`), an idle seat runs one `rc=1` turn every 4 h.
 
-**If the cursor file cannot be written** (a locked/scanned file, a storage fault), `save_cursor` prints a generic `cursor not saved` diagnostic to stderr on any failed save, including a routine idle re-save that never affects delivery (`exit_wake.py:243`, `:255`). Only when the hit it just delivered fails to save does `agent-bus-exit-wake` also print the wake-specific `wake not durably consumed (cursor not saved); the next arm may replay it` line (`exit_wake.py:1732-1737`) while still returning `0` (woke) — the next arm then reloads the unchanged on-disk cursor and replays the same worklist line. The loop above greps for that wake-specific phrase, not the generic one, so a stale idle-save failure earlier in the same run never mislabels a wake whose own save succeeded. It always runs the turn on a wake's first appearance — the hit is already on stdout even when the save failed, and skipping the turn would drop it outright — and treats only a second, byte-identical wake (the unchanged cursor replaying the same worklist line) as a replay, backing off with an increasing sleep instead of calling `fx ask` again for a wake it already handled.
+**If the cursor file cannot be written** (a locked/scanned file, a storage fault), `save_cursor` prints a generic `cursor not saved` diagnostic to stderr on any failed save, including a routine idle re-save that never affects delivery (`exit_wake.py:243`, `:255`). Only when the hit it just delivered fails to save does `agent-bus-exit-wake` also print the wake-specific `wake not durably consumed (cursor not saved); the next arm may replay it` line (`exit_wake.py:1732-1737`) while still returning `0` (woke) — the next arm then reloads the unchanged on-disk cursor and replays the same worklist line. The loop above greps for that wake-specific phrase, not the generic one, so a stale idle-save failure earlier in the same run never mislabels a wake whose own save succeeded. It always runs the turn on a wake's first appearance — the hit is already on stdout even when the save failed, and skipping the turn would drop it outright — and treats only a second, byte-identical wake (the unchanged cursor replaying the same worklist line) as a replay, backing off with an increasing sleep instead of calling `fx ask` again for a wake it already handled. `prev_wake` advances only after the turn succeeds: when `fx ask` fails, the loop sleeps 10 s and leaves `prev_wake` as it was, so the replayed wake runs the turn again instead of being skipped as handled.
 
 **If the stderr capture file's directory is missing or unwritable**, bash cannot even start `agent-bus-exit-wake`, and the redirection failure alone sets `rc=1` — indistinguishable by exit code from a legitimate max-wait wake, and without a guard the loop would spin tight `fx ask` turns forever. The loop above tests that the file can still be opened before every run and `break`s instead of mistaking that for a wake.
 

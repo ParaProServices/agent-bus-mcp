@@ -77,6 +77,8 @@ the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
   a valid `Authorization: Bearer <token>` header gets HTTP `401`, except a tokenless `GET /mcp`
   that does not send `Accept: text/event-stream` — a plain liveness/health-check probe — which
   gets `406` instead (the `is_liveness_probe` check in `auth_server.py`).
+  Either rejection becomes `429` (with `Retry-After: 1`) once its rate bucket is exhausted:
+  liveness probes and other tokenless requests draw on separate buckets.
   Both are overridden when the operator explicitly requested `off`/`shadow` with a valid,
   not-yet-expired loopback-only `--allow-insecure-override-until` /
   `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` deadline (see below). In that case tokenless requests are
