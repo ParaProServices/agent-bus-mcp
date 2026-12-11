@@ -4,6 +4,10 @@ name: CLA
 # repository by commenting the sign phrase on their pull request. Signatures are
 # stored in signatures/cla.json on the unprotected `cla-signatures` branch.
 #
+# Repository Actions policy "Allow pull_request_target for the CLA check only"
+# permits pull_request_target and issue_comment for this file; GitHub blocks
+# pull_request_target in public repositories by default since 2026-12-02.
+#
 # Security: pull_request_target runs in the base repository with a write token,
 # so this workflow never checks out or runs pull request code. The action only
 # reads PR metadata and comments through the GitHub API.
@@ -30,8 +34,8 @@ jobs:
     if: >-
       github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request &&
-       (github.event.comment.body == 'recheck' ||
-        github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'))
+       (contains(github.event.comment.body, 'recheck') ||
+        contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')))
     steps:
       - name: CLA Assistant
         # StepSecurity's maintained fork of contributor-assistant/github-action
