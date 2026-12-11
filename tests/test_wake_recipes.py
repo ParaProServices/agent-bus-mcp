@@ -13,6 +13,7 @@ first waiter call there, while pwsh 7 runs it correctly.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -96,7 +97,10 @@ def test_opencode_powershell_recipe_follows_the_loop_rule() -> None:
     assert f"Select-String -Quiet -SimpleMatch '{ew.WAKE_NOT_DURABLE_MARKER}'" in block
     assert "[Math]::Min(60, $stall * 10)" in block
     assert "[buswake] harness turn failed 3 times -- stopping" in block
-    assert 'if ($rc -eq 0) { $prev = "$out" }' in block
+    assert '$wakeText = $out -join "`n"' in block
+    assert "-and $wakeText -ceq $prev) {" in block
+    assert "if ($rc -eq 0) { $prev = $wakeText }" in block
+    assert '"$out" -eq' not in block
     assert "&&" not in block
 
 
@@ -105,11 +109,17 @@ def test_opencode_powershell_recipe_follows_the_loop_rule() -> None:
 _SHELLS = [s for s in ("powershell", "pwsh") if shutil.which(s)]
 
 _STUB_WAITER = """\
-import os, sys
+import json, os, sys
 seq_file = os.environ["STUB_SEQ_FILE"]
 codes = open(seq_file).read().split()
 open(seq_file, "w").write(" ".join(codes[1:]))
-print('2026-12-11T00:00:00Z worklist: {"agent":"alice","message_ids":[1]}')
+calls_file = seq_file + ".calls"
+n = int(open(calls_file).read()) if os.path.exists(calls_file) else 0
+open(calls_file, "w").write(str(n + 1))
+outs = json.loads(os.environ.get("STUB_OUTS", "null")) or [
+    '2026-12-11T00:00:00Z worklist: {"agent":"alice","message_ids":[1]}'
+]
+sys.stdout.write(outs[min(n, len(outs) - 1)] + "\\n")
 print(os.environ.get("STUB_ERR_LINE", "[buswake] stub stderr line"), file=sys.stderr)
 sys.exit(int(codes[0]) if codes else 2)
 """
@@ -141,6 +151,7 @@ def _run_recipe(
     seq: str,
     *,
     err_line: str | None = None,
+    outs: list[str] | None = None,
     on_path: bool = True,
     work_dir: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], int, float]:
@@ -172,6 +183,8 @@ def _run_recipe(
         assert shutil.which("agent-bus-exit-wake", path=env["PATH"]) is None
     if err_line is not None:
         env["STUB_ERR_LINE"] = err_line
+    if outs is not None:
+        env["STUB_OUTS"] = json.dumps(outs)
     argv = [shutil.which(shell) or shell, "-NoProfile", "-NonInteractive"]
     if sys.platform == "win32":
         argv += ["-ExecutionPolicy", "Bypass"]
@@ -208,6 +221,27 @@ def test_powershell_recipe_backs_off_a_replayed_wake(shell, tmp_path) -> None:
     )
     assert ran == 1, proc.stdout + proc.stderr
     assert elapsed >= 9.5, elapsed
+
+
+@pytestmark_shells
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize(
+    "outs",
+    [["surfaced: A", "surfaced: a"], ["a b", "a\nb"]],
+    ids=["case-differs", "lines-differ"],
+)
+def test_powershell_recipe_runs_a_turn_for_a_different_marked_wake(shell, outs, tmp_path) -> None:
+    # Only a byte-identical wake is a replay, as in the bash loop. A wake that differs in case
+    # or in line breaks is a new wake and runs its own turn, even with the marker present.
+    proc, ran, elapsed = _run_recipe(
+        shell,
+        tmp_path,
+        "0 0 2",
+        err_line=f"[buswake] {ew.WAKE_NOT_DURABLE_MARKER} (cursor not saved); the next arm may replay it",
+        outs=outs,
+    )
+    assert ran == 2, proc.stdout + proc.stderr
+    assert elapsed < 9.5, elapsed
 
 
 @pytestmark_shells

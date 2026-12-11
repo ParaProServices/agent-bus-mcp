@@ -131,10 +131,11 @@ while ($true) {
   $global:LASTEXITCODE = -1
   $out = & $wake --log 'C:\path\to\worklist.log' --cursor 'C:\path\to\cursor.json' 2> $err
   $rc = $LASTEXITCODE
+  $wakeText = $out -join "`n"
   if ($out) { $out }
   Get-Content $err | Write-Host
   if ($rc -notin 0, 1, 6) { Write-Host "[buswake] waiter exited rc=$rc -- stopping"; break }
-  if ($rc -eq 0 -and (Select-String -Quiet -SimpleMatch 'wake not durably consumed' $err) -and "$out" -eq "$prev") {
+  if ($rc -eq 0 -and (Select-String -Quiet -SimpleMatch 'wake not durably consumed' $err) -and $wakeText -ceq $prev) {
     $stall++
     Start-Sleep -Seconds ([Math]::Min(60, $stall * 10))
     continue
@@ -151,11 +152,11 @@ while ($true) {
     Start-Sleep -Seconds 10
   }
   if (-not $ok) { Write-Host '[buswake] harness turn failed 3 times -- stopping'; break }
-  if ($rc -eq 0) { $prev = "$out" }
+  if ($rc -eq 0) { $prev = $wakeText }
 }
 ```
 
-It is the bash loop above, rule for rule: `0`, `1` and `6` run a turn, any other code stops the loop, a failed turn is retried in place up to three attempts 10 s apart, and a byte-identical wake that the waiter flagged as not durably consumed backs off instead of running a second turn. The marker it matches is `WAKE_NOT_DURABLE_MARKER` in `src/agent_bus_mcp/exit_wake.py`. Three lines are specific to PowerShell:
+It is the bash loop above, rule for rule: `0`, `1` and `6` run a turn, any other code stops the loop, a failed turn is retried in place up to three attempts 10 s apart, and a byte-identical wake that the waiter flagged as not durably consumed backs off instead of running a second turn. "Byte-identical" is literal: the output lines are joined with newlines and compared with `-ceq`, because `-eq` ignores case and `"$out"` joins lines with spaces, either of which would let a different wake pass as a replay. The marker it matches is `WAKE_NOT_DURABLE_MARKER` in `src/agent_bus_mcp/exit_wake.py`. Three lines are specific to PowerShell:
 
 - **`$global:LASTEXITCODE = -1` before each native call.** When a command cannot run at all (a missing path, a name not on `PATH`), PowerShell leaves `$LASTEXITCODE` unchanged, so a stale `0` from the previous call would read as a wake. `-1` is not `0`, `1` or `6`, so the loop stops on the waiter and counts a failed attempt on OpenCode.
 - **No `$ErrorActionPreference = 'Stop'`.** Windows PowerShell 5.1 turns a native command's redirected stderr into error records, so with `Stop` the first waiter call ends the script before any turn runs. Under 5.1 the waiter's stderr lines therefore print with a `NativeCommandError` wrapper. That is cosmetic: the marker check still matches them.
