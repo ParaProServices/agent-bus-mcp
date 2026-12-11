@@ -363,6 +363,14 @@ class _SID_AND_ATTRIBUTES(ctypes.Structure):
     ]
 
 
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", ctypes.c_uint32),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int),
+    ]
+
+
 _WIN_DLLS: tuple[Any, Any] | None = None
 
 
@@ -378,10 +386,28 @@ def _get_win_dlls() -> tuple[Any, Any]:
     kernel32.GetFileAttributesW.restype = ctypes.c_uint32
     kernel32.GetCurrentProcess.argtypes = []
     kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
+
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
 
     advapi32.GetNamedSecurityInfoW.argtypes = [
         ctypes.c_wchar_p,
@@ -506,6 +532,65 @@ def protect_windows_path(path: Path, *, is_dir: bool = False) -> None:
             f"failed to set protected Windows DACL on {anchored} (rc={proc.returncode})"
         )
     _verify_windows_dacl(anchored)
+
+
+def create_private_empty_file_windows(path: Path) -> bool:
+    """Atomically create a new empty file with SE_DACL_PROTECTED on Windows.
+
+    Uses ``CreateFileW(..., CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT)`` with an
+    explicit ``SECURITY_ATTRIBUTES`` SDDL granting Full Control only to SYSTEM,
+    Administrators, and the current user SID (zero inherited-ACL window).
+    Returns ``True`` if created, ``False`` if the path already exists.
+    """
+    if os.name != "nt":
+        return False
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored.parent)
+    kernel32, advapi32 = _get_win_dlls()
+    user_sid = current_user_sid_string()
+    sddl = f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})"
+    sd = ctypes.c_void_p()
+    # SDDL_REVISION_1 = 1
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(sd), None
+    ):
+        err = ctypes.get_last_error()
+        raise PermissionError(
+            f"failed to construct protected Windows security descriptor for {anchored} (err={err})"
+        )
+    try:
+        sa = _SECURITY_ATTRIBUTES(
+            nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
+            lpSecurityDescriptor=sd.value,
+            bInheritHandle=0,
+        )
+        generic_write = 0x40000000
+        create_new = 1
+        file_attribute_normal = 0x80
+        file_flag_open_reparse_point = 0x00200000
+        invalid_handle_value = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(
+            str(anchored),
+            generic_write,
+            0,
+            ctypes.byref(sa),
+            create_new,
+            file_attribute_normal | file_flag_open_reparse_point,
+            None,
+        )
+        if handle == invalid_handle_value:
+            err = ctypes.get_last_error()
+            if err == 80:  # ERROR_FILE_EXISTS
+                return False
+            raise PermissionError(
+                f"failed to atomically create private Windows file {anchored} (err={err})"
+            )
+        kernel32.CloseHandle(handle)
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+    _verify_windows_dacl(anchored)
+    return True
 
 
 def verify_windows_owner(path: Path) -> None:
