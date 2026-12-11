@@ -37,6 +37,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -70,6 +71,7 @@ DEFAULT_AUTH_ROOT_POSIX = Path("/etc/agent-bus-auth")
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 _SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
 _SE_DACL_PRESENT = 0x0004
 _SE_DACL_PROTECTED = 0x1000
@@ -427,9 +429,124 @@ def _get_win_dlls() -> tuple[Any, Any]:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     advapi32.GetTokenInformation.restype = ctypes.c_int
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
 
     _WIN_DLLS = (kernel32, advapi32)
     return _WIN_DLLS
+
+
+def current_user_sid_string() -> str:
+    """Return the Windows SID string (e.g. ``S-1-5-21-...``) of the current process user."""
+    kernel32, advapi32 = _get_win_dlls()
+    _buf, user_sid = _current_process_user_sid_buffer()
+    p_str = ctypes.c_wchar_p()
+    if not advapi32.ConvertSidToStringSidW(user_sid, ctypes.byref(p_str)):
+        raise BusAuthConfigError(
+            "token_acl_unreadable",
+            f"ConvertSidToStringSidW failed (winerr={ctypes.get_last_error()})",
+        )
+    try:
+        sid_text = p_str.value or ""
+        if not sid_text.startswith("S-"):
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                "ConvertSidToStringSidW returned an invalid SID string",
+            )
+        return sid_text
+    finally:
+        if p_str.value is not None:
+            kernel32.LocalFree(ctypes.cast(p_str, ctypes.c_void_p))
+
+
+def _windows_icacls_exe() -> str:
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = Path(sys_root) / "System32" / "icacls.exe"
+    return str(candidate) if candidate.is_file() else "icacls.exe"
+
+
+def protect_windows_path(path: Path, *, is_dir: bool = False) -> None:
+    """Apply SE_DACL_PROTECTED + strict allowlist (current user, SYSTEM, Administrators)."""
+    if os.name != "nt":
+        return
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    user_sid = current_user_sid_string()
+    inherit = "(OI)(CI)" if is_dir else ""
+    grants = [
+        f"*{user_sid}:{inherit}F",
+        f"*S-1-5-18:{inherit}F",
+        f"*S-1-5-32-544:{inherit}F",
+    ]
+    proc = subprocess.run(
+        [_windows_icacls_exe(), str(anchored), "/inheritance:r", "/grant:r", *grants],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise PermissionError(
+            f"failed to set protected Windows DACL on {anchored} (rc={proc.returncode})"
+        )
+    _verify_windows_dacl(anchored)
+
+
+def verify_windows_owner(path: Path) -> None:
+    """Verify the Windows object owner SID is current user, SYSTEM, or Administrators."""
+    if os.name != "nt":
+        return
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    kernel32, advapi32 = _get_win_dlls()
+    _user_buf, current_user_sid = _current_process_user_sid_buffer()
+    p_owner = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+    err = advapi32.GetNamedSecurityInfoW(
+        str(anchored),
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION,
+        ctypes.byref(p_owner),
+        None,
+        None,
+        None,
+        ctypes.byref(p_sd),
+    )
+    if err != 0:
+        raise BusAuthConfigError(
+            "token_acl_unreadable",
+            f"GetNamedSecurityInfoW(owner) failed for {anchored} (winerr={err})",
+        )
+    try:
+        if not p_owner.value:
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                f"{anchored} has no owner SID",
+            )
+        owner_ok = (
+            bool(advapi32.EqualSid(p_owner, current_user_sid))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_LOCAL_SYSTEM_SID))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_BUILTIN_ADMINISTRATORS_SID))
+        )
+        if not owner_ok:
+            raise BusAuthConfigError(
+                "token_owner_mismatch",
+                f"{anchored} is owned by a non-allowlisted Windows SID",
+            )
+    finally:
+        if p_sd.value:
+            kernel32.LocalFree(p_sd)
+
+
+def verify_windows_protected_path(path: Path, *, check_parent: bool = True) -> None:
+    """Verify non-reparse + protected strict Windows DACL on path (and optionally parent)."""
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    _verify_windows_dacl(anchored)
+    if check_parent:
+        _verify_parent_dir_acl(anchored.parent)
 
 
 def _current_process_user_sid_buffer() -> tuple[Any, ctypes.c_void_p]:
@@ -529,13 +646,14 @@ def _verify_windows_dacl(path: Path) -> None:
     kernel32, advapi32 = _get_win_dlls()
     _user_buf, current_user_sid = _current_process_user_sid_buffer()
 
+    p_owner = ctypes.c_void_p()
     p_dacl = ctypes.c_void_p()
     p_sd = ctypes.c_void_p()
     err = advapi32.GetNamedSecurityInfoW(
         str(path),
         _SE_FILE_OBJECT,
-        _DACL_SECURITY_INFORMATION,
-        None,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        ctypes.byref(p_owner),
         None,
         ctypes.byref(p_dacl),
         None,
@@ -547,6 +665,21 @@ def _verify_windows_dacl(path: Path) -> None:
             f"GetNamedSecurityInfoW failed for {path} (winerr={err})",
         )
     try:
+        if not p_owner.value:
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                f"{path} has no owner SID",
+            )
+        owner_ok = (
+            bool(advapi32.EqualSid(p_owner, current_user_sid))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_LOCAL_SYSTEM_SID))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_BUILTIN_ADMINISTRATORS_SID))
+        )
+        if not owner_ok:
+            raise BusAuthConfigError(
+                "token_owner_mismatch",
+                f"{path} is owned by a non-allowlisted Windows SID",
+            )
         control = ctypes.c_uint16(0)
         revision = ctypes.c_uint32(0)
         if not advapi32.GetSecurityDescriptorControl(
