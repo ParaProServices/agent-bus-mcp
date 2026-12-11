@@ -161,6 +161,15 @@ def _run_recipe(
     env = dict(os.environ, STUB_SEQ_FILE=str(seq_file), STUB_TURN_LOG=str(turn_log))
     if on_path:
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    else:
+        # An installed package (CI runs `pip install -e .`) puts the real waiter on PATH, and
+        # the recipe would then wait on it for hours. Drop every directory that provides it.
+        env["PATH"] = os.pathsep.join(
+            d
+            for d in env["PATH"].split(os.pathsep)
+            if d and shutil.which("agent-bus-exit-wake", path=d) is None
+        )
+        assert shutil.which("agent-bus-exit-wake", path=env["PATH"]) is None
     if err_line is not None:
         env["STUB_ERR_LINE"] = err_line
     argv = [shutil.which(shell) or shell, "-NoProfile", "-NonInteractive"]
