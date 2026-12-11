@@ -901,9 +901,15 @@ def test_review_folds_origins_channel_audit_admin_prevalidate_and_probe_limit(
         inst_ext.close()
 
     # 5. auth_admin pre-validates facade recipients before touching auth_keys.json on disk.
-    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", "fleet-broadcast")
+    # Include the existing bus/service records' machine so the registry itself stays valid,
+    # and use a protected output parent so Windows ACL verification passes and recipient
+    # validation is genuinely exercised (M8).
+    monkeypatch.setenv(
+        "AGENT_BUS_BROADCAST_INBOXES", f"{bus_rec['machine']},fleet-broadcast"
+    )
     before_bytes = reg.read_bytes()
-    bad_out = tmp_path / "bad-facade-out"
+    facade_out_parent = _private_dir(tmp_path, "facade-out-parent")
+    bad_out = facade_out_parent / "bad-facade-out"
     rc = auth_admin.main(
         [
             "--registry",
@@ -923,7 +929,29 @@ def test_review_folds_origins_channel_audit_admin_prevalidate_and_probe_limit(
     )
     assert rc == 1
     assert reg.read_bytes() == before_bytes
-    assert not (bad_out / "bus.token").exists()
+    assert not bad_out.exists()
+
+    # Positive control in the same protected parent: valid non-broadcast recipient mints cleanly.
+    good_out = facade_out_parent / "good-facade-out"
+    rc_ok = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "ext-good",
+            "--scope",
+            "facade",
+            "--allow-channel",
+            "partner-a",
+            "--allow-recipient",
+            "seat-alpha",
+            "--output-dir",
+            str(good_out),
+        ]
+    )
+    assert rc_ok == 0
+    assert (good_out / "bus.token").exists()
 
 
 def test_p1_1_live_auto_enforce_on_first_mint_empty_and_missing_sibling(
