@@ -44,7 +44,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -623,6 +623,7 @@ class AuthKeyStore:
         check_perms: bool = True,
         allow_missing: bool = False,
         on_reload_error: Callable[[str], None] | None = None,
+        on_defensive_revocation: Callable[[list[str], str], None] | None = None,
         broadcast_inboxes: Iterable[str] | None = None,
     ) -> None:
         self._path = Path(keys_path) if keys_path is not None else None
@@ -638,6 +639,7 @@ class AuthKeyStore:
         )
         self._ever_loaded = False
         self._on_reload_error = on_reload_error
+        self._on_defensive_revocation = on_defensive_revocation
         self._stamp: tuple[int, int, int, int, int] | None = None
         self._records: dict[str, _KeyRecord] = {}
         self._reserved_service_seats: frozenset[str] = frozenset()
@@ -774,9 +776,16 @@ class AuthKeyStore:
         entries = raw.get("keys")
         if not isinstance(entries, list):
             raise ValueError("auth_keys.json 'keys' must be a list")
-        loaded, service_seats = self._parse_entries(
-            entries, broadcast_inboxes=self._broadcast_inboxes
-        )
+        try:
+            loaded, service_seats = self._parse_entries(
+                entries, broadcast_inboxes=self._broadcast_inboxes
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            if self._records:
+                self._apply_defensive_revocations(
+                    entries, error_type=type(exc).__name__
+                )
+            raise
         self._records = loaded
         self._reserved_service_seats |= service_seats
         self._stamp = (
@@ -789,6 +798,91 @@ class AuthKeyStore:
         self._ever_loaded = True
         self.last_reload_error = None
         return [dict(item) for item in entries]
+
+    def _apply_defensive_revocations(
+        self, entries: list[Any], *, error_type: str
+    ) -> list[str]:
+        """Apply revocations, removals, and expiry tightening from a rejected registry.
+
+        When a rewritten ``auth_keys.json`` passes path/permission checks and JSON
+        decoding into a ``{"keys": [...]}`` list but fails full validation (for
+        example, another entry carries a ``machine`` outside this server's
+        ``broadcast_inboxes``), revocations and key deletions must never fail open.
+        Strictly tightens existing in-memory ``self._records`` and never adds keys
+        or loosens any revocation or expiry timestamp.
+        """
+        if not self._records:
+            return []
+        now = time.time()
+        by_kid: dict[str, list[dict[str, Any]]] = {}
+        for item in entries:
+            if isinstance(item, dict):
+                kid_raw = item.get("key_id")
+                if kid_raw is not None and not isinstance(kid_raw, (bool, dict, list)):
+                    kid_str = str(kid_raw)
+                    if kid_str:
+                        by_kid.setdefault(kid_str, []).append(item)
+
+        new_records = dict(self._records)
+        affected: list[str] = []
+        for kid, rec in list(new_records.items()):
+            matching = by_kid.get(kid)
+            p = rec.principal
+            if not matching:
+                new_records.pop(kid, None)
+                if self._is_active(rec, now):
+                    affected.append(kid)
+                continue
+
+            new_revoked = p.revoked_at
+            new_expires = p.expires_at
+            for item in matching:
+                raw_rev = item.get("revoked_at")
+                if raw_rev is not None:
+                    if isinstance(raw_rev, bool):
+                        cand_rev = now
+                    else:
+                        try:
+                            cand_rev = float(raw_rev)
+                        except (TypeError, ValueError, OverflowError):
+                            cand_rev = now
+                        if not math.isfinite(cand_rev):
+                            cand_rev = now
+                    new_revoked = (
+                        cand_rev
+                        if new_revoked is None
+                        else min(new_revoked, cand_rev)
+                    )
+                raw_exp = item.get("expires_at")
+                if raw_exp is not None and not isinstance(raw_exp, bool):
+                    try:
+                        cand_exp = float(raw_exp)
+                    except (TypeError, ValueError, OverflowError):
+                        cand_exp = None
+                    if cand_exp is not None and math.isfinite(cand_exp):
+                        new_expires = (
+                            cand_exp
+                            if new_expires is None
+                            else min(new_expires, cand_exp)
+                        )
+            if new_revoked != p.revoked_at or new_expires != p.expires_at:
+                was_active = self._is_active(rec, now)
+                updated = _KeyRecord(
+                    principal=replace(
+                        p,
+                        revoked_at=new_revoked,
+                        expires_at=new_expires,
+                    ),
+                    secret_sha256=rec.secret_sha256,
+                )
+                new_records[kid] = updated
+                if was_active and not self._is_active(updated, now):
+                    affected.append(kid)
+        self._records = new_records
+        affected_sorted = sorted(affected)
+        if affected_sorted and self._on_defensive_revocation is not None:
+            self._on_defensive_revocation(affected_sorted, error_type)
+        return affected_sorted
 
     @classmethod
     def _parse_entries(
@@ -1180,6 +1274,45 @@ class _Mode0600RotatingFileHandler(logging.handlers.RotatingFileHandler):
         return super()._open()
 
 
+def _mkdir_private_ancestors(target_dir: Path) -> None:
+    """Create ``target_dir`` and any missing ancestors with private permissions.
+
+    Only directories that did not already exist are restricted (``0o700`` on
+    POSIX; ``protect_windows_path(..., is_dir=True)`` on Windows) so shared
+    ancestors like ``/tmp`` or ``$HOME`` are never modified.
+    """
+    missing: list[Path] = []
+    cur = target_dir
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        try:
+            d.mkdir(mode=0o700, exist_ok=False)
+        except FileExistsError:
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(
+                    f"Refusing symlink or non-directory at private path: {d}"
+                ) from None
+            if os.name != "nt" and hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise PermissionError(
+                    f"Refusing private directory not owned by current user: {d}"
+                ) from None
+        if os.name != "nt":
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(
+                    f"Refusing symlink or non-directory at private path: {d}"
+                )
+            os.chmod(d, 0o700)
+        else:
+            auth_client.protect_windows_path(d, is_dir=True)
+
+
 class _SanitizedAuditLogger:
     """Body-free rotating JSONL request & alarm logger + rate-limited bus alert."""
 
@@ -1199,10 +1332,11 @@ class _SanitizedAuditLogger:
         self._req_logger: logging.Logger | None = None
         self._alarm_logger: logging.Logger | None = None
         self._logger_handlers: list[tuple[logging.Logger, logging.Handler]] = []
+        self._log_lock = threading.Lock()
         self.request_log_path: Path | None = None
         self.alarm_log_path: Path | None = None
         if log_dir is not None:
-            log_dir.mkdir(parents=True, exist_ok=True)
+            _mkdir_private_ancestors(log_dir)
             if os.name != "nt":
                 try:
                     os.chmod(log_dir, 0o700)
@@ -1235,22 +1369,27 @@ class _SanitizedAuditLogger:
         return logger
 
     def close(self) -> None:
-        for logger, h in self._logger_handlers:
-            try:
-                logger.removeHandler(h)
-                h.flush()
-                h.close()
-            except OSError:
-                pass
-        self._logger_handlers.clear()
+        with self._log_lock:
+            self._req_logger = None
+            self._alarm_logger = None
+            for logger, h in self._logger_handlers:
+                try:
+                    logger.removeHandler(h)
+                    h.flush()
+                    h.close()
+                except OSError:
+                    pass
+            self._logger_handlers.clear()
 
     def log_request(self, record: dict[str, Any]) -> None:
-        if self._req_logger is not None:
-            self._req_logger.info(json.dumps(record, sort_keys=True))
+        with self._log_lock:
+            if self._req_logger is not None:
+                self._req_logger.info(json.dumps(record, sort_keys=True))
 
     def log_alarm(self, record: dict[str, Any]) -> None:
-        if self._alarm_logger is not None:
-            self._alarm_logger.critical(json.dumps(record, sort_keys=True))
+        with self._log_lock:
+            if self._alarm_logger is not None:
+                self._alarm_logger.critical(json.dumps(record, sort_keys=True))
 
     def _evict_if_full(self, now: float) -> None:
         if len(self._last_bus_alert) < self._MAX_ALERT_KEYS:
@@ -1362,13 +1501,47 @@ class _AnonymousRejectionTracker:
         flush_threshold: int = 100,
     ) -> None:
         self._audit_logger = audit_logger
-        self._flush_interval = max(0.5, float(flush_interval_seconds))
+        self._flush_interval = max(0.05, float(flush_interval_seconds))
         self._flush_threshold = max(1, int(flush_threshold))
         self._counts: dict[tuple[str, str], int] = {}
         self._total_since_flush = 0
         self._total_recorded = 0
         self._last_flush = time.monotonic()
+        self._flush_timer: threading.Timer | None = None
+        self._closed = False
+        self._inflight_flushes = 0
         self._lock = threading.Lock()
+        self._flush_done = threading.Condition(self._lock)
+
+    def _arm_timer_locked(self) -> None:
+        if self._closed or self._flush_timer is not None or self._total_since_flush <= 0:
+            return
+        timer = threading.Timer(self._flush_interval, self._timer_flush)
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            return
+        self._flush_timer = timer
+
+    def _cancel_timer_locked(self) -> threading.Timer | None:
+        timer = self._flush_timer
+        self._flush_timer = None
+        if timer is not None:
+            timer.cancel()
+        return timer
+
+    def _emit_payload(self, payload: dict[str, Any]) -> None:
+        try:
+            self._audit_logger.log_alarm(payload)
+        finally:
+            with self._lock:
+                self._inflight_flushes -= 1
+                if self._inflight_flushes <= 0:
+                    self._flush_done.notify_all()
+
+    def _timer_flush(self) -> None:
+        self.flush()
 
     @property
     def total_recorded(self) -> int:
@@ -1389,9 +1562,14 @@ class _AnonymousRejectionTracker:
                 self._total_since_flush >= self._flush_threshold
                 or (now - self._last_flush) >= self._flush_interval
             ):
+                self._cancel_timer_locked()
                 flush_payload = self._drain_locked(now)
+                if flush_payload is not None:
+                    self._inflight_flushes += 1
+            else:
+                self._arm_timer_locked()
         if flush_payload is not None:
-            self._audit_logger.log_alarm(flush_payload)
+            self._emit_payload(flush_payload)
 
     def _drain_locked(self, now_mono: float) -> dict[str, Any] | None:
         if not self._counts:
@@ -1416,9 +1594,27 @@ class _AnonymousRejectionTracker:
 
     def flush(self) -> dict[str, Any] | None:
         with self._lock:
+            self._cancel_timer_locked()
             payload = self._drain_locked(time.monotonic())
+            if payload is not None:
+                self._inflight_flushes += 1
         if payload is not None:
-            self._audit_logger.log_alarm(payload)
+            self._emit_payload(payload)
+        return payload
+
+    def close(self) -> dict[str, Any] | None:
+        with self._lock:
+            self._closed = True
+            timer = self._cancel_timer_locked()
+            payload = self._drain_locked(time.monotonic())
+            if payload is not None:
+                self._inflight_flushes += 1
+        if payload is not None:
+            self._emit_payload(payload)
+        with self._lock:
+            self._flush_done.wait_for(lambda: self._inflight_flushes <= 0)
+        if timer is not None and timer is not threading.current_thread():
+            timer.join(timeout=2.0)
         return payload
 
 
@@ -1445,6 +1641,7 @@ class BusAuthMiddleware:
     """
 
     _MAX_TRIPWIRE_ALARM_KEYS = 64
+    _MAX_OVERFLOW_PEER_SAMPLE = 16
 
     def __init__(
         self,
@@ -1461,17 +1658,59 @@ class BusAuthMiddleware:
         self._tripwire_alarm_rate = max(0.0, float(tripwire_alarm_rate_per_sec))
         self._tripwire_alarm_burst = max(1.0, float(tripwire_alarm_burst))
         self._tripwire_flush_interval = max(
-            0.5, float(tripwire_alarm_flush_interval_seconds)
+            0.05, float(tripwire_alarm_flush_interval_seconds)
         )
         self._tripwire_last_flush = time.monotonic()
         self._tripwire_alarm_lock = threading.Lock()
+        self._tripwire_flush_done = threading.Condition(self._tripwire_alarm_lock)
+        self._tripwire_inflight_flushes = 0
         self._tripwire_alarm_buckets: dict[tuple[str, str], _TokenBucket] = {}
         self._tripwire_alarm_suppressed: dict[tuple[str, str], int] = {}
+        self._tripwire_overflow_peers: set[str] = set()
+        self._tripwire_flush_timer: threading.Timer | None = None
+        self._tripwire_closed = False
+
+    def _arm_tripwire_timer_locked(self) -> None:
+        if (
+            self._tripwire_closed
+            or self._tripwire_flush_timer is not None
+            or not self._tripwire_alarm_suppressed
+        ):
+            return
+        timer = threading.Timer(
+            self._tripwire_flush_interval, self._timer_flush_tripwire_alarms
+        )
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            return
+        self._tripwire_flush_timer = timer
+
+    def _cancel_tripwire_timer_locked(self) -> threading.Timer | None:
+        timer = self._tripwire_flush_timer
+        self._tripwire_flush_timer = None
+        if timer is not None:
+            timer.cancel()
+        return timer
+
+    def _emit_tripwire_flush_payload(self, payload: dict[str, Any]) -> None:
+        try:
+            self.instance.audit_logger.log_alarm(payload)
+        finally:
+            with self._tripwire_alarm_lock:
+                self._tripwire_inflight_flushes -= 1
+                if self._tripwire_inflight_flushes <= 0:
+                    self._tripwire_flush_done.notify_all()
+
+    def _timer_flush_tripwire_alarms(self) -> None:
+        self.flush_tripwire_alarms()
 
     def _drain_suppressed_tripwire_locked(
         self, now_mono: float
     ) -> dict[str, Any] | None:
         if not self._tripwire_alarm_suppressed:
+            self._tripwire_overflow_peers.clear()
             self._tripwire_last_flush = now_mono
             return None
         by_event: dict[str, int] = {}
@@ -1483,33 +1722,63 @@ class BusAuthMiddleware:
             by_event[event] = by_event.get(event, 0) + count
             by_peer[peer] = by_peer.get(peer, 0) + count
             total += count
+        overflow_sample = sorted(self._tripwire_overflow_peers)
         self._tripwire_alarm_suppressed.clear()
+        self._tripwire_overflow_peers.clear()
         self._tripwire_last_flush = now_mono
         if total <= 0:
             return None
-        return {
+        summary: dict[str, Any] = {
             "event": "tripwire_alarms_suppressed_summary",
             "ts": time.time(),
             "total_suppressed": total,
             "by_event": by_event,
             "by_peer": by_peer,
         }
+        if overflow_sample:
+            summary["overflow_peer_sample"] = overflow_sample
+        return summary
 
     def flush_tripwire_alarms(self) -> dict[str, Any] | None:
         """Flush any suppressed tripwire/scope alarm counts to ``auth-alarms.jsonl``."""
         with self._tripwire_alarm_lock:
+            self._cancel_tripwire_timer_locked()
             payload = self._drain_suppressed_tripwire_locked(time.monotonic())
+            if payload is not None:
+                self._tripwire_inflight_flushes += 1
         if payload is not None:
-            self.instance.audit_logger.log_alarm(payload)
+            self._emit_tripwire_flush_payload(payload)
+        return payload
+
+    def close(self) -> dict[str, Any] | None:
+        """Stop any pending flush timer, wait for in-flight flushes, and drain suppressed counts."""
+        with self._tripwire_alarm_lock:
+            self._tripwire_closed = True
+            timer = self._cancel_tripwire_timer_locked()
+            payload = self._drain_suppressed_tripwire_locked(time.monotonic())
+            if payload is not None:
+                self._tripwire_inflight_flushes += 1
+        if payload is not None:
+            self._emit_tripwire_flush_payload(payload)
+        with self._tripwire_alarm_lock:
+            self._tripwire_flush_done.wait_for(
+                lambda: self._tripwire_inflight_flushes <= 0
+            )
+        if timer is not None and timer is not threading.current_thread():
+            timer.join(timeout=2.0)
         return payload
 
     def _emit_tripwire_alarm(self, record: dict[str, Any]) -> bool:
         """Emit a tripwire/scope alarm subject to per-(event, peer_ip) rate limiting.
 
-        Never weakens request rejection; only bounds alarm-log writes so floods
-        from one peer cannot silence alarms from another peer or rotate earlier
-        security alarms out of ``auth-alarms.jsonl``. Pending suppressed counts
-        flush periodically and on ``AuthenticatedBusInstance.close()``.
+        Applies to tripwire and unsupported-ASGI-scope alarms (tool-level
+        ``record_audit(alarm=True)`` alarms are separate). Never weakens request
+        rejection; bounds alarm-log writes across up to ``_MAX_TRIPWIRE_ALARM_KEYS``
+        (64) dedicated ``(event, peer_ip)`` buckets so floods from one peer cannot
+        silence another peer. Additional peers route to a shared ``_overflow``
+        bucket whose summary carries a bounded ``overflow_peer_sample`` (up to 16
+        peers). Pending suppressed counts flush on a background timer even without
+        follow-up traffic and synchronously on ``AuthenticatedBusInstance.close()``.
         """
         event = str(record.get("event", "tripwire"))
         peer = str(record.get("peer_ip") or "<unknown>")
@@ -1538,8 +1807,19 @@ class BusAuthMiddleware:
                 self._tripwire_alarm_suppressed[key] = (
                     self._tripwire_alarm_suppressed.get(key, 0) + 1
                 )
+                if (
+                    (key[0] == "_overflow" or key[1] == "_overflow")
+                    and len(self._tripwire_overflow_peers)
+                    < self._MAX_OVERFLOW_PEER_SAMPLE
+                ):
+                    self._tripwire_overflow_peers.add(peer)
                 if (now_mono - self._tripwire_last_flush) >= self._tripwire_flush_interval:
+                    self._cancel_tripwire_timer_locked()
                     flush_payload = self._drain_suppressed_tripwire_locked(now_mono)
+                    if flush_payload is not None:
+                        self._tripwire_inflight_flushes += 1
+                else:
+                    self._arm_tripwire_timer_locked()
                 allowed = False
                 suppressed = 0
             else:
@@ -1550,8 +1830,10 @@ class BusAuthMiddleware:
                     suppressed = 0
                 else:
                     suppressed = self._tripwire_alarm_suppressed.pop(key, 0)
+                    if not self._tripwire_alarm_suppressed:
+                        self._cancel_tripwire_timer_locked()
         if flush_payload is not None:
-            self.instance.audit_logger.log_alarm(flush_payload)
+            self._emit_tripwire_flush_payload(flush_payload)
         if not allowed:
             return False
         payload = dict(record)
@@ -1829,7 +2111,22 @@ class AuthenticatedBusInstance:
         tripwire_alarm_rate_per_sec: float = 1.0,
         tripwire_alarm_burst: float = 5.0,
         tripwire_alarm_flush_interval_seconds: float = 10.0,
+        _env_resolved: bool = False,
     ) -> None:
+        if not _env_resolved:
+            if mode is None and os.environ.get("AGENT_BUS_AUTH_MODE", "").strip():
+                raise ValueError(
+                    "AuthenticatedBusInstance() does not read AGENT_BUS_AUTH_MODE directly; "
+                    "pass mode=... explicitly or construct via server.build_server_instance()"
+                )
+            if (
+                insecure_override_until is None
+                and os.environ.get("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", "").strip()
+            ):
+                raise ValueError(
+                    "AuthenticatedBusInstance() does not read AGENT_BUS_INSECURE_OVERRIDE_UNTIL directly; "
+                    "pass insecure_override_until=... explicitly or construct via server.build_server_instance()"
+                )
         self.db_path = Path(db_path)
         cleaned_tunnel = (tunnel_mode or "").strip().lower() or None
         if cleaned_tunnel is not None and cleaned_tunnel not in VALID_TUNNEL_MODES:
@@ -1888,6 +2185,7 @@ class AuthenticatedBusInstance:
             check_perms=check_key_file_perms,
             allow_missing=allow_missing_keys,
             on_reload_error=self._log_key_reload_failure,
+            on_defensive_revocation=self._log_defensive_revocation,
             broadcast_inboxes=self.broadcast_inboxes,
         )
         explicit_mode = mode
@@ -1984,8 +2282,8 @@ class AuthenticatedBusInstance:
             yield
 
     def close(self) -> None:
-        self.middleware.flush_tripwire_alarms()
-        self.anon_rejections.flush()
+        self.middleware.close()
+        self.anon_rejections.close()
         self.audit_logger.close()
 
     def _log_key_reload_failure(self, error_type: str) -> None:
@@ -1997,12 +2295,25 @@ class AuthenticatedBusInstance:
             }
         )
 
+    def _log_defensive_revocation(
+        self, revoked_key_ids: list[str], error_type: str
+    ) -> None:
+        self.audit_logger.log_alarm(
+            {
+                "event": "auth_key_defensive_revocation_applied",
+                "revoked_key_ids": list(revoked_key_ids),
+                "reload_error": error_type,
+                "ts": time.time(),
+            }
+        )
+
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         c = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA busy_timeout=30000")
+        self._protect_db_files()
         try:
             yield c
         except BaseException:
@@ -2012,17 +2323,38 @@ class AuthenticatedBusInstance:
         finally:
             c.close()
 
+    def _protect_db_files(self) -> None:
+        """Reject symlinked DB/sidecar paths and restrict them to mode 0600 on POSIX."""
+        for p in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing symlinked database file: {p}")
+            if os.name != "nt" and stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077):
+                os.chmod(p, 0o600)
+
     def _init_db(self) -> None:
-        parent_existed = self.db_path.parent.exists()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        if not parent_existed:
-            if os.name != "nt":
-                os.chmod(self.db_path.parent, 0o700)
-            else:
-                try:
-                    auth_client.protect_windows_path(self.db_path.parent, is_dir=True)
-                except (PermissionError, OSError, auth_client.BusAuthConfigError):
-                    pass
+        _mkdir_private_ancestors(self.db_path.parent)
+        self._protect_db_files()
+        if os.name != "nt":
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(str(self.db_path), flags, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                st = os.lstat(self.db_path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(
+                        f"Refusing symlink or non-regular database file: {self.db_path}"
+                    ) from None
         with self._conn() as c:
             c.execute("BEGIN")
             c.execute(
@@ -2178,6 +2510,8 @@ class AuthenticatedBusInstance:
                 "CREATE INDEX IF NOT EXISTS idx_auth_audit_result ON auth_audit(auth_result)"
             )
             c.execute("COMMIT")
+            self._protect_db_files()
+        self._protect_db_files()
 
     def _current_ctx(self) -> AuthContext:
         ctx = _AUTH_CTX.get()
@@ -3868,10 +4202,11 @@ class AuthenticatedBusInstance:
                     else:
                         cur = c.execute(
                             "UPDATE messages SET done=1, done_ts=?, done_by=?, result=?, "
-                            "acked=1, acked_ts=COALESCE(acked_ts, ?), "
-                            "acked_by_principal=COALESCE(acked_by_principal, ?), "
-                            "acked_correlation_id=COALESCE(acked_correlation_id, ?), "
-                            "acked_client_instance_id=COALESCE(acked_client_instance_id, ?), "
+                            "acked_ts=CASE WHEN acked=0 THEN ? ELSE acked_ts END, "
+                            "acked_by_principal=CASE WHEN acked=0 THEN ? ELSE acked_by_principal END, "
+                            "acked_correlation_id=CASE WHEN acked=0 THEN ? ELSE acked_correlation_id END, "
+                            "acked_client_instance_id=CASE WHEN acked=0 THEN ? ELSE acked_client_instance_id END, "
+                            "acked=1, "
                             "done_auth_principal=?, done_auth_key_id=?, "
                             "done_correlation_id=?, done_client_instance_id=? "
                             "WHERE id=? AND to_agent=? AND done=0",
@@ -4000,10 +4335,11 @@ class AuthenticatedBusInstance:
                     done_by = (p.seat if p is not None else eff) or None
                     cur = c.execute(
                         "UPDATE messages SET done=1, done_ts=?, done_by=?, result=?, "
-                        "acked=1, acked_ts=COALESCE(acked_ts, ?), "
-                        "acked_by_principal=COALESCE(acked_by_principal, ?), "
-                        "acked_correlation_id=COALESCE(acked_correlation_id, ?), "
-                        "acked_client_instance_id=COALESCE(acked_client_instance_id, ?), "
+                        "acked_ts=CASE WHEN acked=0 THEN ? ELSE acked_ts END, "
+                        "acked_by_principal=CASE WHEN acked=0 THEN ? ELSE acked_by_principal END, "
+                        "acked_correlation_id=CASE WHEN acked=0 THEN ? ELSE acked_correlation_id END, "
+                        "acked_client_instance_id=CASE WHEN acked=0 THEN ? ELSE acked_client_instance_id END, "
+                        "acked=1, "
                         "done_auth_principal=COALESCE(done_auth_principal, ?), "
                         "done_auth_key_id=COALESCE(done_auth_key_id, ?), "
                         "done_correlation_id=COALESCE(done_correlation_id, ?), "

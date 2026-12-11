@@ -348,6 +348,7 @@ def _build_allowed_hosts(
     port: int,
     extra_hosts: tuple[str, ...] | list[str] = (),
     public_host: str | None = None,
+    bind_host: str | None = None,
 ) -> list[str]:
     hosts = [
         f"127.0.0.1:{port}",
@@ -357,6 +358,29 @@ def _build_allowed_hosts(
         "localhost",
         "[::1]",
     ]
+    if bind_host and _is_loopback_bind_host(bind_host):
+        raw = bind_host.strip()
+        if raw.startswith("[") and raw.endswith("]"):
+            raw = raw[1:-1]
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            raw_literal = f"[{raw}]" if ip.version == 6 else raw
+            hosts.append(f"{raw_literal}:{port}")
+            hosts.append(raw_literal)
+            host_literal = f"[{ip}]" if ip.version == 6 else str(ip)
+            hosts.append(f"{host_literal}:{port}")
+            hosts.append(host_literal)
+            if ip.version == 6 and ip.ipv4_mapped is not None:
+                # Python 3.11.9 formats ipv4_mapped as hex (::ffff:7f00:2), whereas
+                # 3.11.14+/3.14 format it in dotted-quad form (::ffff:127.0.0.2).
+                mapped = ip.ipv4_mapped
+                hosts.append(f"[::ffff:{mapped}]:{port}")
+                hosts.append(f"[::ffff:{mapped}]")
+                hosts.append(f"{mapped}:{port}")
+                hosts.append(str(mapped))
     for entry in extra_hosts:
         cleaned = entry.strip()
         if cleaned:
@@ -670,6 +694,7 @@ def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
             port=cfg.port,
             extra_hosts=cfg.extra_hosts,
             public_host=cfg.public_host,
+            bind_host=cfg.host,
         ),
         allowed_origins=_build_allowed_origins(
             port=cfg.port,
@@ -678,6 +703,7 @@ def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
         port=cfg.port,
         broadcast_inboxes=cfg.broadcast_inboxes,
         read_byte_budget=cfg.read_byte_budget,
+        _env_resolved=True,
     )
 
 
