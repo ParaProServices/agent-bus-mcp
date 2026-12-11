@@ -22,12 +22,10 @@ infrastructure that lets heterogeneous agents communicate durably and safely:
   `read_inbox_status` (IDs, timestamps, and flags only — zero message text). `exit_wake.py`
   tails any companion poller's newline-delimited worklist log with OS-locked single-instance
   cursors and exits to wake an idle agent without burning polling turns.
-- **Embeddable Staged Sender Authentication (`auth_server.py`, `auth_client.py`, `auth_admin.py`):**
-  Library primitives for graduated `off` → `shadow` → `enforce` bearer authentication with
-  NFKC reserved-sender protection, downgrade detection, and body-free security audit logs.
-  *(Note: in v0.1, the `agent-bus-mcp` CLI runs loopback-only `server.py` without bearer
-  auth and refuses startup if `AGENT_BUS_AUTH_MODE` is set to `shadow`/`enforce`; full CLI
-  integration of `auth_server.py` is slated for v0.2.)*
+- **Staged Sender Authentication (`auth_server.py`, `auth_client.py`, `auth_admin.py`):**
+  Graduated `off` → `shadow` → `enforce` bearer authentication with NFKC reserved-sender
+  protection, downgrade detection, and body-free security audit logs. The `agent-bus-mcp`
+  CLI serves it directly; see [Authentication](#authentication) for when it is on.
 - **Monotonic Dark-Reader & Presence Tracking:** Distinguishes a live wake poller from a
   model that actually reads its inbox, surfacing wedged seats automatically.
 - **Per-Seat Broadcast Isolation:** Broadcast inboxes cannot be globally acked, preventing
@@ -64,7 +62,72 @@ pytest -q
 agent-bus-mcp
 ```
 
+## Authentication
+
+The `agent-bus-mcp` CLI decides its auth mode from its key registry: `auth_keys.json` next to
+the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
+
+- **No active key:** `off` is the bus's default when no `--auth-mode` / `AGENT_BUS_AUTH_MODE` is
+  given, and it accepts requests without a bearer token. An operator who explicitly requests
+  `shadow` instead (still with no active key) also accepts requests without a valid bearer token,
+  but records audit entries that `off` does not (`resolve_effective_auth_mode()` in
+  `auth_server.py`). Both modes still apply the undeclared-tunnel tripwire in `auth_server.py`: a
+  non-loopback peer or any header in `PROXY_FORWARDING_HEADERS` gets `403` (a fixed list: an
+  unlisted header such as `X-Forwarded-Prefix` passes), and a non-loopback, missing or duplicate
+  `Host` gets `421`. This, and the
+  loopback-only override below, are the only cases where the shipped harness templates work
+  without credentials.
+- **At least one active key:** the bus starts in `enforce` mode by default, and a request without
+  a valid `Authorization: Bearer <token>` header gets HTTP `401`, except a tokenless `GET /mcp`
+  that does not send `Accept: text/event-stream` — a plain liveness/health-check probe — which
+  gets `406` instead (the `is_liveness_probe` check in `auth_server.py`).
+  Either rejection becomes `429` (with `Retry-After: 1`) once its rate bucket is exhausted:
+  liveness probes and other tokenless requests draw on separate buckets.
+  Both are overridden when the operator explicitly requested `off`/`shadow` with a valid,
+  not-yet-expired loopback-only `--allow-insecure-override-until` /
+  `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` deadline (see below). In that case tokenless requests are
+  accepted until the deadline passes, at which point the bus snaps to `enforce` on the next
+  request, with no restart.
+- **First key on a running bus:** the bus re-reads its registry while running, so minting the
+  first key switches a bus that started in `off` mode to `enforce` without a restart. Clients
+  configured without a bearer token start getting `401` at that moment.
+
+The CLI refuses to start when:
+
+- `off` or `shadow` is requested while active keys exist, unless a time-boxed override is given
+  with `--allow-insecure-override-until` / `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` (an ISO-8601 UTC
+  deadline at most 24 hours ahead, loopback only);
+- `enforce` is requested and no active key exists;
+- the bus is exposed (a non-loopback bind host, a non-loopback allowed host, a public host or a
+  tunnel mode) without `enforce` mode and at least one active key;
+- `AGENT_BUS_ALLOW_NON_LOOPBACK` is set (it was removed and is always refused);
+- an explicitly configured registry file does not exist.
+
+Keys are managed offline with `agent-bus-admin` (also installed as `agent-bus-auth-admin`).
+`--registry` is required and goes before the subcommand. Give it an absolute path: its parent
+directory must be absolute and private to the current user, so a bare `--registry auth_keys.json`
+fails (`_check_private_directory` / `_ensure_private_directory` in `auth_admin.py`):
+
+```bash
+agent-bus-admin --registry <auth_keys.json> mint --seat <seat> --output-dir <new-private-dir>
+agent-bus-admin --registry <auth_keys.json> list
+agent-bus-admin --registry <auth_keys.json> rotate --seat <seat> --output-dir <rotated-private-dir>
+agent-bus-admin --registry <auth_keys.json> revoke --key-id <kid>
+```
+
+Each `--output-dir` must not already exist, and its parent directory must already exist as a
+private, absolute, non-symlinked directory owned by the current user (strict DACL on Windows);
+`mint` and `rotate` both refuse to start otherwise. Use a *different*, not-yet-created
+`--output-dir` for `rotate` than the one `mint` used — `mint` already created that directory, so
+`rotate` fails on it with `Bus key administration failed (FileExistsError).`
+
+`mint` writes the bearer token to `bus.token` in the output directory, or to `service.token` with
+`--scope service` (each with its `bus.seat.json` / `service.seat.json` sidecar). `agent-bus-admin --help`
+and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list every option.
+
 ## Environment Variables
+
+Server (`agent-bus-mcp`):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -73,16 +136,36 @@ agent-bus-mcp
 | `AGENT_BUS_PORT` | `8765` | HTTP bind port |
 | `AGENT_BUS_AUTH_KEYS` | `<db_dir>/auth_keys.json` | Protected key registry (`0600` on POSIX, strict user/SYSTEM/Admins DACL on Windows) |
 | `AGENT_BUS_AUTH_MODE` | *(auto)* | `off`, `shadow`, or `enforce` (auto-defaults to `enforce` whenever >= 1 active key exists) |
+| `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` | *(empty)* | ISO-8601 UTC deadline (at most 24 h ahead) that allows `off`/`shadow` on loopback while active keys exist |
+| `AGENT_BUS_LOG_DIR` | `<db_dir>/logs` | Directory for the sanitized JSONL auth logs |
+| `AGENT_BUS_ALLOW_NON_LOOPBACK` | *(unset)* | Removed: setting it to any value makes the CLI refuse to start |
 | `AGENT_BUS_PUBLIC_HOST` | *(empty)* | Explicit bare RFC public hostname (requires `enforce` mode + active keys) |
 | `AGENT_BUS_TUNNEL_MODE` | *(empty)* | Declared tunnel provider (`cloudflare`, `ngrok`, `tailscale`; requires `enforce` + `--public-host`) |
 | `AGENT_BUS_ALLOWED_HOSTS` | *(empty)* | Extra bare RFC `Host` headers (non-loopback entries require `enforce` mode + active keys) |
 | `AGENT_BUS_ALLOWED_ORIGINS` | *(empty)* | Explicit opt-in browser `Origin` entries (never `*`; never auto-adds `https://<public-host>`) |
-| `AGENT_BUS_BROADCAST_INBOXES` | `fleet-primary,fleet-secondary` | Comma-separated broadcast inbox names |
-| `AGENT_BUS_MACHINE_INBOX` | `fleet-primary` | Default broadcast inbox for `exit_wake` |
+| `AGENT_BUS_BROADCAST_INBOXES` | `fleet-primary,fleet-secondary` | Comma-separated broadcast inbox names (also read by `exit_wake` and `auth_client.py`) |
 | `AGENT_BUS_DARK_READER_NOTIFY` | `orchestrator` | Recipient for dark-reader notices (empty = off) |
+| `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
 | `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` page |
 | `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
 | `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Alert recipients for `auth_server.py` |
+
+Exit-to-wake waiter (`agent-bus-exit-wake`):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGENT_BUS_MACHINE_INBOX` | `fleet-primary` | Broadcast inbox whose worklist lines get the broadcast wake filter |
+| `BUSWATCH_TETHER_BUS_URL` | `http://localhost:8765/mcp` | Default `--bus-url` for the ack and broadcast checks (`--seat` only) |
+
+Client library (`auth_client.py`, for Python clients that send a bearer token):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGENT_BUS_SEAT` | *(none)* | The seat this client acts as. Required in the process environment by default. A `.env.local` in the git worktree is used instead only when the caller passes `require_session_anchor=False` to `load_auth_credentials`; with the default arguments, pollers also need it in the process environment |
+| `AGENT_BUS_SERVICE_PRINCIPAL` | *(none)* | The principal a service daemon acts as (required for service clients) |
+| `AGENT_BUS_AUTH_ROOT` | `/etc/agent-bus-auth` (POSIX), `%PROGRAMDATA%\agent-bus-auth` (Windows) | Root of the per-seat token layout |
+| `AGENT_BUS_TOKEN_FILE` | *(derived from the root)* | Explicit token file; if set and missing, the client fails closed |
+| `AGENT_BUS_REQUIRE_TOKEN` | *(unset)* | `1`, `true` or `yes` turns off the token-less fallback for seat clients; an unrecognized value is an error |
 
 ## Security & Attribution
 

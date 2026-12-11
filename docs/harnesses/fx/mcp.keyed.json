@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-bus": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "bearer_token_env": "BUS_BEARER_TOKEN"
+    }
+  }
+}
