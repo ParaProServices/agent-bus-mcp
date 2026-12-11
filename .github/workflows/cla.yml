@@ -18,19 +18,28 @@ on:
   pull_request_target:
     types: [opened, closed, synchronize]
 
+# What the pinned action calls with this token: actions (re-run its own failed run), contents
+# (the signatures file), pull-requests (PR comments and the post-merge lock). It never calls
+# the commit statuses API, so there is no statuses permission.
 permissions:
   actions: write
   contents: write
   pull-requests: write
-  statuses: write
-
-concurrency:
-  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: false
 
 jobs:
   cla:
     runs-on: ubuntu-latest
+    # One group for the whole repository, not one per pull request. Each signature is a
+    # read-modify-write of signatures/cla.json, and the action writes it with the file SHA it read
+    # and no retry. When two signatures on different pull requests overlapped, the second write
+    # failed on the stale SHA and that signature was not stored until someone commented recheck.
+    # queue: max keeps every waiting run (up to 100) instead of replacing the pending one, and
+    # runs them in order. The group is set on the job, not the workflow: a workflow-level group
+    # would also queue every unrelated issue comment, whose run is skipped only after it enters.
+    concurrency:
+      group: cla-signatures
+      cancel-in-progress: false
+      queue: max
     if: >-
       github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request &&
@@ -49,4 +58,9 @@ jobs:
           path-to-document: https://github.com/${{ github.repository }}/blob/main/CLA.md
           branch: cla-signatures
           allowlist: BreBryBro,dependabot[bot],github-actions[bot]
+          # The exact comment CLA.md and CONTRIBUTING.md tell contributors to post. With this
+          # set, the action accepts a comment only when its whole body equals the phrase
+          # (case and surrounding whitespace ignored). Without it, any one-line comment that
+          # contains the phrase counted, including a quote of it or a refusal around it.
+          custom-pr-sign-comment: I have read the CLA Document and I hereby sign the CLA
           lock-pullrequest-aftermerge: false
