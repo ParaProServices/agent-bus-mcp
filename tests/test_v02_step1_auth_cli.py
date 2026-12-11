@@ -1302,3 +1302,35 @@ def test_p2_and_bugbot_lazy_import_exposure_parity_and_rate_limit_order(
         icacls_path = auth_client._windows_icacls_exe()
         assert icacls_path.lower().endswith("\\system32\\icacls.exe")
         auth_client.verify_windows_owner(svc_reg)
+
+
+# CPython's Windows os.mkdir(mode=0o700) DACL (CVE-2024-4030 fix: 3.11.10+, 3.12.4+, 3.13+)
+# includes an explicit OWNER RIGHTS (S-1-3-4) ACE. Pytest's tmp dirs are made that way, and so
+# is any directory a newer Python creates with mode 0o700.
+_OWNER_RIGHTS_SID = "S-1-3-4"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DACL behavior")
+@pytest.mark.parametrize("is_dir", [True, False])
+def test_protect_windows_path_strips_explicit_owner_rights_ace(tmp_path: Path, is_dir: bool) -> None:
+    target = tmp_path / ("owner-rights-dir" if is_dir else "owner-rights-file")
+    if is_dir:
+        target.mkdir()
+    else:
+        target.write_text("x", encoding="utf-8")
+    inherit = "(OI)(CI)" if is_dir else ""
+    subprocess.run(
+        [
+            auth_client._windows_icacls_exe(),
+            str(target),
+            "/inheritance:r",
+            "/grant",
+            f"*{_OWNER_RIGHTS_SID}:{inherit}F",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    auth_client.protect_windows_path(target, is_dir=is_dir)
+
+    auth_client.verify_windows_protected_path(target, check_parent=False)

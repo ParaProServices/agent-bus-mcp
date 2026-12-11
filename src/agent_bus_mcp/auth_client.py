@@ -76,6 +76,7 @@ _DACL_SECURITY_INFORMATION = 0x00000004
 _SE_DACL_PRESENT = 0x0004
 _SE_DACL_PROTECTED = 0x1000
 _ACL_SIZE_INFORMATION_CLASS = 2
+_OWNER_RIGHTS_SID = "S-1-3-4"
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _ACCESS_ALLOWED_COMPOUND_ACE_TYPE = 4
 _ACCESS_ALLOWED_OBJECT_ACE_TYPE = 5
@@ -481,8 +482,20 @@ def protect_windows_path(path: Path, *, is_dir: bool = False) -> None:
         f"*S-1-5-18:{inherit}F",
         f"*S-1-5-32-544:{inherit}F",
     ]
+    # /grant:r replaces only the ACEs of the SIDs it names, so an explicit ACE for any other
+    # SID survives and _verify_windows_dacl rejects it. CPython's Windows mkdir(mode=0o700)
+    # (3.11.10+, 3.12.4+, 3.13+) writes an explicit OWNER RIGHTS (S-1-3-4) ACE; remove it.
+    # Removing an ACE only narrows access.
     proc = subprocess.run(
-        [_windows_icacls_exe(), str(anchored), "/inheritance:r", "/grant:r", *grants],
+        [
+            _windows_icacls_exe(),
+            str(anchored),
+            "/inheritance:r",
+            "/remove:g",
+            f"*{_OWNER_RIGHTS_SID}",
+            "/grant:r",
+            *grants,
+        ],
         capture_output=True,
         text=True,
         check=False,
