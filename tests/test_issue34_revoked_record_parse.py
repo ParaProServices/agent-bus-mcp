@@ -331,3 +331,99 @@ def test_revoked_facade_machine_must_still_be_external(
     rec["machine"] = "fleet-primary"
     with pytest.raises(ValueError, match="machine='external'"):
         auth_server.AuthKeyStore._parse_entries([rec], broadcast_inboxes=DEFAULT_SET)
+
+# --- Clock rollback: a record revoked at parse time stays revoked ------------------
+#
+# A revoked record skips the reader-dependent broadcast-set checks. If the clock
+# later moved back before its revoked_at, the old comparison alone would treat it
+# as active again, with checks it never passed. Revocation observed at parse time
+# is therefore latched for the life of the loaded record.
+
+
+def _revoked_pair(
+    *, scope: str, machine: str | None, recipient: str | None = None
+) -> tuple[str, dict[str, Any]]:
+    kwargs: dict[str, Any] = {"seat": SEAT, "scope": scope}
+    if machine is not None:
+        kwargs["machine"] = machine
+    if scope == "service":
+        kwargs["allowed_tools"] = ["whoami", "list_agents"]
+        kwargs["expires_at"] = time.time() + 3600
+    if scope == "facade":
+        kwargs["seat"] = "ext-probe-qq"
+        kwargs["allowed_channels"] = ["probe-chan"]
+        kwargs["allowed_recipients"] = [recipient]
+    token, rec, _ = auth_server.mint_token(**kwargs)
+    rec["revoked_at"] = time.time() - 60
+    return token, rec
+
+
+@pytest.mark.parametrize(
+    ("scope", "machine", "recipient", "reader_set"),
+    [
+        ("bus", FOREIGN_MACHINE, None, DEFAULT_SET),
+        ("service", FOREIGN_MACHINE, None, DEFAULT_SET),
+        ("facade", None, "probe-mach-zz", PROBE_SET),
+        ("bus", "fleet-primary", None, DEFAULT_SET),
+    ],
+    ids=["bus-foreign", "service-foreign", "facade-recipient-in-set", "bus-in-set"],
+)
+def test_parse_time_revocation_survives_clock_rollback(
+    scope: str,
+    machine: str | None,
+    recipient: str | None,
+    reader_set: frozenset[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_default_set(monkeypatch)
+    reg = _private_dir(tmp_path, "reg") / "auth_keys.json"
+    token, rec = _revoked_pair(scope=scope, machine=machine, recipient=recipient)
+    auth_server.write_auth_keys_file(reg, [rec])
+    store = auth_server.AuthKeyStore(reg, broadcast_inboxes=reader_set)
+    assert store.last_reload_error is None
+    before = float(rec["revoked_at"]) - 5
+
+    principal, status = store.verify_bearer(f"Bearer {token}", now=before)
+    assert principal is None
+    assert status == "revoked_token"
+    assert store.active_key_count(now=before) == 0
+
+
+def test_future_revocation_is_not_latched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Guard: a revoked_at still in the future at parse time is an active key that
+    # passed every check, and its scheduled revocation keeps working by time.
+    _use_default_set(monkeypatch)
+    reg = _private_dir(tmp_path, "reg") / "auth_keys.json"
+    token, rec, _ = auth_server.mint_token(seat=SEAT, machine="fleet-primary")
+    rec["revoked_at"] = time.time() + 3600
+    auth_server.write_auth_keys_file(reg, [rec])
+    store = auth_server.AuthKeyStore(reg, broadcast_inboxes=DEFAULT_SET)
+    assert store.verify_bearer(f"Bearer {token}")[1] == "ok"
+    after = float(rec["revoked_at"]) + 1
+    assert store.verify_bearer(f"Bearer {token}", now=after)[1] == "revoked_token"
+
+
+def test_parse_time_revocation_survives_defensive_revocation_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The defensive path rebuilds records when a reload is rejected. A record that
+    # was latched as revoked must stay latched through that rebuild.
+    _use_default_set(monkeypatch)
+    reg = _private_dir(tmp_path, "reg") / "auth_keys.json"
+    tok_foreign, rec_foreign = _revoked_pair(scope="bus", machine=FOREIGN_MACHINE)
+    _, rec_bad, _ = auth_server.mint_token(seat="seat-bad-qq")
+    auth_server.write_auth_keys_file(reg, [rec_bad, rec_foreign])
+    store = auth_server.AuthKeyStore(reg, broadcast_inboxes=DEFAULT_SET)
+    assert store.last_reload_error is None
+
+    auth_server.write_auth_keys_file(
+        reg, [dict(rec_bad, roles=["bogus-role"]), rec_foreign]
+    )
+    store._stamp = None
+    with pytest.raises(ValueError):
+        store.reload()
+    before = float(rec_foreign["revoked_at"]) - 5
+    assert store.verify_bearer(f"Bearer {tok_foreign}", now=before)[1] == "revoked_token"
