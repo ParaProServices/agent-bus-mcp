@@ -32,6 +32,7 @@ Implements the staged-auth design §4.1 (R4 + R4-1..R4-4/R4-6 folds + Stage-0 se
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -833,7 +834,11 @@ def _read_protected_text(
         _verify_parent_dir_acl(anchored.parent)
 
     if os.name != "nt":
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             fd = os.open(str(anchored), flags)
         except FileNotFoundError as exc:
@@ -843,7 +848,7 @@ def _read_protected_text(
         except OSError as exc:
             raise BusAuthConfigError(
                 "token_reparse_or_symlink"
-                if getattr(exc, "errno", None) == 40
+                if getattr(exc, "errno", None) == getattr(errno, "ELOOP", 40)
                 else "token_unreadable",
                 f"cannot safely open {anchored}: {exc}",
             ) from exc
@@ -938,23 +943,25 @@ def _default_token_path(
 def _check_path_segment_consistency(
     token_path: Path, *, resolved_seat: str, principal_kind: str
 ) -> None:
-    """Derived consistency check (NG-2): if path contains seats/<x> or services/<x>, <x> must match."""
+    """Derived consistency check (NG-2): check seats/<x>/<file> or services/<x>/<file> at the layout boundary."""
     parts = list(token_path.parts)
+    if len(parts) < 3:
+        return
+    path_bucket = parts[-3].lower()
+    if path_bucket not in ("seats", "services"):
+        return
     bucket = "services" if principal_kind == "service" else "seats"
-    for i, seg in enumerate(parts):
-        if seg.lower() in ("seats", "services") and i + 1 < len(parts):
-            path_bucket = seg.lower()
-            path_seat = parts[i + 1]
-            if path_bucket != bucket:
-                raise BusAuthConfigError(
-                    "token_path_mismatch",
-                    f"token path bucket {path_bucket!r} disagrees with principal_kind {principal_kind!r}",
-                )
-            if path_seat != resolved_seat:
-                raise BusAuthConfigError(
-                    "token_path_mismatch",
-                    f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
-                )
+    path_seat = parts[-2]
+    if path_bucket != bucket:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path bucket {path_bucket!r} disagrees with principal_kind {principal_kind!r}",
+        )
+    if path_seat != resolved_seat:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
+        )
 
 
 def _expected_sidecar_role(expected_role: str) -> str:
@@ -1178,15 +1185,20 @@ def verify_whoami_response(
             "whoami_kid_mismatch",
             f"server whoami key_id {resp.get('key_id')!r} != local key_id {expected_key_id!r}",
         )
-    if expected_role is not None and resp.get("role") != expected_role:
+    role = resp.get("role")
+    if expected_role is not None and (
+        not isinstance(role, str) or role != expected_role
+    ):
         raise BusAuthConfigError(
             "whoami_role_mismatch",
-            f"server whoami role {resp.get('role')!r} != expected role {expected_role!r}",
+            f"server whoami role {role!r} != expected role {expected_role!r}",
         )
-    if expected_roles is not None and resp.get("role") not in expected_roles:
+    if expected_roles is not None and (
+        not isinstance(role, str) or role not in expected_roles
+    ):
         raise BusAuthConfigError(
             "whoami_role_mismatch",
-            f"server whoami role {resp.get('role')!r} not in {sorted(expected_roles)}",
+            f"server whoami role {role!r} not in {sorted(expected_roles)}",
         )
 
 
@@ -1227,13 +1239,50 @@ class ReloadableAuthSession:
 
     def _digest_file(self, path: Path, *, max_bytes: int, strip: bool) -> str:
         _check_no_reparse_ancestors(path)
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read(max_bytes + 1)
-        except OSError as exc:
-            raise BusAuthConfigError(
-                "token_unreadable", f"cannot read {path} during reload check: {exc}"
-            ) from exc
+        if os.name != "nt":
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                fd = os.open(str(path), flags)
+            except OSError as exc:
+                raise BusAuthConfigError(
+                    "token_reparse_or_symlink"
+                    if getattr(exc, "errno", None) == getattr(errno, "ELOOP", 40)
+                    else "token_unreadable",
+                    f"cannot read {path} during reload check: {exc}",
+                ) from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise BusAuthConfigError(
+                        "token_not_regular_file", f"{path} is not a regular file"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                while total <= max_bytes:
+                    chunk = os.read(fd, max_bytes + 1 - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                raw = b"".join(chunks)
+            except OSError as exc:
+                raise BusAuthConfigError(
+                    "token_unreadable", f"cannot read {path} during reload check: {exc}"
+                ) from exc
+            finally:
+                os.close(fd)
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read(max_bytes + 1)
+            except OSError as exc:
+                raise BusAuthConfigError(
+                    "token_unreadable", f"cannot read {path} during reload check: {exc}"
+                ) from exc
         if len(raw) > max_bytes:
             raise BusAuthConfigError(
                 "token_size_invalid", f"{path} exceeds {max_bytes} bytes"
@@ -1250,7 +1299,11 @@ class ReloadableAuthSession:
 
     def ensure_ready(self) -> LoadedCredentials:
         """Load or reload credentials and verify ``whoami()`` before any mutation."""
-        need_load = self._creds is None
+        need_load = (
+            self._creds is None
+            or self._creds.legacy_shadow
+            or self._creds.token_path is None
+        )
         if (
             not need_load
             and self._creds is not None
