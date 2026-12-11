@@ -288,6 +288,10 @@ def _validate_origin(raw: str, *, field_name: str) -> str:
         port_num = int(port_part)
         if not (1 <= port_num <= 65535):
             raise ValueError(f"{field_name} value {raw!r} port must be 1..65535")
+        if (scheme == "https" and port_num == 443) or (
+            scheme == "http" and port_num == 80
+        ):
+            return f"{scheme}://{canonical_host}"
         return f"{scheme}://{canonical_host}:{port_num}"
     return f"{scheme}://{canonical_host}"
 
