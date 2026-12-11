@@ -155,8 +155,8 @@ def test_active_foreign_machine_key_still_rejects_registry(
     rec = _foreign_record(revoked=False, scope=scope)
     with pytest.raises(ValueError, match="configured broadcast inbox") as excinfo:
         auth_server.AuthKeyStore.validate_records([rec])
-    assert getattr(excinfo.value, "key_id", None) == rec["key_id"]
-    assert getattr(excinfo.value, "reason", None) == REASON
+    assert getattr(excinfo.value, "registry_key_id", None) == rec["key_id"]
+    assert getattr(excinfo.value, "registry_reason", None) == REASON
 
 
 def test_scheduled_future_revocation_is_still_active_and_rejected(
@@ -242,3 +242,37 @@ def test_unparseable_registry_cli_output_names_key_id_and_reason_only(
         "secret",
     ):
         assert forbidden not in err
+
+
+# --- AC5: #33's defensive revocation still fires for a newly malformed active key
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [{"roles": ["bogus-role"]}, {"machine": FOREIGN_MACHINE}],
+    ids=["unknown-role", "foreign-machine"],
+)
+def test_defensive_revocation_still_revokes_newly_malformed_active_key(
+    mutation: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_default_set(monkeypatch)
+    reg = _private_dir(tmp_path, "reg") / "auth_keys.json"
+    tok_bad, rec_bad, _ = auth_server.mint_token(seat="seat-bad-qq")
+    tok_keep, rec_keep, _ = auth_server.mint_token(seat="seat-keep-qq")
+    # A revoked foreign-machine record rides along; it no longer blocks loading.
+    revoked_foreign = _foreign_record(revoked=True)
+    auth_server.write_auth_keys_file(reg, [rec_bad, rec_keep, revoked_foreign])
+    store = auth_server.AuthKeyStore(reg, broadcast_inboxes=DEFAULT_SET)
+    assert store.verify_bearer(f"Bearer {tok_bad}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_keep}")[1] == "ok"
+
+    # The still-active key becomes malformed: the registry is rejected, and the
+    # defensive path revokes that key while its unchanged sibling stays live.
+    auth_server.write_auth_keys_file(
+        reg, [dict(rec_bad, **mutation), rec_keep, revoked_foreign]
+    )
+    store._stamp = None
+    with pytest.raises(ValueError):
+        store.reload()
+    assert store.verify_bearer(f"Bearer {tok_bad}")[1] == "revoked_token"
+    assert store.verify_bearer(f"Bearer {tok_keep}")[1] == "ok"

@@ -784,8 +784,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except (OSError, ValueError, TypeError, KeyError, auth_client.BusAuthConfigError) as exc:
         # Registry parsing or OS errors may include filesystem paths or record data;
-        # emit only the exception class name to stderr.
-        print(f"Bus key administration failed ({type(exc).__name__}).", file=sys.stderr)
+        # emit only the exception class name to stderr, plus the KEY_ID_RE-validated
+        # key_id and fixed reason code when the parser attached them.
+        key_id = getattr(exc, "registry_key_id", None)
+        reason = getattr(exc, "registry_reason", None)
+        if isinstance(key_id, str) and isinstance(reason, str):
+            print(
+                f"Bus key administration failed ({type(exc).__name__}): "
+                f"registry record key_id={key_id} rejected (reason={reason}).",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Bus key administration failed ({type(exc).__name__}).", file=sys.stderr)
         return 1
     return 0
 
