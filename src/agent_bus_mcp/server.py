@@ -297,7 +297,7 @@ def _validate_origin(raw: str, *, field_name: str) -> str:
 
 
 def _reject_deleted_allow_non_loopback_env() -> None:
-    if os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip():
+    if os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", ""):
         raise ValueError(
             "AGENT_BUS_ALLOW_NON_LOOPBACK was removed in v0.2 and is always refused. "
             "Unset AGENT_BUS_ALLOW_NON_LOOPBACK, configure auth_keys.json with at least one "

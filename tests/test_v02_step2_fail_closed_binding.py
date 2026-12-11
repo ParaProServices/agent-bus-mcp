@@ -172,12 +172,13 @@ def test_active_keys_refuse_off_or_shadow_without_override(
     assert cfg_ok.effective_mode == bad_mode
 
 
-@pytest.mark.parametrize("val", ["1", "0", "true", "yes"])
+@pytest.mark.parametrize("val", ["1", "0", "true", "yes", " "])
 def test_allow_non_loopback_env_always_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, val: str
 ) -> None:
     db = _clean_bus_env(monkeypatch, tmp_path)
-    reg, _tok, _rec = _write_active_registry(tmp_path, f"del_env_{val}")
+    dir_tag = "ws" if val.isspace() else val
+    reg, _tok, _rec = _write_active_registry(tmp_path, f"del_env_{dir_tag}")
     monkeypatch.setenv("AGENT_BUS_ALLOW_NON_LOOPBACK", val)
 
     # Refused on loopback off
@@ -1018,8 +1019,12 @@ def test_runtime_auto_enforce_latches_on_key_deletion_and_revocation(
         auth_server.write_auth_keys_file(reg, [rec])
         assert inst.mode == "enforce"
 
-        # Delete auth_keys.json -> must stay latched in enforce, never downgrade to off
-        reg.unlink()
+        # Case 1 (Design §5.3): revoke every key while auth_keys.json still exists
+        # -> must remain latched in enforce and return 401 (never downgrade to off).
+        rev_rec = dict(rec)
+        rev_rec["revoked_at"] = time.time() - 5
+        auth_server.write_auth_keys_file(reg, [rev_rec])
+        assert reg.exists()
         assert inst.mode == "enforce"
 
         async def _check_401() -> None:
@@ -1030,12 +1035,32 @@ def test_runtime_auto_enforce_latches_on_key_deletion_and_revocation(
                 async with httpx.AsyncClient(
                     transport=transport, base_url="http://127.0.0.1:18822"
                 ) as client:
-                    r = await client.post(
+                    # Revoked key file still on disk -> 401 for both revoked token & unauthenticated
+                    r_rev = await client.post(
                         "/mcp",
                         headers=_mcp_headers(tok, host="127.0.0.1:18822"),
                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                     )
-                    assert r.status_code == 401
+                    assert r_rev.status_code == 401
+                    assert inst.asgi_app.inner_call_count == 0
+
+                    r_anon = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(host="127.0.0.1:18822"),
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    )
+                    assert r_anon.status_code == 401
+                    assert inst.asgi_app.inner_call_count == 0
+
+                    # Case 2: delete auth_keys.json -> stays latched in enforce and returns 401
+                    reg.unlink()
+                    assert inst.mode == "enforce"
+                    r_del = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(tok, host="127.0.0.1:18822"),
+                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                    )
+                    assert r_del.status_code == 401
                     assert inst.asgi_app.inner_call_count == 0
 
         asyncio.run(_check_401())
