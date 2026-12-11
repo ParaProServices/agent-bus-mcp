@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """agent-bus-mcp — local-first SQLite MCP coordination bus for multi-LLM fleets.
 
 Durable SQLite (WAL) mailbox server exposing Model Context Protocol (MCP) tools

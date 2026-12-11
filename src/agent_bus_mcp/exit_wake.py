@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Exit-to-wake bus waiter for Claude seats: replaces the re-armed tethered-form Monitor.
 
 THE GAP IT CLOSES. A Claude seat used to watch its tethered watcher's log with a Monitor

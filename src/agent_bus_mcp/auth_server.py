@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Stage-0 gated scratch-bus sender authentication & provenance engine.
 
 Implements the staged-auth design (R4 + R4-1..R4-4/R4-6 folds) against an isolated scratch

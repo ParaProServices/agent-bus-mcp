@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Standalone tests for exit_wake zero-idle-turn daemon and broadcast allowlist parity."""
 
 from __future__ import annotations

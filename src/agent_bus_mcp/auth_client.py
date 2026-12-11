@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Stdlib-only client-side sender authentication & identity binding.
 
 Implements the staged-auth design §4.1 (R4 + R4-1..R4-4/R4-6 folds + Stage-0 security review):

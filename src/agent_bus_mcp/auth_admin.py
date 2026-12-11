@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Offline Stage-1 key administration for a protected POSIX registry."""
 
 from __future__ import annotations
