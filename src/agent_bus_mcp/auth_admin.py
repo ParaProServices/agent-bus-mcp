@@ -359,11 +359,23 @@ def _validate_and_mint(
             raise ValueError("facade keys cannot carry roles")
         if not allowed_channels:
             raise ValueError("facade keys require at least one --allow-channel")
+        if len(set(allowed_channels)) > server._FACADE_MAX_CHANNELS:
+            raise ValueError(
+                f"facade keys cannot exceed {server._FACADE_MAX_CHANNELS} channels"
+            )
         for ch in allowed_channels:
             if not server.CHANNEL_NAME_RE.fullmatch(ch):
                 raise ValueError(f"invalid channel name: {ch!r}")
+        broadcasts = server._broadcast_inboxes_from_env()
         for rec in allowed_recipients:
-            if not server.SEAT_NAME_RE.fullmatch(rec) or server._is_forever_reserved(rec):
+            if (
+                not server.SEAT_NAME_RE.fullmatch(rec)
+                or rec == seat
+                or server.FACADE_SEAT_RE.fullmatch(rec)
+                or rec.startswith("channel:")
+                or rec in broadcasts
+                or server._is_forever_reserved(rec)
+            ):
                 raise ValueError(f"invalid recipient name: {rec!r}")
         if allowed_tools is not None:
             tools_set = frozenset(allowed_tools)
@@ -410,6 +422,9 @@ def _validate_and_mint(
             )
         if "reviewer" in roles and not allowed_threads:
             raise ValueError("reviewer role requires at least one --allow-thread")
+        for ch in allowed_channels:
+            if not server.CHANNEL_NAME_RE.fullmatch(ch):
+                raise ValueError(f"invalid channel name: {ch!r}")
         if allowed_tools is not None:
             tools_set = frozenset(allowed_tools)
             if not tools_set or not tools_set <= server.BUS_SCOPE_TOOLS:
@@ -575,6 +590,16 @@ def _rotate(
                 if old_exp is None or float(old_exp) > cap_ts:
                     rec["expires_at"] = cap_ts
 
+    rotated_recipients = list(template.get("allowed_recipients") or ())
+    if scope == "facade":
+        seat_canon, _ = server.canonicalize_sender_name(args.seat)
+        rotated_recipients = [
+            rec
+            for rec in rotated_recipients
+            if server.canonicalize_sender_name(rec)[0] != seat_canon
+            and not server.FACADE_SEAT_RE.fullmatch(rec)
+        ]
+
     key_id, _ = _validate_and_mint(
         registry=args.registry,
         records=updated_records,
@@ -590,7 +615,7 @@ def _rotate(
             else None
         ),
         allowed_channels=list(template.get("allowed_channels") or ()),
-        allowed_recipients=list(template.get("allowed_recipients") or ()),
+        allowed_recipients=rotated_recipients,
         expires_at=expires_at,
         output_dir=args.output_dir,
         now=now,

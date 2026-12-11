@@ -50,8 +50,10 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Tool as MCPTool
+from mcp.types import ToolAnnotations
 from pydantic import StrictBool, StrictFloat, StrictInt
 
 try:
@@ -209,6 +211,152 @@ FACADE_SCOPE_TOOLS = frozenset(
         "ack_items",
     }
 )
+FACADE_ONLY_TOOLS = frozenset(
+    {
+        "publish",
+        "poll",
+        "send_task",
+        "get_result",
+        "ack_items",
+    }
+)
+_FACADE_MAX_BODY_BYTES = 16_384
+_FACADE_POLL_MAX_LIMIT = 50
+_FACADE_ACK_MAX_IDS = 100
+_FACADE_MAX_CHANNELS = 256
+
+_FACADE_TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
+    "whoami": ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "list_agents": ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "publish": ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+    "poll": ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "send_task": ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+    "get_result": ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "ack_items": ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+}
+
+_FACADE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "whoami": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+    "list_agents": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+    "publish": {
+        "type": "object",
+        "properties": {
+            "channel": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": r"^[a-z0-9][a-z0-9._-]{0,63}$",
+            },
+            "body": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": _FACADE_MAX_BODY_BYTES,
+            },
+        },
+        "required": ["channel", "body"],
+        "additionalProperties": False,
+    },
+    "poll": {
+        "type": "object",
+        "properties": {
+            "cursor": {"type": "integer", "minimum": 0, "default": 0},
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": _FACADE_POLL_MAX_LIMIT,
+                "default": 20,
+            },
+        },
+        "additionalProperties": False,
+    },
+    "send_task": {
+        "type": "object",
+        "properties": {
+            "to_agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": r"^[a-z0-9][a-z0-9._-]{0,63}$",
+            },
+            "task": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": _FACADE_MAX_BODY_BYTES,
+            },
+        },
+        "required": ["to_agent", "task"],
+        "additionalProperties": False,
+    },
+    "get_result": {
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "integer", "minimum": 1},
+        },
+        "required": ["task_id"],
+        "additionalProperties": False,
+    },
+    "ack_items": {
+        "type": "object",
+        "properties": {
+            "message_ids": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1},
+                "minItems": 1,
+                "maxItems": _FACADE_ACK_MAX_IDS,
+            },
+        },
+        "required": ["message_ids"],
+        "additionalProperties": False,
+    },
+}
+
+_FACADE_ALLOWED_ARG_KEYS: dict[str, frozenset[str]] = {
+    name: frozenset(schema.get("properties", {}).keys())
+    for name, schema in _FACADE_TOOL_SCHEMAS.items()
+}
 
 # read_broadcast_headers and read_broadcast_wake_ids join the poller set. A key record
 # carries its own copy of this list (mint_token), so a key minted earlier gains them only
@@ -559,7 +707,15 @@ def mint_token(
     secret = secrets.token_urlsafe(32)
     raw_token = f"agentbus_{kid}.{secret}"
     secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    if isinstance(issued_at, bool):
+        raise ValueError("issued_at must be a finite numeric timestamp, not bool")
     now = time.time() if issued_at is None else float(issued_at)
+    if not math.isfinite(now) or (resolved_scope == "facade" and now <= 0.0):
+        raise ValueError(
+            "facade key requires a positive finite issued_at timestamp"
+            if resolved_scope == "facade"
+            else "issued_at must be finite"
+        )
     if allowed_tools is None:
         if resolved_scope == "facade":
             tools = sorted(FACADE_SCOPE_TOOLS - {"ack_items"})
@@ -569,6 +725,18 @@ def mint_token(
             tools = sorted(ALL_SEAT_TOOLS)
     else:
         tools = sorted(set(allowed_tools))
+    channels_sorted = sorted(set(allowed_channels or ()))
+    recipients_sorted = sorted(set(allowed_recipients or ()))
+    if resolved_scope == "facade" and len(channels_sorted) > _FACADE_MAX_CHANNELS:
+        raise ValueError(
+            f"facade allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
+        )
+    if resolved_scope == "facade":
+        for rec in recipients_sorted:
+            if FACADE_SEAT_RE.fullmatch(rec):
+                raise ValueError(
+                    f"facade allowed_recipients cannot target facade seat {rec!r}"
+                )
     record: dict[str, Any] = {
         "key_id": kid,
         "secret_sha256": secret_hash,
@@ -583,8 +751,8 @@ def mint_token(
         "allowed_threads": (
             sorted(set(threads_list)) if threads_list is not None else None
         ),
-        "allowed_channels": sorted(set(allowed_channels or ())),
-        "allowed_recipients": sorted(set(allowed_recipients or ())),
+        "allowed_channels": channels_sorted,
+        "allowed_recipients": recipients_sorted,
         "issued_at": now,
         "expires_at": expires_at,
         "revoked_at": revoked_at,
@@ -1210,8 +1378,11 @@ class AuthKeyStore:
                 )
             allowed_recipients = frozenset(raw_recipients)
 
+            raw_issued_at = item.get("issued_at")
+            if isinstance(raw_issued_at, bool):
+                raise ValueError("auth_keys.json issued_at must be numeric, not bool")
             try:
-                issued_at = float(item.get("issued_at", 0.0))
+                issued_at = 0.0 if raw_issued_at is None else float(raw_issued_at)
                 expires_at = (
                     float(item["expires_at"])
                     if item.get("expires_at") is not None
@@ -1222,7 +1393,7 @@ class AuthKeyStore:
                     if item.get("revoked_at") is not None
                     else None
                 )
-            except OverflowError:
+            except (TypeError, ValueError, OverflowError):
                 raise ValueError(
                     "auth_keys.json key timestamps must be finite"
                 ) from None
@@ -1271,6 +1442,18 @@ class AuthKeyStore:
                     )
                 service_seats.add(seat_canon)
             elif scope == "facade":
+                if not revoked and (raw_issued_at is None or issued_at <= 0.0):
+                    raise _registry_record_error(
+                        f"facade key {kid!r} requires a positive finite issued_at timestamp",
+                        key_id=kid,
+                        reason="facade_missing_issued_at",
+                    )
+                if not revoked and len(allowed_channels) > _FACADE_MAX_CHANNELS:
+                    raise _registry_record_error(
+                        f"facade key {kid!r} allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries",
+                        key_id=kid,
+                        reason="facade_too_many_channels",
+                    )
                 if principal_kind != "facade" or client_class != "facade":
                     raise ValueError(
                         f"facade key {kid!r} requires principal_kind='facade' and client_class='facade'"
@@ -1837,15 +2020,80 @@ class _AnonymousRejectionTracker:
 
 
 class _ScopeFilteredFastMCP(FastMCP):
-    """FastMCP subclass that filters ``tools/list`` per authenticated principal scope."""
+    """FastMCP subclass that filters ``tools/list`` and enforces facade schemas."""
+
+    def __init__(
+        self,
+        *args: Any,
+        bus_instance: AuthenticatedBusInstance | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._bus_instance = bus_instance
 
     async def list_tools(self) -> list[MCPTool]:
         tools = await super().list_tools()
         ctx = _AUTH_CTX.get()
         if ctx is None or ctx.principal is None:
-            return tools
-        allowed = ctx.principal.allowed_tools
-        return [tool for tool in tools if tool.name in allowed]
+            return [tool for tool in tools if tool.name not in FACADE_ONLY_TOOLS]
+        p = ctx.principal
+        allowed = p.allowed_tools
+        filtered = [tool for tool in tools if tool.name in allowed]
+        if p.scope != "facade":
+            return filtered
+        out: list[MCPTool] = []
+        for tool in filtered:
+            updates: dict[str, Any] = {}
+            if tool.name in _FACADE_TOOL_SCHEMAS:
+                updates["inputSchema"] = json.loads(
+                    json.dumps(_FACADE_TOOL_SCHEMAS[tool.name])
+                )
+            if tool.name in _FACADE_TOOL_ANNOTATIONS:
+                updates["annotations"] = _FACADE_TOOL_ANNOTATIONS[tool.name]
+            out.append(tool.model_copy(update=updates) if updates else tool)
+        return out
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        args_dict = arguments if isinstance(arguments, dict) else {}
+        ctx = _AUTH_CTX.get()
+        p = ctx.principal if ctx is not None else None
+        if name in FACADE_ONLY_TOOLS:
+            if p is None or p.scope != "facade" or name not in p.allowed_tools:
+                if self._bus_instance is not None:
+                    eff_ctx = ctx or self._bus_instance._current_ctx()
+                    self._bus_instance.record_audit(
+                        ctx=eff_ctx,
+                        tool=name,
+                        claimed_agent=p.seat if p is not None else None,
+                        target_message_id=None,
+                        auth_result=(
+                            eff_ctx.auth_status if p is None else "forbidden_tool"
+                        ),
+                        alarm=(
+                            True
+                            if p is not None
+                            else self._bus_instance.mode != "off"
+                        ),
+                    )
+                err = "unauthorized" if p is None else "forbidden_tool"
+                return {"ok": False, "error": err}
+        if (
+            p is not None
+            and p.scope == "facade"
+            and name in p.allowed_tools
+            and name in _FACADE_ALLOWED_ARG_KEYS
+        ):
+            extra_keys = sorted(set(args_dict.keys()) - _FACADE_ALLOWED_ARG_KEYS[name])
+            if extra_keys:
+                raise ToolError(
+                    f"Unexpected argument(s) for {name}: {', '.join(extra_keys)}"
+                )
+            if name == "ack_items" and "message_ids" in args_dict:
+                if not isinstance(args_dict["message_ids"], list):
+                    raise ToolError(
+                        "ack_items 'message_ids' must be a JSON array of integers"
+                    )
+        return await super().call_tool(name, args_dict)
 
 
 class BusAuthMiddleware:
@@ -2719,11 +2967,18 @@ class AuthenticatedBusInstance:
                     "completion_notice_id",
                     "ALTER TABLE messages ADD COLUMN completion_notice_id INTEGER",
                 ),
+                (
+                    "client_class",
+                    "ALTER TABLE messages ADD COLUMN client_class TEXT",
+                ),
             ):
                 if col not in existing:
                     c.execute(ddl)
             c.execute(
                 "CREATE INDEX IF NOT EXISTS idx_msg_to_unacked ON messages(to_agent, acked)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_msg_to_id ON messages(to_agent, id)"
             )
             c.execute(
                 "CREATE INDEX IF NOT EXISTS idx_msg_done ON messages(done, done_ts)"
@@ -2732,6 +2987,16 @@ class AuthenticatedBusInstance:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_idempotency "
                 "ON messages(from_agent, idempotency_key) "
                 "WHERE idempotency_key IS NOT NULL"
+            )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS facade_receipts (
+                    principal_id TEXT NOT NULL,
+                    message_id   INTEGER NOT NULL,
+                    acked_ts     REAL NOT NULL,
+                    PRIMARY KEY (principal_id, message_id)
+                )
+                """
             )
             c.execute(
                 """
@@ -2888,6 +3153,8 @@ class AuthenticatedBusInstance:
                             "AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator"
                         ).split(",")
                         if r.strip()
+                        and not r.strip().startswith("channel:")
+                        and not FACADE_SEAT_RE.fullmatch(r.strip())
                     ):
                         c.execute(
                             """
@@ -3052,6 +3319,8 @@ class AuthenticatedBusInstance:
         target_to_agent: str | None = None,
         target_from_agent: str | None = None,
     ) -> bool:
+        if ctx.principal is not None and ctx.principal.scope == "facade":
+            return True
         eff_mode = self.effective_mode
         if eff_mode == "enforce":
             return True
@@ -3099,6 +3368,63 @@ class AuthenticatedBusInstance:
             alarm=ctx.auth_status in ("unknown_token", "revoked_token", "wrong_secret"),
         )
 
+    def _authorize_facade_tool(
+        self,
+        ctx: AuthContext,
+        *,
+        tool: str,
+    ) -> tuple[Principal | None, dict[str, Any] | None]:
+        """Fail-closed authorization for facade-only tools in every server mode."""
+        p = ctx.principal
+        if p is None:
+            self.record_audit(
+                ctx=ctx,
+                tool=tool,
+                claimed_agent=None,
+                target_message_id=None,
+                auth_result=ctx.auth_status,
+                alarm=self.mode != "off",
+            )
+            return None, {"ok": False, "error": "unauthorized"}
+        if p.scope != "facade" or tool not in p.allowed_tools:
+            self.record_audit(
+                ctx=ctx,
+                tool=tool,
+                claimed_agent=p.seat,
+                target_message_id=None,
+                auth_result="forbidden_tool",
+                alarm=True,
+            )
+            return None, {"ok": False, "error": "forbidden_tool"}
+        return p, None
+
+    @staticmethod
+    def _facade_visible_where(p: Principal) -> tuple[str, list[Any]]:
+        """Return parameterized SQL predicate for messages visible to facade *p*."""
+        if not math.isfinite(p.issued_at) or p.issued_at <= 0.0:
+            return "1 = 0", []
+        channel_targets = [
+            f"channel:{ch}"
+            for ch in sorted(p.allowed_channels)
+            if CHANNEL_NAME_RE.fullmatch(ch)
+        ]
+        task_thread = f"facade-task:{p.seat}"
+        if channel_targets:
+            placeholders = ",".join("?" for _ in channel_targets)
+            clause = (
+                f"((m.to_agent IN ({placeholders}) "
+                f"OR (m.to_agent=? AND m.thread=?)) AND m.ts>=? "
+                f"AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security')"
+            )
+            params: list[Any] = [*channel_targets, p.seat, task_thread, p.issued_at]
+        else:
+            clause = (
+                "((m.to_agent=? AND m.thread=?) AND m.ts>=? "
+                "AND COALESCE(m.authenticated_from_principal, '') != 'system:agent-bus-security')"
+            )
+            params = [p.seat, task_thread, p.issued_at]
+        return clause, params
+
     def _authorize_tool_and_seat(
         self,
         ctx: AuthContext,
@@ -3106,6 +3432,7 @@ class AuthenticatedBusInstance:
         tool: str,
         claimed_agent: str,
         allow_machine_broadcast: bool = False,
+        allow_allowed_channels: bool = False,
         mismatch_error: str = "agent_mismatch",
         require_non_empty_unauth: bool = False,
         default_unauth_agent: str = "",
@@ -3126,6 +3453,46 @@ class AuthenticatedBusInstance:
         )
         p = ctx.principal
         raw_claimed = (claimed_agent or "").strip()
+
+        # Reserved channel:* namespace is always enforced across off/shadow/enforce.
+        if raw_claimed.startswith("channel:"):
+            if p is None:
+                self.record_audit(
+                    ctx=ctx,
+                    tool=tool,
+                    claimed_agent=raw_claimed,
+                    target_message_id=target_message_id,
+                    auth_result=ctx.auth_status,
+                    alarm=True,
+                )
+                return None, {"ok": False, "error": "unauthorized"}, True
+            ch_name = raw_claimed[len("channel:") :]
+            if tool not in p.allowed_tools:
+                self.record_audit(
+                    ctx=ctx,
+                    tool=tool,
+                    claimed_agent=raw_claimed,
+                    target_message_id=target_message_id,
+                    auth_result="forbidden_tool",
+                    alarm=True,
+                )
+                return None, {"ok": False, "error": "forbidden_tool"}, True
+            if not (
+                allow_allowed_channels
+                and p.scope == "bus"
+                and bool(CHANNEL_NAME_RE.fullmatch(ch_name))
+                and ch_name in p.allowed_channels
+            ):
+                self.record_audit(
+                    ctx=ctx,
+                    tool=tool,
+                    claimed_agent=raw_claimed,
+                    target_message_id=target_message_id,
+                    auth_result="forbidden_channel",
+                    alarm=True,
+                )
+                return None, {"ok": False, "error": "forbidden_channel"}, True
+            return raw_claimed, None, False
 
         if p is None:
             if enforced:
@@ -3366,6 +3733,7 @@ class AuthenticatedBusInstance:
  # matching the live streamable-HTTP agent_bus.py request lifecycle.
         mcp = _ScopeFilteredFastMCP(
             "agent-bus",
+            bus_instance=inst,
             port=inst.port,
             stateless_http=True,
             json_response=True,
@@ -3376,7 +3744,7 @@ class AuthenticatedBusInstance:
             ),
         )
 
-        @mcp.tool()
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["whoami"])
         def whoami() -> dict[str, Any]:
             """Return server-attested authenticated principal metadata (0 presence touch)."""
             ctx = inst._current_ctx()
@@ -3652,8 +4020,8 @@ class AuthenticatedBusInstance:
                             ts, from_agent, to_agent, subject, body, thread,
                             authenticated_from_principal, auth_key_id,
                             client_instance_id, correlation_id, auth_mode,
-                            idempotency_key, notify_on_complete
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            idempotency_key, notify_on_complete, client_class
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
                             now,
@@ -3669,6 +4037,7 @@ class AuthenticatedBusInstance:
                             ctx.auth_mode,
                             idem_val,
                             notify_flag,
+                            p.client_class if p is not None else None,
                         ),
                     )
                     mid = int(cur.lastrowid) if cur.lastrowid is not None else None
@@ -3774,6 +4143,7 @@ class AuthenticatedBusInstance:
                 tool="read_inbox",
                 claimed_agent=agent,
                 allow_machine_broadcast=True,
+                allow_allowed_channels=True,
                 require_non_empty_unauth=True,
             )
             if err is not None:
@@ -3806,12 +4176,15 @@ class AuthenticatedBusInstance:
                     alarm=False,
                 )
             is_partial_or_poller = bool(
-                peek or (headers_only and since_id != 0) or (thread or "").strip()
+                peek
+                or (headers_only and since_id != 0)
+                or (thread or "").strip()
+                or eff.startswith("channel:")
             )
             limit = max(1, min(int(limit), 200))
             cols = (
                 "id,ts,from_agent,to_agent,subject,thread,acked,acked_ts,"
-                "done,done_ts,done_by,result,authenticated_from_principal"
+                "done,done_ts,done_by,result,authenticated_from_principal,client_class"
             )
             cols += ",LENGTH(body) AS body_chars" if headers_only else ",body"
             q = f"SELECT {cols} FROM messages WHERE to_agent=?"  # noqa: S608 -- literal column list
@@ -3833,6 +4206,8 @@ class AuthenticatedBusInstance:
                 d = dict(r)
                 d["acked"] = bool(d["acked"])
                 d["done"] = bool(d["done"])
+                if d.get("client_class") is None:
+                    d.pop("client_class", None)
                 all_msgs.append(d)
 
             if headers_only:
@@ -4333,7 +4708,7 @@ class AuthenticatedBusInstance:
             with inst._conn() as c:
                 row = c.execute(
                     "SELECT id,ts,from_agent,to_agent,subject,body,thread,acked,acked_ts,"
-                    "done,done_ts,done_by,result,authenticated_from_principal "
+                    "done,done_ts,done_by,result,authenticated_from_principal,client_class "
                     "FROM messages WHERE id=?",
                     (mid,),
                 ).fetchone()
@@ -4355,7 +4730,17 @@ class AuthenticatedBusInstance:
                     and bool(p.allowed_threads)
                     and row["thread"] in p.allowed_threads
                 )
-                can_read_row = is_participant or is_broadcast or is_reviewer
+                is_allowed_channel = (
+                    row is not None
+                    and p.scope == "bus"
+                    and "get_message" in p.allowed_tools
+                    and isinstance(row["to_agent"], str)
+                    and row["to_agent"].startswith("channel:")
+                    and row["to_agent"][len("channel:") :] in p.allowed_channels
+                )
+                can_read_row = (
+                    is_participant or is_broadcast or is_reviewer or is_allowed_channel
+                )
             else:
                 is_participant = False
                 is_broadcast = False
@@ -4442,7 +4827,14 @@ class AuthenticatedBusInstance:
                     )
                 inst._touch(p.seat)
             else:
-                if row is None or eff not in (row["to_agent"], row["from_agent"]):
+                if (
+                    row is None
+                    or (
+                        isinstance(row["to_agent"], str)
+                        and row["to_agent"].startswith("channel:")
+                    )
+                    or eff not in (row["to_agent"], row["from_agent"])
+                ):
                     return {"ok": False, "error": f"message {mid} not found for {eff}"}
                 inst._touch(eff)
 
@@ -5084,7 +5476,7 @@ class AuthenticatedBusInstance:
                 rows = c.execute(" ".join(q), params).fetchall()
             return {"ok": True, "count": len(rows), "entries": [dict(r) for r in rows]}
 
-        @mcp.tool()
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["list_agents"])
         def list_agents(
             stale_after_seconds: StrictInt | StrictFloat = 86400,
         ) -> dict[str, Any]:
@@ -5162,7 +5554,10 @@ class AuthenticatedBusInstance:
                 visible = sorted(
                     name
                     for name in p.allowed_recipients
-                    if name not in inst.broadcast_inboxes
+                    if name != p.seat
+                    and not FACADE_SEAT_RE.fullmatch(name)
+                    and not name.startswith("channel:")
+                    and name not in inst.broadcast_inboxes
                     and not _is_forever_reserved(name)
                     and name not in reserved
                 )
@@ -5266,6 +5661,531 @@ class AuthenticatedBusInstance:
                 "poller_only": poller_only,
             }
 
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["publish"])
+        def publish(channel: str, body: str) -> dict[str, Any]:
+            """Publish a message to an allowlisted external channel."""
+            ctx = inst._current_ctx()
+            p, err = inst._authorize_facade_tool(ctx, tool="publish")
+            if err is not None or p is None:
+                return err or {"ok": False, "error": "unauthorized"}
+
+            if not isinstance(channel, str) or not CHANNEL_NAME_RE.fullmatch(channel):
+                return {"ok": False, "error": "invalid_channel"}
+            if channel not in p.allowed_channels:
+                inst.record_audit(
+                    ctx=ctx,
+                    tool="publish",
+                    claimed_agent=p.seat,
+                    target_message_id=None,
+                    auth_result="forbidden_channel",
+                    alarm=True,
+                )
+                return {"ok": False, "error": "forbidden_channel"}
+
+            if (
+                not isinstance(body, str)
+                or not _is_valid_utf8_str(body)
+                or len(body) == 0
+                or len(body) > _FACADE_MAX_BODY_BYTES
+                or len(body.encode("utf-8")) > _FACADE_MAX_BODY_BYTES
+            ):
+                return {"ok": False, "error": "invalid_body"}
+
+            cred_kind = credential_shape(body)
+            if cred_kind is not None:
+                inst.record_audit(
+                    ctx=ctx,
+                    tool="publish",
+                    claimed_agent=p.seat,
+                    target_message_id=None,
+                    auth_result="credential_refused",
+                    alarm=True,
+                )
+                return {
+                    "ok": False,
+                    "error": f"credential-shaped value refused ({cred_kind})",
+                }
+
+            now = time.time()
+            target_channel = f"channel:{channel}"
+            with inst._conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                cur = c.execute(
+                    """
+                    INSERT INTO messages(
+                        ts, from_agent, to_agent, subject, body, thread,
+                        authenticated_from_principal, auth_key_id,
+                        client_instance_id, correlation_id, auth_mode,
+                        client_class
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        now,
+                        p.seat,
+                        target_channel,
+                        "",
+                        body,
+                        target_channel,
+                        p.principal_id,
+                        p.key_id,
+                        ctx.effective_client_instance_id,
+                        ctx.correlation_id,
+                        ctx.auth_mode,
+                        p.client_class,
+                    ),
+                )
+                mid = int(cur.lastrowid) if cur.lastrowid is not None else None
+                pub_audit_row = inst.record_audit(
+                    ctx=ctx,
+                    tool="publish",
+                    claimed_agent=p.seat,
+                    target_message_id=mid,
+                    auth_result="ok",
+                    alarm=False,
+                    conn=c,
+                    emit_log=False,
+                )
+                c.execute("COMMIT")
+
+            if pub_audit_row is not None:
+                inst.emit_audit_log(
+                    pub_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                )
+            return {
+                "ok": True,
+                "message_id": mid,
+                "channel": channel,
+                "ts": now,
+            }
+
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["poll"])
+        def poll(
+            cursor: StrictInt = 0,
+            limit: StrictInt = 20,
+        ) -> dict[str, Any]:
+            """Pure-read cursor poll over allowlisted channels and direct task replies."""
+            ctx = inst._current_ctx()
+            p, err = inst._authorize_facade_tool(ctx, tool="poll")
+            if err is not None or p is None:
+                return err or {"ok": False, "error": "unauthorized"}
+
+            if not inst._strict_int(cursor) or cursor < 0 or cursor > _SQLITE_INT_MAX:
+                return {"ok": False, "error": "invalid_cursor"}
+            if (
+                not inst._strict_int(limit)
+                or limit < 1
+                or limit > _FACADE_POLL_MAX_LIMIT
+            ):
+                return {"ok": False, "error": "invalid_limit"}
+
+            cursor_val = int(cursor)
+            limit_val = int(limit)
+            vis_clause, vis_params = inst._facade_visible_where(p)
+            query = (
+                "SELECT m.id, m.ts, m.from_agent, m.to_agent, m.subject, m.body, "
+                "CASE WHEN r.message_id IS NOT NULL THEN 1 ELSE 0 END AS facade_acked "
+                "FROM messages m "
+                "LEFT JOIN facade_receipts r "
+                "ON r.principal_id=? AND r.message_id=m.id "
+                f"WHERE {vis_clause} AND m.id>? "  # noqa: S608 -- parameterized clause
+                "ORDER BY m.id ASC LIMIT ?"
+            )
+            params: list[Any] = [
+                p.principal_id,
+                *vis_params,
+                cursor_val,
+                limit_val + 1,
+            ]
+            with inst._conn() as c:
+                rows = c.execute(query, params).fetchall()
+
+            has_more = len(rows) > limit_val
+            page_rows = rows[:limit_val]
+            budget = inst.read_byte_budget
+            items: list[dict[str, Any]] = []
+            for idx, r in enumerate(page_rows):
+                to_dest = str(r["to_agent"] or "")
+                ch = (
+                    to_dest[len("channel:") :]
+                    if to_dest.startswith("channel:")
+                    else None
+                )
+                raw_body = r["body"] if isinstance(r["body"], str) else ""
+                item: dict[str, Any] = {
+                    "id": int(r["id"]),
+                    "ts": r["ts"],
+                    "from_agent": r["from_agent"],
+                    "channel": ch,
+                    "kind": "channel" if ch is not None else "task_reply",
+                    "subject": r["subject"] or "",
+                    "body": raw_body,
+                    "acked": bool(r["facade_acked"]),
+                }
+                cand_has_more = (idx < len(page_rows) - 1) or has_more
+                cand_env = {
+                    "ok": True,
+                    "items": [*items, item],
+                    "next_cursor": item["id"],
+                    "has_more": cand_has_more,
+                }
+                if len(_mcp_json_bytes(cand_env)) <= budget:
+                    items.append(item)
+                    continue
+                if items:
+                    has_more = True
+                    break
+                # Single item exceeds read_byte_budget: emit a safe stub so cursor advances.
+                stub_has_more = (len(page_rows) > 1) or has_more
+                stub: dict[str, Any] = {
+                    "id": item["id"],
+                    "ts": item["ts"],
+                    "from_agent": item["from_agent"],
+                    "channel": item["channel"],
+                    "kind": item["kind"],
+                    "subject": item["subject"],
+                    "body": "",
+                    "body_truncated": True,
+                    "body_chars": len(raw_body),
+                    "acked": item["acked"],
+                }
+
+                def _stub_fits(candidate: dict[str, Any]) -> bool:
+                    return (
+                        len(
+                            _mcp_json_bytes(
+                                {
+                                    "ok": True,
+                                    "items": [candidate],
+                                    "next_cursor": candidate["id"],
+                                    "has_more": stub_has_more,
+                                }
+                            )
+                        )
+                        <= budget
+                    )
+
+                if not _stub_fits(stub):
+                    stub["subject"] = ""
+                    stub["subject_truncated"] = True
+                if not _stub_fits(stub):
+                    stub["from_agent"] = ""
+                    stub["from_agent_truncated"] = True
+                if not _stub_fits(stub):
+                    inst.record_audit(
+                        ctx=ctx,
+                        tool="poll",
+                        claimed_agent=p.seat,
+                        target_message_id=None,
+                        auth_result="ok",
+                        alarm=False,
+                    )
+                    return {
+                        "ok": False,
+                        "error": "read_byte_budget_exceeded",
+                        "items": [],
+                        "next_cursor": cursor_val,
+                        "has_more": True,
+                    }
+                items.append(stub)
+                has_more = stub_has_more
+                break
+
+            next_cursor = int(items[-1]["id"]) if items else cursor_val
+            inst.record_audit(
+                ctx=ctx,
+                tool="poll",
+                claimed_agent=p.seat,
+                target_message_id=None,
+                auth_result="ok",
+                alarm=False,
+            )
+            return {
+                "ok": True,
+                "items": items,
+                "next_cursor": next_cursor,
+                "has_more": has_more,
+            }
+
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["send_task"])
+        def send_task(to_agent: str, task: str) -> dict[str, Any]:
+            """Submit a directed task to an allowlisted internal agent."""
+            ctx = inst._current_ctx()
+            p, err = inst._authorize_facade_tool(ctx, tool="send_task")
+            if err is not None or p is None:
+                return err or {"ok": False, "error": "unauthorized"}
+
+            if not isinstance(to_agent, str) or not SEAT_NAME_RE.fullmatch(to_agent):
+                return {"ok": False, "error": "invalid_recipient"}
+            if (
+                to_agent not in p.allowed_recipients
+                or to_agent == p.seat
+                or FACADE_SEAT_RE.fullmatch(to_agent)
+                or to_agent.startswith("channel:")
+                or to_agent in inst.broadcast_inboxes
+                or to_agent in inst._reserved_senders()
+                or _is_forever_reserved(to_agent)
+            ):
+                inst.record_audit(
+                    ctx=ctx,
+                    tool="send_task",
+                    claimed_agent=p.seat,
+                    target_message_id=None,
+                    auth_result="forbidden_recipient",
+                    alarm=True,
+                )
+                return {"ok": False, "error": "forbidden_recipient"}
+
+            if (
+                not isinstance(task, str)
+                or not _is_valid_utf8_str(task)
+                or len(task) == 0
+                or len(task) > _FACADE_MAX_BODY_BYTES
+                or len(task.encode("utf-8")) > _FACADE_MAX_BODY_BYTES
+            ):
+                return {"ok": False, "error": "invalid_task"}
+
+            cred_kind = credential_shape(task)
+            if cred_kind is not None:
+                inst.record_audit(
+                    ctx=ctx,
+                    tool="send_task",
+                    claimed_agent=p.seat,
+                    target_message_id=None,
+                    auth_result="credential_refused",
+                    alarm=True,
+                )
+                return {
+                    "ok": False,
+                    "error": f"credential-shaped value refused ({cred_kind})",
+                }
+
+            now = time.time()
+            task_thread = f"facade-task:{p.seat}"
+            with inst._conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                cur = c.execute(
+                    """
+                    INSERT INTO messages(
+                        ts, from_agent, to_agent, subject, body, thread,
+                        authenticated_from_principal, auth_key_id,
+                        client_instance_id, correlation_id, auth_mode,
+                        client_class
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        now,
+                        p.seat,
+                        to_agent,
+                        "",
+                        task,
+                        task_thread,
+                        p.principal_id,
+                        p.key_id,
+                        ctx.effective_client_instance_id,
+                        ctx.correlation_id,
+                        ctx.auth_mode,
+                        p.client_class,
+                    ),
+                )
+                task_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+                task_audit_row = inst.record_audit(
+                    ctx=ctx,
+                    tool="send_task",
+                    claimed_agent=p.seat,
+                    target_message_id=task_id,
+                    auth_result="ok",
+                    alarm=False,
+                    conn=c,
+                    emit_log=False,
+                )
+                c.execute("COMMIT")
+
+            if task_audit_row is not None:
+                inst.emit_audit_log(
+                    task_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                )
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "status": "pending",
+            }
+
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["get_result"])
+        def get_result(task_id: StrictInt) -> dict[str, Any]:
+            """Fetch status and result for a task submitted by this principal."""
+            ctx = inst._current_ctx()
+            p, err = inst._authorize_facade_tool(ctx, tool="get_result")
+            if err is not None or p is None:
+                return err or {"ok": False, "error": "unauthorized"}
+
+            if (
+                not inst._strict_int(task_id)
+                or task_id < 1
+                or task_id > _SQLITE_INT_MAX
+            ):
+                return {"ok": False, "error": "invalid_task_id"}
+
+            tid = int(task_id)
+            with inst._conn() as c:
+                row = c.execute(
+                    "SELECT id, ts, to_agent, thread, acked, acked_ts, "
+                    "done, done_ts, result, authenticated_from_principal "
+                    "FROM messages WHERE id=?",
+                    (tid,),
+                ).fetchone()
+
+            is_owner = (
+                row is not None
+                and row["authenticated_from_principal"] == p.principal_id
+                and row["thread"] == f"facade-task:{p.seat}"
+            )
+            if not is_owner:
+                inst.record_audit(
+                    ctx=ctx,
+                    tool="get_result",
+                    claimed_agent=p.seat,
+                    target_message_id=tid,
+                    auth_result="forbidden_task" if row is not None else "not_found",
+                    alarm=row is not None,
+                )
+                return {"ok": False, "error": "not_found"}
+
+            if row["done"]:
+                status = "done"
+            elif row["acked"]:
+                status = "acked"
+            else:
+                status = "pending"
+            inst.record_audit(
+                ctx=ctx,
+                tool="get_result",
+                claimed_agent=p.seat,
+                target_message_id=tid,
+                auth_result="ok",
+                alarm=False,
+            )
+            return {
+                "ok": True,
+                "task_id": int(row["id"]),
+                "status": status,
+                "result": row["result"] if row["done"] else None,
+                "done_ts": row["done_ts"] if row["done"] else None,
+            }
+
+        @mcp.tool(annotations=_FACADE_TOOL_ANNOTATIONS["ack_items"])
+        def ack_items(message_ids: list[StrictInt]) -> dict[str, Any]:
+            """Record per-principal read receipts in facade_receipts (opt-in tool)."""
+            ctx = inst._current_ctx()
+            p, err = inst._authorize_facade_tool(ctx, tool="ack_items")
+            if err is not None or p is None:
+                return err or {"ok": False, "error": "unauthorized"}
+
+            if (
+                not isinstance(message_ids, list)
+                or len(message_ids) == 0
+                or len(message_ids) > _FACADE_ACK_MAX_IDS
+            ):
+                return {"ok": False, "error": "invalid_message_ids"}
+            ordered_ids: list[int] = []
+            seen: set[int] = set()
+            for raw_id in message_ids:
+                if (
+                    not inst._strict_int(raw_id)
+                    or raw_id < 1
+                    or raw_id > _SQLITE_INT_MAX
+                ):
+                    return {"ok": False, "error": "invalid_message_ids"}
+                iv = int(raw_id)
+                if iv not in seen:
+                    seen.add(iv)
+                    ordered_ids.append(iv)
+
+            vis_clause, vis_params = inst._facade_visible_where(p)
+            id_placeholders = ",".join("?" for _ in ordered_ids)
+            now = time.time()
+            acked_ids: list[int] = []
+            already_acked_ids: list[int] = []
+            ignored_ids: list[int] = []
+            first_forbidden_id: int | None = None
+
+            with inst._conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                vis_rows = c.execute(
+                    f"SELECT m.id FROM messages m "  # noqa: S608 -- parameterized clause
+                    f"WHERE {vis_clause} AND m.id IN ({id_placeholders})",
+                    [*vis_params, *ordered_ids],
+                ).fetchall()
+                visible_set = {int(r["id"]) for r in vis_rows}
+                for mid in ordered_ids:
+                    if mid in visible_set:
+                        cur = c.execute(
+                            "INSERT OR IGNORE INTO facade_receipts("
+                            "principal_id, message_id, acked_ts) VALUES(?,?,?)",
+                            (p.principal_id, mid, now),
+                        )
+                        if cur.rowcount == 1:
+                            acked_ids.append(mid)
+                        else:
+                            already_acked_ids.append(mid)
+                    else:
+                        ignored_ids.append(mid)
+                if ignored_ids:
+                    ign_ph = ",".join("?" for _ in ignored_ids)
+                    existing_non_vis = c.execute(
+                        f"SELECT id FROM messages WHERE id IN ({ign_ph}) LIMIT 1",  # noqa: S608 -- parameterized
+                        ignored_ids,
+                    ).fetchone()
+                    if existing_non_vis is not None:
+                        first_forbidden_id = int(existing_non_vis["id"])
+                ack_audit_row = inst.record_audit(
+                    ctx=ctx,
+                    tool="ack_items",
+                    claimed_agent=p.seat,
+                    target_message_id=acked_ids[0] if acked_ids else None,
+                    auth_result="ok",
+                    alarm=False,
+                    conn=c,
+                    emit_log=False,
+                )
+                forbidden_audit_row = (
+                    inst.record_audit(
+                        ctx=ctx,
+                        tool="ack_items",
+                        claimed_agent=p.seat,
+                        target_message_id=first_forbidden_id,
+                        auth_result="forbidden_ack_item",
+                        alarm=True,
+                        conn=c,
+                        emit_log=False,
+                    )
+                    if first_forbidden_id is not None
+                    else None
+                )
+                c.execute("COMMIT")
+
+            if ack_audit_row is not None:
+                inst.emit_audit_log(
+                    ack_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                )
+            if forbidden_audit_row is not None:
+                try:
+                    inst.emit_audit_log(
+                        forbidden_audit_row, ctx=ctx, alarm=True, swallow_errors=False
+                    )
+                except Exception as exc:  # noqa: BLE001 -- committed receipt must not become an error
+                    try:
+                        sys.stderr.write(
+                            f"agent-bus ack_items alarm delivery failed ({type(exc).__name__})\n"
+                        )
+                    except Exception:  # noqa: BLE001 -- never fail on stderr
+                        pass
+            return {
+                "ok": True,
+                "acked_ids": acked_ids,
+                "already_acked_ids": already_acked_ids,
+                "ignored_ids": ignored_ids,
+            }
+
         inst.tools = {
             "whoami": whoami,
             "ping": ping,
@@ -5280,6 +6200,11 @@ class AuthenticatedBusInstance:
             "complete_message": complete_message,
             "read_changelog": read_changelog,
             "list_agents": list_agents,
+            "publish": publish,
+            "poll": poll,
+            "send_task": send_task,
+            "get_result": get_result,
+            "ack_items": ack_items,
         }
         return mcp
 
