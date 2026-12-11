@@ -31,6 +31,7 @@ import ipaddress
 import os
 import re
 import socket
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -154,6 +155,8 @@ class ServerConfig:
     check_key_file_perms: bool
     is_exposed: bool
     has_active_keys: bool
+    broadcast_inboxes: frozenset[str] = frozenset({"fleet-primary", "fleet-secondary"})
+    read_byte_budget: int = 24_000
 
 
 def _is_syntactic_loopback_host(host: str) -> bool:
@@ -383,7 +386,11 @@ def _build_allowed_origins(
 
 
 def _probe_has_active_keys(
-    keys_path: Path, *, is_explicit: bool, check_perms: bool = True
+    keys_path: Path,
+    *,
+    is_explicit: bool,
+    check_perms: bool = True,
+    broadcast_inboxes: frozenset[str] | None = None,
 ) -> bool:
     from agent_bus_mcp.auth_server import AuthKeyStore
 
@@ -395,7 +402,9 @@ def _probe_has_active_keys(
                 f"Configured auth_keys.json does not exist: {keys_path}"
             )
         return False
-    store = AuthKeyStore(keys_path, check_perms=check_perms)
+    store = AuthKeyStore(
+        keys_path, check_perms=check_perms, broadcast_inboxes=broadcast_inboxes
+    )
     return store.has_active_keys()
 
 
@@ -429,6 +438,8 @@ def resolve_server_config(
     tunnel_mode: str | None = None,
     log_dir: Path | None = None,
     check_key_file_perms: bool = True,
+    broadcast_inboxes: Iterable[str] | None = None,
+    read_byte_budget: int | None = None,
 ) -> ServerConfig:
     """Merge CLI flags over environment variables and validate fail-closed posture."""
     _reject_deleted_allow_non_loopback_env()
@@ -538,8 +549,22 @@ def resolve_server_config(
             "check_key_file_perms=False is forbidden on exposed/non-loopback/tunnel instances"
         )
 
+    eff_broadcast_inboxes = (
+        frozenset(s.strip() for s in broadcast_inboxes if s.strip())
+        if broadcast_inboxes is not None
+        else _broadcast_inboxes_from_env()
+    )
+    eff_read_byte_budget = (
+        max(1_000, int(read_byte_budget))
+        if read_byte_budget is not None
+        else _read_budget_from_env()
+    )
+
     has_active_keys = _probe_has_active_keys(
-        eff_keys, is_explicit=eff_explicit, check_perms=check_key_file_perms
+        eff_keys,
+        is_explicit=eff_explicit,
+        check_perms=check_key_file_perms,
+        broadcast_inboxes=eff_broadcast_inboxes,
     )
 
     if eff_mode == "enforce" and not has_active_keys:
@@ -577,6 +602,8 @@ def resolve_server_config(
         check_key_file_perms=check_key_file_perms,
         is_exposed=is_exposed,
         has_active_keys=has_active_keys,
+        broadcast_inboxes=eff_broadcast_inboxes,
+        read_byte_budget=eff_read_byte_budget,
     )
 
 
@@ -624,20 +651,19 @@ def _validate_runtime_posture(
 def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
     """Construct ``AuthenticatedBusInstance`` from an already-validated ``ServerConfig``.
 
-    Passes explicit empty strings instead of ``None`` for unset optional mode and
-    override fields so ``AuthenticatedBusInstance`` never re-reads process env vars
-    behind ``ServerConfig``'s back.
+    Every environment variable is resolved once in :func:`resolve_server_config`,
+    so constructing the instance from ``cfg`` performs zero process-env reads.
     """
     return AuthenticatedBusInstance(
         db_path=cfg.db_path,
         auth_keys_path=cfg.auth_keys_path,
-        mode=cfg.explicit_mode or "",
+        mode=cfg.explicit_mode,
         log_dir=cfg.log_dir,
         check_key_file_perms=cfg.check_key_file_perms,
         allow_missing_keys=not cfg.is_explicit_keys,
         is_exposed_instance=cfg.is_exposed,
         tunnel_mode=cfg.tunnel_mode,
-        insecure_override_until=cfg.insecure_override_until or "",
+        insecure_override_until=cfg.insecure_override_until,
         allowed_hosts=_build_allowed_hosts(
             port=cfg.port,
             extra_hosts=cfg.extra_hosts,
@@ -648,8 +674,8 @@ def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
             extra_origins=cfg.extra_origins,
         ),
         port=cfg.port,
-        broadcast_inboxes=_broadcast_inboxes_from_env(),
-        read_byte_budget=_read_budget_from_env(),
+        broadcast_inboxes=cfg.broadcast_inboxes,
+        read_byte_budget=cfg.read_byte_budget,
     )
 
 
@@ -668,6 +694,8 @@ def build_server_instance(
     tunnel_mode: str | None = None,
     insecure_override_until: str | None = None,
     check_key_file_perms: bool = True,
+    broadcast_inboxes: Iterable[str] | None = None,
+    read_byte_budget: int | None = None,
 ) -> AuthenticatedBusInstance:
     """Build the unified authenticated bus instance used by CLI and module exports."""
     cfg = resolve_server_config(
@@ -684,6 +712,8 @@ def build_server_instance(
         tunnel_mode=tunnel_mode,
         log_dir=log_dir,
         check_key_file_perms=check_key_file_perms,
+        broadcast_inboxes=broadcast_inboxes,
+        read_byte_budget=read_byte_budget,
     )
     return _build_instance_from_config(cfg)
 
