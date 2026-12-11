@@ -436,6 +436,10 @@ def _lines(data: bytes) -> list[str]:
     return data.decode("utf-8", "replace").splitlines()
 
 
+def _wakes(lines: list[str], pat: re.Pattern[str], benign: re.Pattern[str] | None) -> list[str]:
+    return [ln for ln in lines if pat.search(ln) and not (benign and benign.search(ln))]
+
+
 def step(
     log: str,
     cursor: Cursor | None,
@@ -477,6 +481,20 @@ def _step(
             start, note = 0, "truncated"
     else:
         rot = _snap(log + ".1")
+        if rot is not None and rot.holds(cur.cursor(len(cur.data))):
+            # The writer rotated between the two snapshots, so both slots show the SAME
+            # generation. The cursor's file is in neither slot (a rotation overwrote it in .1), so
+            # its remainder is LOST, as in the double-rotation case below. The generation is wholly
+            # unseen and now closed, so it is drained once, from the copy already read, and the
+            # cursor moves to its end (draining both slots would print it twice). Looking at the
+            # paths again instead could find it overwritten in turn, dropping lines this poll had
+            # already read. The next poll finds it in .1 holding the cursor and drains the new log
+            # from 0.
+            return (
+                _wakes(_lines(rot.data), pat, benign),
+                rot.cursor(len(rot.data)),
+                "resync:double-rotation:cursor-tail-lost",
+            )
         if rot is not None and rot.holds(cursor):
  # A rotated file is closed: a trailing partial line will never complete, so take
  # it too.
@@ -496,11 +514,7 @@ def _step(
             return [], cur.cursor(len(cur.data)), "resync:lost-cursor"
     new, off = _complete(cur.data, start)
     lines += new
-    return (
-        [ln for ln in lines if pat.search(ln) and not (benign and benign.search(ln))],
-        cur.cursor(off),
-        note,
-    )
+    return _wakes(lines, pat, benign), cur.cursor(off), note
 
 
 # ---------------------------------------------------------------- heartbeat (--seat)
@@ -572,8 +586,18 @@ def _age(seconds: float) -> str:
     return f"{s}s"
 
 
+# The last instant ``time.gmtime`` renders on every supported platform: the Windows CRT's
+# ``_gmtime64`` stops at 3000-12-31T23:59:59Z.
+_MAX_RECORD_S = 32535215999.0
+
+
 def _num(v: object) -> bool:
-    return type(v) in (int, float)
+    """A finite JSON number in ``0.._MAX_RECORD_S`` (bool refused). A record number outside
+    that range (NaN, an infinity, ``1e300``, an int beyond the float range, a negative) cannot
+    be a time this waiter wrote, and converting or rendering it raised instead of reading as
+    UNREADABLE."""
+    f = finite_float(v)
+    return f is not None and 0.0 <= f <= _MAX_RECORD_S
 
 
 def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
@@ -617,7 +641,10 @@ def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
     if state == "exited" and _num(rec.get("exited_at")):
         exited = float(rec["exited_at"])
         age = now - exited
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exited))
+        try:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exited))
+        except (OverflowError, OSError, ValueError) as exc:
+            return row("UNREADABLE", f"exited_at unrenderable: {exc}", "unreadable")
  # "as of" (not "not relaunched"): the reading is true only at this instant. A
  # waiter is DISARMED for the seconds between its exit and the seat's relaunch, and
  # a one-shot reader that quoted the old wording reported a live seat as deaf
@@ -648,6 +675,8 @@ def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
             "DEAD", f"pid {pid} was reused (creation time {live} != {ctime})", key
         )
     every = rec.get("heartbeat_every")
+    if type(every) in (int, float) and not _num(every):
+        return row("UNREADABLE", f"{path} has an out-of-range heartbeat_every", "unreadable")
     every = float(every) if _num(every) else HEARTBEAT_EVERY_S
     beat_age = now - float(rec["beat_at"])
     if beat_age > max(_STALE_BEATS * every, _STALE_FLOOR_S):
@@ -1056,7 +1085,7 @@ def _await_handover(a: argparse.Namespace, lock_path: str) -> int:
                 file=sys.stderr,
             )
             return EXIT_MAX_WAIT
-        time.sleep(a.interval)
+        time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
         acquired, fd = acquire_instance_lock(lock_path)
         if acquired:
             release_instance_lock(fd)
@@ -1122,6 +1151,9 @@ def _rpc_reply(resp, want_id: int) -> dict:
     skipped; a reply with no matching response raises."""
     raw = resp.read(1 << 20).decode("utf-8", "replace")
     if (resp.headers.get("Content-Type") or "").startswith("text/event-stream"):
+        # An event stream ends its lines with CRLF, LF or a lone CR (WHATWG HTML,
+        # "Server-sent events"), so normalise to LF before splitting events on a blank line.
+        raw = raw.replace("\r\n", "\n").replace("\r", "\n")
         for chunk in raw.split("\n\n"):
             data = "".join(
                 ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:")
@@ -1137,10 +1169,18 @@ def _rpc_reply(resp, want_id: int) -> dict:
     return msg
 
 
-def _local_opener():
+def _local_opener(deadline: float | None = None):
     """An opener that cannot leave the host: no proxy (ambient HTTP_PROXY is ignored) and no
     redirect (a 3xx raises). The localhost check on the URL covers only the first hop, so
-    without this a local server could send the request anywhere ."""
+    without this a local server could send the request anywhere .
+
+    With ``deadline`` (a ``time.monotonic()`` value), every socket operation of every request
+    is bounded by the time left until it: connect, send, the status line and headers, and
+    each body read. A plain ``timeout`` bounds each operation alone, so a server that
+    trickled one byte per interval held the call for as long as it liked. Past the deadline
+    the operation raises ``TimeoutError``."""
+    import http.client
+    import socket
     import urllib.error
     import urllib.request
 
@@ -1150,7 +1190,85 @@ def _local_opener():
                 req.full_url, code, f"bus redirect refused ({code})", headers, fp
             )
 
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    handlers: list = [urllib.request.ProxyHandler({}), _NoRedirect()]
+    if deadline is None:
+        return urllib.request.build_opener(*handlers)
+
+    def arm(sock: socket.socket) -> None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("bus call deadline passed")
+        sock.settimeout(left)
+
+    class _DeadlineSocket(socket.socket):
+        # http.client reads the status line, headers and body through
+        # ``makefile("rb")``, whose raw reads call ``recv_into``; requests go out by
+        # ``sendall``. Each is re-armed with the time left.
+        def recv_into(self, *args, **kwargs):
+            arm(self)
+            return super().recv_into(*args, **kwargs)
+
+        def recv(self, *args, **kwargs):
+            arm(self)
+            return super().recv(*args, **kwargs)
+
+        def sendall(self, *args, **kwargs):
+            arm(self)
+            return super().sendall(*args, **kwargs)
+
+        def send(self, *args, **kwargs):
+            arm(self)
+            return super().send(*args, **kwargs)
+
+    def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
+        # socket.create_connection gives EVERY resolved address the same timeout, so a
+        # dual-stack localhost with both listeners stalled took about twice the time left.
+        # Each attempt here gets only what remains, and none starts past the deadline.
+        host, port = address
+        err: OSError | None = None
+        for family, type_, proto, _canon, sockaddr in socket.getaddrinfo(
+            host, port, 0, socket.SOCK_STREAM
+        ):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            sock = None
+            try:
+                # Inside the try, as in socket.create_connection: a family this host cannot
+                # open (an IPv6 entry with IPv6 disabled) moves on to the next address.
+                sock = socket.socket(family, type_, proto)
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                if sock is not None:
+                    sock.close()
+                err = exc
+        if err is not None:
+            raise err
+        raise OSError(f"getaddrinfo returned no address for {host!r}")
+
+    class _DeadlineConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            self.timeout = left
+            # http.client sets this per instance to socket.create_connection (3.11 and 3.14).
+            self._create_connection = connect_by_deadline
+            super().connect()
+            plain = self.sock
+            self.sock = _DeadlineSocket(
+                plain.family, plain.type, plain.proto, fileno=plain.detach()
+            )
+
+    class _DeadlineHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_DeadlineConnection, req)
+
+    return urllib.request.build_opener(*handlers, _DeadlineHandler())
 
 
 def inbox_status(agent: str, ids: list[int], bus_url: str, timeout: float) -> object:
@@ -1176,7 +1294,9 @@ def _bus_tool(name: str, arguments: dict, bus_url: str, timeout: float) -> objec
         raise ValueError(f"bus url must be http on localhost, got {bus_url!r}")
     deadline = time.monotonic() + timeout
     session: str | None = None
-    opener = _local_opener()
+    # One absolute deadline over every phase of all three POSTs; past it a read raises and
+    # the ``with`` below closes the response. Callers treat the error as a wake.
+    opener = _local_opener(deadline)
 
     def post(payload: dict) -> dict | None:
         nonlocal session
@@ -1497,7 +1617,7 @@ def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
             clocks[i] = judged
         asked.update(ids)
     lo, hi = min(asked), max(asked)
-    if lo < 2 or hi - lo + 1 > _HEADERS_SPAN_MAX:
+    if lo < 1 or hi - lo + 1 > _HEADERS_SPAN_MAX:
         return False, ""
     try:
         reply = broadcast_headers(sorted(asked), bus_url, _ACK_CHECK_TIMEOUT_S)
@@ -1762,7 +1882,7 @@ def _wait(
                 file=sys.stderr,
             )
             return EXIT_MAX_WAIT
-        time.sleep(a.interval)
+        time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
 
 
 if __name__ == "__main__":
