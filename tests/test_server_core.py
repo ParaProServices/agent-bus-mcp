@@ -42,7 +42,8 @@ def test_loopback_default_host_and_dns_rebinding_protection(bus, monkeypatch):
     with pytest.raises(SystemExit, match="non-loopback"):
         bus._validate_runtime_posture()
     monkeypatch.setenv("AGENT_BUS_ALLOW_NON_LOOPBACK", "1")
-    bus._validate_runtime_posture()
+    with pytest.raises(SystemExit, match="AGENT_BUS_ALLOW_NON_LOOPBACK"):
+        bus._validate_runtime_posture()
 
 
 def test_ping_send_read_ack_complete_roundtrip(bus):
