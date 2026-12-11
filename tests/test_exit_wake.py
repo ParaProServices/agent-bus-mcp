@@ -342,17 +342,22 @@ def test_handover_sleep_is_capped_to_the_remaining_wait(tmp_path, monkeypatch):
 # -- I12: one absolute deadline over connect, headers and body.
 
 
-def _drip_server(payload: bytes, gap: float):
-    """A raw TCP listener on 127.0.0.1:0 that answers one request one byte at a time."""
+def _drip_server(payload: bytes, gap: float, head: bytes = b""):
+    """A raw TCP listener on 127.0.0.1:0 that answers one request: ``head`` in one write, then
+    ``payload`` one byte every ``gap`` seconds. Returns ``(port, head_sent)``; the event is
+    set once all of ``head`` has been written."""
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(4)
+    head_sent = threading.Event()
 
     def serve():
         try:
             conn, _ = srv.accept()
             with conn:
                 conn.recv(65536)
+                conn.sendall(head)
+                head_sent.set()
                 for b in payload:
                     conn.sendall(bytes([b]))
                     time.sleep(gap)
@@ -362,37 +367,49 @@ def _drip_server(payload: bytes, gap: float):
             srv.close()
 
     threading.Thread(target=serve, daemon=True).start()
-    return srv.getsockname()[1]
+    return srv.getsockname()[1], head_sent
+
+
+def _http_head(body: bytes) -> bytes:
+    return (
+        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode("ascii")
 
 
 def _http_reply(body: bytes) -> bytes:
-    head = (
-        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
-    ).encode("ascii")
-    return head + body
+    return _http_head(body) + body
 
 
 _RPC_OK = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode()
 
 
 def test_slow_body_cannot_outlast_the_deadline():
-    port = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
+    # The status line and headers go out in one write; only the body trickles. Dripped from
+    # byte 0, the 71-byte header block alone outlasts the 1 s deadline and the body is never
+    # read, so this would test the header phase twice.
+    body = b" " * 40 + _RPC_OK
+    port, head_sent = _drip_server(body, gap=0.1, head=_http_head(body))
     t0 = time.monotonic()
-    with pytest.raises(Exception):  # noqa: B017 -- any error is the wake-on-error path
+    with pytest.raises(TimeoutError) as err:
         ew._bus_tool("ping", {}, f"http://127.0.0.1:{port}/mcp", 1.0)
     assert time.monotonic() - t0 < 2.5
+    assert head_sent.is_set()
+    # The deadline expired while reading the BODY: the status line and headers had parsed.
+    assert any(entry.name == "_rpc_reply" for entry in err.traceback)
 
 
 def test_slow_headers_cannot_outlast_the_deadline():
-    port = _drip_server(_http_reply(_RPC_OK), gap=0.1)
+    port, _ = _drip_server(_http_reply(_RPC_OK), gap=0.1)
     t0 = time.monotonic()
-    with pytest.raises(Exception):  # noqa: B017 -- any error is the wake-on-error path
+    with pytest.raises(TimeoutError) as err:
         ew._bus_tool("ping", {}, f"http://127.0.0.1:{port}/mcp", 1.0)
     assert time.monotonic() - t0 < 2.5
+    # The deadline expired before the headers had parsed, so the body was never read.
+    assert not any(entry.name == "_rpc_reply" for entry in err.traceback)
 
 
 def test_slow_bus_takes_the_wake_on_error_path():
-    port = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
+    port, _ = _drip_server(_http_reply(b" " * 40 + _RPC_OK), gap=0.1)
     hit = '2026-12-11T00:00:00Z [pid 1] worklist: {"agent":"seat-a","message_ids":[7]}'
     t0 = time.monotonic()
     skip, why = ew.all_already_acked([hit], f"http://127.0.0.1:{port}/mcp")
