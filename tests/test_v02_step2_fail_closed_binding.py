@@ -1098,6 +1098,18 @@ def test_origin_validation_rejects_malformed_and_canonicalizes(
     )
     assert (
         server._validate_origin(
+            "https://ui.example.com:443", field_name="--allowed-origin"
+        )
+        == "https://ui.example.com"
+    )
+    assert (
+        server._validate_origin(
+            "http://ui.example.com:80", field_name="--allowed-origin"
+        )
+        == "http://ui.example.com"
+    )
+    assert (
+        server._validate_origin(
             "http://[0:0:0:0:0:0:0:1]:8765", field_name="--allowed-origin"
         )
         == "http://[::1]:8765"
