@@ -1,0 +1,48 @@
+name: CLA
+
+# Contributors sign the Individual Contributor License Agreement (CLA.md) once per
+# repository by commenting the sign phrase on their pull request. Signatures are
+# stored in signatures/cla.json on the unprotected `cla-signatures` branch.
+#
+# Security: pull_request_target runs in the base repository with a write token,
+# so this workflow never checks out or runs pull request code. The action only
+# reads PR metadata and comments through the GitHub API.
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, closed, synchronize]
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+       (github.event.comment.body == 'recheck' ||
+        github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'))
+    steps:
+      - name: CLA Assistant
+        # StepSecurity's maintained fork of contributor-assistant/github-action
+        # (the original was archived in 2026). Free for public repositories.
+        # Pinned to a commit: v2.6.1 plus the 2026-12-08 security fixes.
+        uses: step-security/contributor-assistant-github-action@e78a04d5e8120e03ae6de2eb4ef6e4682c79e926
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-signatures: signatures/cla.json
+          path-to-document: https://github.com/${{ github.repository }}/blob/main/CLA.md
+          branch: cla-signatures
+          allowlist: BreBryBro,dependabot[bot],github-actions[bot]
+          lock-pullrequest-aftermerge: false
