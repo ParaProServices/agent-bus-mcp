@@ -453,6 +453,10 @@ class Principal:
 class _KeyRecord:
     principal: Principal
     secret_sha256: str
+    # True when the record was already revoked at parse time. Such a record
+    # skipped the reader-dependent broadcast-set checks (#34), so it stays
+    # revoked for its loaded lifetime even if the clock later moves back.
+    revoked_at_parse: bool = False
 
 
 @dataclass(frozen=True)
@@ -600,6 +604,19 @@ def mint_token(
 
 class AuthRegistrySyncError(OSError):
     """Registry was replaced, but its directory could not be synced."""
+
+
+def _registry_record_error(message: str, *, key_id: str, reason: str) -> ValueError:
+    """Build a registry rejection that the admin CLI can report as key_id plus a code.
+
+    It stays a plain ``ValueError`` so reload alarms keep reporting ``ValueError``.
+    ``key_id`` has already matched ``KEY_ID_RE`` and ``reason`` is a fixed code, so
+    neither carries a filesystem path or any other record value.
+    """
+    exc = ValueError(message)
+    exc.registry_key_id = key_id  # type: ignore[attr-defined]
+    exc.registry_reason = reason  # type: ignore[attr-defined]
+    return exc
 
 
 def sync_auth_directory(path: Path) -> None:
@@ -1044,6 +1061,7 @@ class AuthKeyStore:
                         expires_at=new_expires,
                     ),
                     secret_sha256=rec.secret_sha256,
+                    revoked_at_parse=rec.revoked_at_parse,
                 )
                 new_records[kid] = updated
                 if was_active and not self._is_active(updated, now):
@@ -1071,6 +1089,7 @@ class AuthKeyStore:
             if broadcast_inboxes is not None
             else _broadcast_inboxes_from_env()
         )
+        now = time.time()
         for item in entries:
             if not isinstance(item, dict):
                 raise ValueError("auth_keys.json key entry must be an object")
@@ -1191,6 +1210,33 @@ class AuthKeyStore:
                 )
             allowed_recipients = frozenset(raw_recipients)
 
+            try:
+                issued_at = float(item.get("issued_at", 0.0))
+                expires_at = (
+                    float(item["expires_at"])
+                    if item.get("expires_at") is not None
+                    else None
+                )
+                revoked_at = (
+                    float(item["revoked_at"])
+                    if item.get("revoked_at") is not None
+                    else None
+                )
+            except OverflowError:
+                raise ValueError(
+                    "auth_keys.json key timestamps must be finite"
+                ) from None
+            if any(
+                timestamp is not None and not math.isfinite(timestamp)
+                for timestamp in (issued_at, expires_at, revoked_at)
+            ):
+                raise ValueError("auth_keys.json key timestamps must be finite")
+            # A record revoked as of this parse can never authenticate again, so a
+            # check that depends only on the reader's broadcast set must not reject
+            # the whole registry for it (#34): bus/service ``machine`` and the facade's
+            # broadcast-set tests. Structural and reserved-name checks still apply to it.
+            revoked = revoked_at is not None and revoked_at <= now
+
             if "machine" in item:
                 machine = str(item["machine"])
             elif scope == "facade":
@@ -1205,9 +1251,11 @@ class AuthKeyStore:
                     raise ValueError(
                         f"service key {kid!r} cannot use facade-reserved 'ext-*' prefix"
                     )
-                if machine not in broadcast_set:
-                    raise ValueError(
-                        f"service key {kid!r} machine {machine!r} must be a configured broadcast inbox"
+                if not revoked and machine not in broadcast_set:
+                    raise _registry_record_error(
+                        f"service key {kid!r} machine {machine!r} must be a configured broadcast inbox",
+                        key_id=kid,
+                        reason="machine_not_in_broadcast_set",
                     )
                 if principal_kind != "service" or client_class != "service":
                     raise ValueError(
@@ -1235,7 +1283,9 @@ class AuthKeyStore:
                     raise ValueError(
                         f"facade key {kid!r} must have empty roles"
                     )
-                if machine != "external" or machine in broadcast_set:
+                if machine != "external" or (
+                    not revoked and machine in broadcast_set
+                ):
                     raise ValueError(
                         f"facade key {kid!r} must have machine='external'"
                     )
@@ -1250,7 +1300,7 @@ class AuthKeyStore:
                 for rec in allowed_recipients:
                     rec_canon, _ = canonicalize_sender_name(rec)
                     if (
-                        rec in broadcast_set
+                        (not revoked and rec in broadcast_set)
                         or rec_canon in STATIC_RESERVED_SENDERS
                         or _is_forever_reserved(rec_canon)
                         or rec.startswith("channel:")
@@ -1263,9 +1313,11 @@ class AuthKeyStore:
                     raise ValueError(
                         f"bus key {kid!r} cannot use facade-reserved 'ext-*' prefix"
                     )
-                if machine not in broadcast_set:
-                    raise ValueError(
-                        f"bus key {kid!r} machine {machine!r} must be a configured broadcast inbox"
+                if not revoked and machine not in broadcast_set:
+                    raise _registry_record_error(
+                        f"bus key {kid!r} machine {machine!r} must be a configured broadcast inbox",
+                        key_id=kid,
+                        reason="machine_not_in_broadcast_set",
                     )
                 if principal_kind != "seat" or client_class in ("service", "facade"):
                     raise ValueError(
@@ -1280,27 +1332,6 @@ class AuthKeyStore:
                         f"bus key {kid!r} with 'reviewer' role requires non-empty allowed_threads"
                     )
 
-            try:
-                issued_at = float(item.get("issued_at", 0.0))
-                expires_at = (
-                    float(item["expires_at"])
-                    if item.get("expires_at") is not None
-                    else None
-                )
-                revoked_at = (
-                    float(item["revoked_at"])
-                    if item.get("revoked_at") is not None
-                    else None
-                )
-            except OverflowError:
-                raise ValueError(
-                    "auth_keys.json key timestamps must be finite"
-                ) from None
-            if any(
-                timestamp is not None and not math.isfinite(timestamp)
-                for timestamp in (issued_at, expires_at, revoked_at)
-            ):
-                raise ValueError("auth_keys.json key timestamps must be finite")
             principal = Principal(
                 principal_id=derived_principal_id,
                 seat=seat,
@@ -1321,6 +1352,7 @@ class AuthKeyStore:
             loaded[kid] = _KeyRecord(
                 principal=principal,
                 secret_sha256=secret_hash,
+                revoked_at_parse=revoked,
             )
         return loaded, service_seats
 
@@ -1354,6 +1386,8 @@ class AuthKeyStore:
 
     def _is_active(self, rec: _KeyRecord, now: float) -> bool:
         p = rec.principal
+        if rec.revoked_at_parse:
+            return False
         if p.revoked_at is not None and p.revoked_at <= now:
             return False
         if p.expires_at is not None and p.expires_at <= now:
@@ -1424,7 +1458,9 @@ class AuthKeyStore:
             return None, "wrong_secret"
         ts = time.time() if now is None else now
         p = rec.principal
-        if p.revoked_at is not None and p.revoked_at <= ts:
+        if rec.revoked_at_parse or (
+            p.revoked_at is not None and p.revoked_at <= ts
+        ):
             return None, "revoked_token"
         if p.expires_at is not None and p.expires_at <= ts:
             return None, "expired_token"

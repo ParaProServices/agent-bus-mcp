@@ -125,6 +125,23 @@ private, absolute, non-symlinked directory owned by the current user (strict DAC
 `--scope service` (each with its `bus.seat.json` / `service.seat.json` sidecar). `agent-bus-admin --help`
 and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list every option.
 
+A key's `machine` must be one of the broadcast inboxes in `AGENT_BUS_BROADCAST_INBOXES`, and
+every reader checks it against its *own* setting: the bus and each `agent-bus-admin` run. A key
+minted from a shell whose broadcast set differs from the bus's can therefore leave a registry that
+another reader rejects: a starting bus refuses it, a running bus rejects the reload, and
+`agent-bus-admin` prints
+`Bus key administration failed (ValueError): registry record key_id=<kid> rejected (reason=machine_not_in_broadcast_set).`
+To recover, revoke that key from an environment in which the whole registry validates, because
+`revoke` checks every record before it changes one. There, `AGENT_BUS_BROADCAST_INBOXES` must contain
+the rejected key's `machine` and the `machine` of every other bus and service key that is not revoked,
+expired keys included, and must not contain a recipient of any facade key that is not revoked. If the
+other keys use the default set, that is
+`fleet-primary,fleet-secondary,<the rejected key's machine>`. The last environment that validated the
+whole registry also works. Then mint the replacement from the bus's own environment. A revoked key can never
+authenticate, so readers skip the broadcast-set check for it; every other check on the record still
+applies. A key whose `revoked_at` is still in the future, or an expired key that was never revoked, is
+checked in full.
+
 ## Environment Variables
 
 Server (`agent-bus-mcp`):
