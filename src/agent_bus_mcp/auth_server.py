@@ -2376,7 +2376,16 @@ class AuthenticatedBusInstance:
             raise
         finally:
             try:
-                self._protect_db_files()
+                try:
+                    self._protect_db_files()
+                except Exception as exc:  # noqa: BLE001 -- never turn a committed write into an error
+                    try:
+                        sys.stderr.write(
+                            f"agent-bus-mcp: post-commit DB file protection failed "
+                            f"({type(exc).__name__})\n"
+                        )
+                    except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                        pass
             finally:
                 c.close()
 
@@ -3663,6 +3672,16 @@ class AuthenticatedBusInstance:
                     if since_id:
                         trunc_env_sample["next_since_id"] = max_id_sample
                     trunc_env_bytes = _json_utf8_len(trunc_env_sample) - 2
+                    if trunc_env_bytes + 2 > budget:
+                        return {
+                            "ok": False,
+                            "error": "read_byte_budget_exceeded",
+                            "truncated": True,
+                            "count": 0,
+                            "omitted": len(all_msgs),
+                            "omitted_count": len(all_msgs),
+                            "messages": [],
+                        }
 
                     msgs = []
                     used_msgs_bytes = 2  # "[]"
@@ -3734,6 +3753,44 @@ class AuthenticatedBusInstance:
                                         ),
                                         item_budget,
                                     )
+                                if _json_utf8_len(stub) <= item_budget:
+                                    if isinstance(orig_thread, str):
+                                        thread_budget = max(
+                                            0, item_budget - (32 if subj_str else 0)
+                                        )
+                                        if _json_utf8_len({**stub, "thread": orig_thread}) <= thread_budget:
+                                            stub["thread"] = orig_thread
+                                        elif (
+                                            _json_utf8_len(
+                                                {**stub, "thread_truncated": True, "thread": ""}
+                                            )
+                                            <= thread_budget
+                                        ):
+                                            stub["thread_truncated"] = True
+                                            stub["thread"] = _fit_str_prefix(
+                                                orig_thread,
+                                                lambda s, st=stub: _json_utf8_len(
+                                                    {**st, "thread": s}
+                                                ),
+                                                thread_budget,
+                                            )
+                                    if subj_str:
+                                        if _json_utf8_len({**stub, "subject": subj_str}) <= item_budget:
+                                            stub["subject"] = subj_str
+                                        elif (
+                                            _json_utf8_len(
+                                                {**stub, "subject_truncated": True, "subject": ""}
+                                            )
+                                            <= item_budget
+                                        ):
+                                            stub["subject_truncated"] = True
+                                            stub["subject"] = _fit_str_prefix(
+                                                subj_str,
+                                                lambda s, st=stub: _json_utf8_len(
+                                                    {**st, "subject": s}
+                                                ),
+                                                item_budget,
+                                            )
                                 if _json_utf8_len(stub) > item_budget:
                                     minimal_with_note: dict[str, Any] = {
                                         "id": item["id"],
@@ -3745,42 +3802,24 @@ class AuthenticatedBusInstance:
                                     if _json_utf8_len(minimal_with_note) <= item_budget:
                                         stub = minimal_with_note
                                     else:
-                                        stub = {
+                                        minimal_bare: dict[str, Any] = {
                                             "id": item["id"],
                                             "body_truncated": True,
                                             "oversized": True,
                                             "full_bytes": item_bytes,
                                         }
-                                else:
-                                    if isinstance(orig_thread, str):
-                                        if _json_utf8_len({**stub, "thread": orig_thread}) <= (
-                                            item_budget - (32 if subj_str else 0)
-                                        ):
-                                            stub["thread"] = orig_thread
+                                        if _json_utf8_len(minimal_bare) <= item_budget:
+                                            stub = minimal_bare
                                         else:
-                                            stub["thread_truncated"] = True
-                                            thread_budget = max(
-                                                0, item_budget - (32 if subj_str else 0)
-                                            )
-                                            stub["thread"] = _fit_str_prefix(
-                                                orig_thread,
-                                                lambda s, st=stub: _json_utf8_len(
-                                                    {**st, "thread": s}
-                                                ),
-                                                thread_budget,
-                                            )
-                                    if subj_str:
-                                        if _json_utf8_len({**stub, "subject": subj_str}) <= item_budget:
-                                            stub["subject"] = subj_str
-                                        else:
-                                            stub["subject_truncated"] = True
-                                            stub["subject"] = _fit_str_prefix(
-                                                subj_str,
-                                                lambda s, st=stub: _json_utf8_len(
-                                                    {**st, "subject": s}
-                                                ),
-                                                item_budget,
-                                            )
+                                            return {
+                                                "ok": False,
+                                                "error": "read_byte_budget_exceeded",
+                                                "truncated": True,
+                                                "count": 0,
+                                                "omitted": len(all_msgs),
+                                                "omitted_count": len(all_msgs),
+                                                "messages": [],
+                                            }
                                 fitted = stub
                             msgs.append(fitted)
                         break
@@ -4738,14 +4777,15 @@ class AuthenticatedBusInstance:
                 "result,done_auth_principal FROM messages WHERE done=1"
             ]
             params: list[Any] = []
+            allowed_threads_filter: tuple[str, ...] | None = None
             if p is not None and enforced:
                 is_operator = bool(p.roles & {"operator", "admin"})
                 is_reviewer = "reviewer" in p.roles and p.allowed_threads is not None
                 if p.allowed_threads is not None:
                     if not p.allowed_threads:
                         return {"ok": True, "count": 0, "entries": []}
-                    q.append("AND thread IN (SELECT value FROM json_each(?))")
-                    params.append(json.dumps(sorted(p.allowed_threads)))
+                    allowed_threads_filter = tuple(sorted(p.allowed_threads))
+                    q.append("AND thread IN (SELECT t FROM temp._allowed_threads)")
                 if not is_operator and not is_reviewer:
                     own_clauses = [
                         "from_agent=?",
@@ -4778,6 +4818,15 @@ class AuthenticatedBusInstance:
             q.append("ORDER BY done_ts DESC LIMIT ?")
             params.append(limit)
             with inst._conn() as c:
+                if allowed_threads_filter is not None:
+                    c.execute(
+                        "CREATE TEMP TABLE IF NOT EXISTS _allowed_threads (t TEXT PRIMARY KEY)"
+                    )
+                    c.execute("DELETE FROM temp._allowed_threads")
+                    c.executemany(
+                        "INSERT OR IGNORE INTO temp._allowed_threads(t) VALUES (?)",
+                        ((t,) for t in allowed_threads_filter),
+                    )
                 rows = c.execute(" ".join(q), params).fetchall()
             return {"ok": True, "count": len(rows), "entries": [dict(r) for r in rows]}
 

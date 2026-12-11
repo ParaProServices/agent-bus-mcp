@@ -599,9 +599,16 @@ def test_m1_since_id_overflow_and_negative_bounds_rejected_before_audit(
                     )
                     assert r_stale["ok"] is False
 
-                    # Float-conversion overflow rejected cleanly without raising
-                    r_stale_big = inst.tools["list_agents"](stale_after_seconds=10**309)
+                    # Float-conversion overflow rejected cleanly without raising (authenticated)
+                    r_stale_big = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="list_agents",
+                        arguments={"stale_after_seconds": 10**309},
+                        host="127.0.0.1:18785",
+                    )
                     assert r_stale_big["ok"] is False
+                    assert "stale_after_seconds must be a finite number >= 0" in r_stale_big["error"]
 
                     # Boolean arguments rejected by strict FastMCP schema before any ok audit
                     for bad_tool, bad_args in (
@@ -811,3 +818,120 @@ def test_issue32_windows_existing_shared_dir_db_files_are_private(
     finally:
         inst2.close()
         auth_client._verify_windows_dacl(db_path)
+
+
+def test_read_changelog_allowed_threads_exact_nul_matching(
+    tmp_path: Path,
+) -> None:
+    """Thread allowlist uses exact SQLite text binding (never json_each NUL truncation)."""
+    db = tmp_path / "bus_nul.db"
+    key_dir = _private_dir(tmp_path, "keys_nul_thread")
+    reg_path = key_dir / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b")
+    tok_rev, rec_rev, _ = auth_server.mint_token(
+        seat="seat-rev",
+        roles=["seat", "reviewer"],
+        allowed_threads=["prefix\x00suffix"],
+    )
+    auth_server.write_auth_keys_file(reg_path, [rec_a, rec_b, rec_rev])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=reg_path,
+        mode="enforce",
+        log_dir=_private_dir(tmp_path, "logs_nul_thread"),
+        port=18789,
+    )
+    try:
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst.asgi_app),
+                    base_url="http://127.0.0.1:18789",
+                ) as client:
+                    sent = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="send_message",
+                        arguments={
+                            "from_agent": "seat-a",
+                            "to_agent": "seat-b",
+                            "subject": "secret-prefix",
+                            "body": "private-to-a-and-b",
+                            "thread": "prefix",
+                        },
+                        host="127.0.0.1:18789",
+                    )
+                    assert sent["ok"] is True
+                    comp = await _call_tool(
+                        client,
+                        token=tok_b,
+                        name="complete_message",
+                        arguments={
+                            "agent": "seat-b",
+                            "message_id": sent["message_id"],
+                            "result": "secret-result",
+                        },
+                        host="127.0.0.1:18789",
+                    )
+                    assert comp["ok"] is True
+
+                    rev_log = await _call_tool(
+                        client,
+                        token=tok_rev,
+                        name="read_changelog",
+                        arguments={},
+                        host="127.0.0.1:18789",
+                    )
+                    assert rev_log["ok"] is True
+                    assert rev_log["entries"] == []
+
+        asyncio.run(_run())
+    finally:
+        inst.close()
+
+
+def test_read_inbox_budget_strict_for_long_agent_and_long_sender_thread(
+    tmp_path: Path,
+) -> None:
+    """Budget holds even with 1000-char inbox names or 588-char sender + 300-char thread."""
+    db = tmp_path / "bus_budget_edge.db"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_budget_edge"),
+        mode="off",
+        read_byte_budget=1000,
+    )
+    try:
+        # 1) 588-char sender + 300-char thread + empty subject + 1-char body
+        r1 = inst.tools["send_message"](
+            from_agent="s" * 588,
+            to_agent="seat-a",
+            subject="",
+            body="x",
+            thread="t" * 300,
+        )
+        assert r1["ok"] is True
+        res1 = inst.tools["read_inbox"](agent="seat-a", unread_only=True)
+        raw1 = json.dumps(res1).encode("utf-8")
+        assert len(raw1) <= 1000, f"stub reply exceeded 1000 bytes: {len(raw1)}"
+
+        # 2) 1000-char inbox name exhausts envelope budget -> bounded error without echoing name
+        huge_agent = "a" * 1000
+        r2 = inst.tools["send_message"](
+            from_agent="seat-b",
+            to_agent=huge_agent,
+            subject="hi",
+            body="hello",
+        )
+        assert r2["ok"] is True
+        res2 = inst.tools["read_inbox"](agent=huge_agent, unread_only=True)
+        raw2 = json.dumps(res2).encode("utf-8")
+        assert res2["ok"] is False
+        assert res2["error"] == "read_byte_budget_exceeded"
+        assert len(raw2) <= 1000, f"bounded error exceeded 1000 bytes: {len(raw2)}"
+    finally:
+        inst.close()
