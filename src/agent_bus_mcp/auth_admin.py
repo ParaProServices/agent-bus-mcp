@@ -691,7 +691,7 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help=(
             "bus key role (reviewer: thread-scoped reads via --allow-thread; "
-            "operator/admin: full read_changelog visibility)"
+            "operator/admin: full read_changelog visibility when no --allow-thread restriction is set)"
         ),
     )
     mint_cmd.add_argument("--allow-tool", action="append", default=[])

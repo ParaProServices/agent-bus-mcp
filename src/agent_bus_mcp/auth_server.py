@@ -910,20 +910,23 @@ class AuthKeyStore:
                     )
                 # Tighten-only: any change to authorization/scope fields on a known key_id
                 # in a rejected registry revokes the key so narrowed authority never fails open.
+                # Field normalization mirrors _parse_entries() so unchanged accepted values
+                # (such as falsy empty defaults) never cause spurious revocation.
                 raw_seat = item.get("seat")
-                raw_pk = item.get("principal_kind", "seat")
+                eff_pk = str(item.get("principal_kind", "seat"))
+                eff_client_class = str(item.get("client_class", "interactive"))
                 raw_scope = item.get("scope")
                 if raw_scope is None:
-                    if raw_pk == "service":
-                        eff_scope: Any = "service"
-                    elif raw_pk == "facade":
+                    if eff_pk == "service":
+                        eff_scope: str = "service"
+                    elif eff_pk == "facade":
                         eff_scope = "facade"
                     else:
                         eff_scope = "bus"
                 else:
-                    eff_scope = raw_scope
+                    eff_scope = str(raw_scope)
                 if "machine" in item:
-                    eff_machine: Any = item["machine"]
+                    eff_machine: str = str(item["machine"])
                 elif eff_scope == "facade":
                     eff_machine = "external"
                 elif broadcast_set:
@@ -931,12 +934,12 @@ class AuthKeyStore:
                 else:
                     eff_machine = ""
 
-                raw_roles = item.get("roles")
+                raw_roles = item.get("roles") or []
                 cand_roles: frozenset[str] | None
-                if raw_roles is None:
-                    cand_roles = frozenset()
-                elif isinstance(raw_roles, list) and all(
-                    isinstance(r, str) for r in raw_roles
+                if (
+                    isinstance(raw_roles, list)
+                    and all(isinstance(r, str) for r in raw_roles)
+                    and not (set(raw_roles) - VALID_ROLES)
                 ):
                     cand_roles = frozenset(raw_roles)
                 else:
@@ -946,6 +949,7 @@ class AuthKeyStore:
                 cand_tools = (
                     frozenset(raw_tools)
                     if isinstance(raw_tools, list)
+                    and raw_tools
                     and all(isinstance(t, str) for t in raw_tools)
                     else None
                 )
@@ -955,28 +959,29 @@ class AuthKeyStore:
                 if raw_threads is None:
                     cand_threads: frozenset[str] | None = None
                 elif isinstance(raw_threads, list) and all(
-                    isinstance(t, str) for t in raw_threads
+                    isinstance(t, str) and t.strip() and _is_valid_utf8_str(t)
+                    for t in raw_threads
                 ):
                     cand_threads = frozenset(raw_threads)
                 else:
                     cand_threads = None
                     threads_malformed = True
 
-                raw_channels = item.get("allowed_channels")
-                if raw_channels is None:
-                    cand_channels: frozenset[str] | None = frozenset()
-                elif isinstance(raw_channels, list) and all(
-                    isinstance(ch, str) for ch in raw_channels
+                raw_channels = item.get("allowed_channels") or []
+                cand_channels: frozenset[str] | None
+                if isinstance(raw_channels, list) and all(
+                    isinstance(ch, str) and CHANNEL_NAME_RE.fullmatch(ch)
+                    for ch in raw_channels
                 ):
                     cand_channels = frozenset(raw_channels)
                 else:
                     cand_channels = None
 
-                raw_recipients = item.get("allowed_recipients")
-                if raw_recipients is None:
-                    cand_recipients: frozenset[str] | None = frozenset()
-                elif isinstance(raw_recipients, list) and all(
-                    isinstance(rc, str) for rc in raw_recipients
+                raw_recipients = item.get("allowed_recipients") or []
+                cand_recipients: frozenset[str] | None
+                if isinstance(raw_recipients, list) and all(
+                    isinstance(rc, str) and SEAT_NAME_RE.fullmatch(rc)
+                    for rc in raw_recipients
                 ):
                     cand_recipients = frozenset(raw_recipients)
                 else:
@@ -984,6 +989,8 @@ class AuthKeyStore:
 
                 if (
                     raw_seat != p.seat
+                    or eff_pk != p.principal_kind
+                    or eff_client_class != p.client_class
                     or eff_scope != p.scope
                     or eff_machine != p.machine
                     or cand_roles != p.roles
@@ -2460,16 +2467,18 @@ class AuthenticatedBusInstance:
             yield
 
     def close(self) -> None:
-        self.middleware.close()
-        self.anon_rejections.close()
-        self.audit_logger.close()
-        anchor = self._wal_anchor_conn
-        self._wal_anchor_conn = None
-        if anchor is not None:
-            try:
-                anchor.close()
-            except Exception:  # noqa: BLE001 -- best-effort shutdown cleanup
-                pass
+        try:
+            self.middleware.close()
+            self.anon_rejections.close()
+            self.audit_logger.close()
+        finally:
+            anchor = self._wal_anchor_conn
+            self._wal_anchor_conn = None
+            if anchor is not None:
+                try:
+                    anchor.close()
+                except Exception:  # noqa: BLE001 -- best-effort shutdown cleanup
+                    pass
 
     def __del__(self) -> None:
         anchor = getattr(self, "_wal_anchor_conn", None)
@@ -4995,8 +5004,12 @@ class AuthenticatedBusInstance:
                 if p.allowed_threads is not None:
                     if not p.allowed_threads:
                         return {"ok": True, "count": 0, "entries": []}
-                    allowed_threads_filter = tuple(sorted(p.allowed_threads))
-                    q.append("AND thread IN (SELECT t FROM temp._allowed_threads)")
+                    if thread:
+                        if thread not in p.allowed_threads:
+                            return {"ok": True, "count": 0, "entries": []}
+                    else:
+                        allowed_threads_filter = tuple(sorted(p.allowed_threads))
+                        q.append("AND thread IN (SELECT t FROM temp._allowed_threads)")
                 if not is_operator and not is_reviewer:
                     own_clauses = [
                         "from_agent=?",

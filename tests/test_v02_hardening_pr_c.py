@@ -1027,6 +1027,11 @@ def test_read_inbox_mcp_text_block_stays_within_budget(tmp_path: Path) -> None:
                     assert len(text1.encode("utf-8")) <= 1000, (
                         f"1-msg MCP text block exceeded 1000 bytes: {len(text1.encode('utf-8'))}"
                     )
+                    parsed1 = json.loads(text1)
+                    assert parsed1["ok"] is True
+                    assert parsed1["truncated"] is True
+                    assert len(parsed1["messages"]) == 1
+                    assert parsed1["messages"][0]["body_truncated"] is True
 
             async with inst2.lifespan():
                 async with httpx.AsyncClient(
@@ -1044,6 +1049,16 @@ def test_read_inbox_mcp_text_block_stays_within_budget(tmp_path: Path) -> None:
                     assert len(text2.encode("utf-8")) <= 4000, (
                         f"40-msg MCP text block exceeded 4000 bytes: {len(text2.encode('utf-8'))}"
                     )
+                    parsed2 = json.loads(text2)
+                    assert parsed2["ok"] is True
+                    assert parsed2["truncated"] is True
+                    assert len(parsed2["messages"]) > 1
+                    assert len(parsed2["messages"]) < 40
+                    # Newest-first prefix preserved in exact order
+                    expected_subjects = [
+                        f"msg-{39 - idx}" for idx in range(len(parsed2["messages"]))
+                    ]
+                    assert [m["subject"] for m in parsed2["messages"]] == expected_subjects
 
         asyncio.run(_run())
     finally:
@@ -1377,3 +1392,179 @@ def test_issue32_windows_db_and_sidecars_protected_before_first_sqlite_connect(
         assert len(checked_calls) >= 1
     finally:
         inst2.close()
+
+
+def test_defensive_revocation_principal_kind_change_and_false_normalization(
+    tmp_path: Path,
+) -> None:
+    """T2 #5a (4893541673) & #5b (4893541664): principal_kind drift revokes; unchanged falsy defaults stay active."""
+    key_dir = _private_dir(tmp_path, "keys_pk_false")
+    reg_path = key_dir / "auth_keys.json"
+
+    tok_svc_chg, rec_svc_chg, _ = auth_server.mint_token(
+        seat="svc-narrow",
+        scope="service",
+        principal_kind="service",
+        client_class="service",
+        machine="fleet-primary",
+        allowed_tools=("send_message", "whoami"),
+    )
+    tok_svc_keep, rec_svc_keep, _ = auth_server.mint_token(
+        seat="svc-keep",
+        scope="service",
+        principal_kind="service",
+        client_class="service",
+        machine="fleet-primary",
+        allowed_tools=("send_message", "whoami"),
+    )
+    tok_falsy_keep, rec_falsy_keep, _ = auth_server.mint_token(seat="seat-falsy")
+    # Accepted by _parse_entries as empty frozensets
+    rec_falsy_keep["roles"] = False
+    rec_falsy_keep["allowed_channels"] = False
+    rec_falsy_keep["allowed_recipients"] = False
+
+    tok_bad_role, rec_bad_role, _ = auth_server.mint_token(seat="seat-bad-role")
+
+    auth_server.write_auth_keys_file(
+        reg_path, [rec_svc_chg, rec_svc_keep, rec_falsy_keep, rec_bad_role]
+    )
+
+    store = auth_server.AuthKeyStore(reg_path)
+    assert store.verify_bearer(f"Bearer {tok_svc_chg}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_svc_keep}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_falsy_keep}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_bad_role}")[1] == "ok"
+
+    # Reject reload:
+    # - svc-narrow changes principal_kind service -> seat while scope stays "service" (must revoke!)
+    # - svc-keep is unchanged (must stay active!)
+    # - seat-falsy keeps roles/allowed_channels/allowed_recipients = False (must stay active!)
+    # - seat-bad-role changes roles to True (malformed -> must revoke!)
+    narrowed_svc = dict(rec_svc_chg, principal_kind="seat")
+    malformed_role = dict(rec_bad_role, roles=True)
+    auth_server.write_auth_keys_file(
+        reg_path, [narrowed_svc, rec_svc_keep, rec_falsy_keep, malformed_role]
+    )
+    store._stamp = None
+    with pytest.raises(ValueError):
+        store.reload()
+
+    assert store.verify_bearer(f"Bearer {tok_svc_chg}")[1] == "revoked_token"
+    assert store.verify_bearer(f"Bearer {tok_bad_role}")[1] == "revoked_token"
+    assert store.verify_bearer(f"Bearer {tok_svc_keep}")[1] == "ok"
+    assert store.verify_bearer(f"Bearer {tok_falsy_keep}")[1] == "ok"
+
+
+def test_close_releases_wal_anchor_when_middleware_close_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CodeRabbit 4893541692: close() still closes _wal_anchor_conn if middleware.close() raises."""
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus_close_finally.db",
+        auth_keys_path=None,
+        log_dir=_private_dir(tmp_path, "logs_close_finally"),
+        mode="off",
+    )
+    closed_anchor = False
+
+    class _FakeAnchor:
+        def close(self) -> None:
+            nonlocal closed_anchor
+            closed_anchor = True
+
+    real_anchor = inst._wal_anchor_conn
+    inst._wal_anchor_conn = _FakeAnchor()  # type: ignore[assignment]
+
+    def _boom() -> None:
+        raise RuntimeError("alarm flush failed")
+
+    monkeypatch.setattr(inst.middleware, "close", _boom)
+    try:
+        with pytest.raises(RuntimeError, match="alarm flush failed"):
+            inst.close()
+        assert closed_anchor is True
+        assert inst._wal_anchor_conn is None
+    finally:
+        if real_anchor is not None:
+            real_anchor.close()
+
+
+def test_read_changelog_single_thread_fast_path(tmp_path: Path) -> None:
+    """CodeRabbit 4893541707: single requested thread checks allowed_threads directly without temp table."""
+    db = tmp_path / "bus_cl_fast.db"
+    key_dir = _private_dir(tmp_path, "keys_cl_fast")
+    reg_path = key_dir / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    tok_rev, rec_rev, _ = auth_server.mint_token(
+        seat="seat-rev",
+        roles=("reviewer",),
+        allowed_threads=("t-allow-1", "t-allow-2"),
+    )
+    auth_server.write_auth_keys_file(reg_path, [rec_a, rec_rev])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=reg_path,
+        log_dir=_private_dir(tmp_path, "logs_cl_fast"),
+        mode="enforce",
+        port=18795,
+    )
+    try:
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst.asgi_app),
+                    base_url="http://127.0.0.1:18795",
+                ) as client:
+                    for th in ("t-allow-1", "t-secret"):
+                        s = await _call_tool(
+                            client,
+                            token=tok_a,
+                            name="send_message",
+                            arguments={
+                                "from_agent": "seat-a",
+                                "to_agent": "seat-a",
+                                "subject": th,
+                                "body": "done",
+                                "thread": th,
+                            },
+                            host="127.0.0.1:18795",
+                        )
+                        assert s["ok"]
+                        c = await _call_tool(
+                            client,
+                            token=tok_a,
+                            name="complete_message",
+                            arguments={
+                                "agent": "seat-a",
+                                "message_id": s["message_id"],
+                                "result": "ok",
+                            },
+                            host="127.0.0.1:18795",
+                        )
+                        assert c["ok"]
+
+                    denied = await _call_tool(
+                        client,
+                        token=tok_rev,
+                        name="read_changelog",
+                        arguments={"thread": "t-secret"},
+                        host="127.0.0.1:18795",
+                    )
+                    assert denied["ok"] is True
+                    assert denied["entries"] == []
+
+                    allowed = await _call_tool(
+                        client,
+                        token=tok_rev,
+                        name="read_changelog",
+                        arguments={"thread": "t-allow-1"},
+                        host="127.0.0.1:18795",
+                    )
+                    assert allowed["ok"] is True
+                    assert [e["thread"] for e in allowed["entries"]] == ["t-allow-1"]
+
+        asyncio.run(_run())
+    finally:
+        inst.close()
