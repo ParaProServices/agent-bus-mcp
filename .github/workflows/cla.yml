@@ -26,20 +26,20 @@ permissions:
   contents: write
   pull-requests: write
 
-# One group for the whole repository, not one per pull request. Each signature is a
-# read-modify-write of signatures/cla.json, and the action writes it with the file SHA it read
-# and no retry. When two signatures on different pull requests overlapped, the second write
-# failed on the stale SHA and that signature was not stored until someone commented recheck.
-# queue: max keeps every waiting run (up to 100) instead of replacing the pending one, and
-# runs them in order.
-concurrency:
-  group: cla-signatures
-  cancel-in-progress: false
-  queue: max
-
 jobs:
   cla:
     runs-on: ubuntu-latest
+    # One group for the whole repository, not one per pull request. Each signature is a
+    # read-modify-write of signatures/cla.json, and the action writes it with the file SHA it read
+    # and no retry. When two signatures on different pull requests overlapped, the second write
+    # failed on the stale SHA and that signature was not stored until someone commented recheck.
+    # queue: max keeps every waiting run (up to 100) instead of replacing the pending one, and
+    # runs them in order. The group is set on the job, not the workflow: a workflow-level group
+    # would also queue every unrelated issue comment, whose run is skipped only after it enters.
+    concurrency:
+      group: cla-signatures
+      cancel-in-progress: false
+      queue: max
     if: >-
       github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request &&
