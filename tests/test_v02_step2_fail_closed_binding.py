@@ -1431,7 +1431,29 @@ def test_b5_server_config_is_sole_env_read_point_for_instance_build(
     finally:
         inst.close()
 
-    # Direct AuthenticatedBusInstance construction with mode=None also ignores env
+    # Direct AuthenticatedBusInstance construction refuses silently ignoring security env vars
+    with pytest.raises(ValueError, match="AGENT_BUS_AUTH_MODE"):
+        auth_server.AuthenticatedBusInstance(
+            db_path=tmp_path / "direct_b5.db",
+            auth_keys_path=tmp_path / "absent_direct.json",
+            allow_missing_keys=True,
+            mode=None,
+            port=18834,
+        )
+    with pytest.raises(ValueError, match="AGENT_BUS_INSECURE_OVERRIDE_UNTIL"):
+        auth_server.AuthenticatedBusInstance(
+            db_path=tmp_path / "direct_b5.db",
+            auth_keys_path=tmp_path / "absent_direct.json",
+            allow_missing_keys=True,
+            mode="off",
+            insecure_override_until=None,
+            port=18834,
+        )
+
+    # Once security mode/override env vars are unset, direct construction still ignores
+    # AGENT_BUS_BROADCAST_INBOXES / AGENT_BUS_READ_BYTE_BUDGET env mutations
+    monkeypatch.delenv("AGENT_BUS_AUTH_MODE", raising=False)
+    monkeypatch.delenv("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", raising=False)
     inst_direct = auth_server.AuthenticatedBusInstance(
         db_path=tmp_path / "direct_b5.db",
         auth_keys_path=tmp_path / "absent_direct.json",

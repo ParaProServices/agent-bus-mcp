@@ -25,6 +25,10 @@ _DURATION_RE = re.compile(r"^(\d+)([smhd])$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
+# Portable upper bound across 64-bit POSIX and Windows UCRT (2999-12-31T23:59:59Z).
+_MAX_UNIX_TIMESTAMP = 32503679999.0
+
+
 def parse_expires_in(spec: str) -> float:
     """Parse a positive duration like ``30d``, ``24h``, ``90m``, or ``3600s``."""
     match = _DURATION_RE.fullmatch(spec.strip().lower())
@@ -32,11 +36,16 @@ def parse_expires_in(spec: str) -> float:
         raise ValueError(
             "duration must match <positive-int>[s|m|h|d] (for example 30d, 24h, 90m)"
         )
-    amount = int(match.group(1))
-    unit = match.group(2)
-    if amount <= 0:
+    amount_str, unit = match.group(1), match.group(2)
+    significant = amount_str.lstrip("0")
+    if not significant:
         raise ValueError("duration must be positive")
-    return float(amount * _DURATION_UNITS[unit])
+    if len(significant) > 18:
+        raise ValueError("duration exceeds maximum supported range")
+    total_seconds = int(significant) * _DURATION_UNITS[unit]
+    if total_seconds > int(_MAX_UNIX_TIMESTAMP):
+        raise ValueError("duration exceeds maximum supported range")
+    return float(total_seconds)
 
 
 def _resolve_expires_at(
@@ -48,12 +57,21 @@ def _resolve_expires_at(
 ) -> float | None:
     if expires_at is not None and expires_in is not None:
         raise ValueError("specify at most one of --expires-at or --expires-in")
+    resolved: float | None = None
     if expires_in is not None:
-        return now + parse_expires_in(expires_in)
-    if expires_at is not None:
-        if not math.isfinite(expires_at) or expires_at <= now:
-            raise ValueError("expiration must be a finite future Unix timestamp")
-        return float(expires_at)
+        resolved = now + parse_expires_in(expires_in)
+    elif expires_at is not None:
+        resolved = float(expires_at)
+    if resolved is not None:
+        if (
+            not math.isfinite(resolved)
+            or resolved <= now
+            or resolved > _MAX_UNIX_TIMESTAMP
+        ):
+            raise ValueError(
+                "expiration must be a finite future Unix timestamp on or before 2999-12-31T23:59:59Z"
+            )
+        return resolved
     if required:
         raise ValueError("expiration (--expires-at or --expires-in) is required")
     return None
@@ -284,10 +302,11 @@ def _write_credential_bundle(
         output.mkdir(mode=0o700)
     else:
         output.mkdir()
-        auth_client.protect_windows_path(output, is_dir=True)
     token_path = output / token_filename
     sidecar_path = output / sidecar_filename
     try:
+        if os.name == "nt":
+            auth_client.protect_windows_path(output, is_dir=True)
         _write_private_file(token_path, token + "\n")
         _write_private_file(sidecar_path, json.dumps(sidecar, indent=2) + "\n")
         server.sync_auth_directory(output)
@@ -594,9 +613,15 @@ def _revoke(
 def _format_ts(ts: float | None) -> str | None:
     if ts is None:
         return None
-    return datetime.datetime.fromtimestamp(
-        float(ts), tz=datetime.timezone.utc
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        val = float(ts)
+        if not math.isfinite(val):
+            return "<out-of-range>"
+        return datetime.datetime.fromtimestamp(
+            val, tz=datetime.timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError, TypeError):
+        return "<out-of-range>"
 
 
 def _list_records(records: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
@@ -743,7 +768,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, auth_client.BusAuthConfigError) as exc:
         # Registry parsing or OS errors may include filesystem paths or record data;
         # emit only the exception class name to stderr.
         print(f"Bus key administration failed ({type(exc).__name__}).", file=sys.stderr)
