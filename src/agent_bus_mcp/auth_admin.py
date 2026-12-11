@@ -362,8 +362,15 @@ def _validate_and_mint(
         for ch in allowed_channels:
             if not server.CHANNEL_NAME_RE.fullmatch(ch):
                 raise ValueError(f"invalid channel name: {ch!r}")
+        broadcasts = server._broadcast_inboxes_from_env()
         for rec in allowed_recipients:
-            if not server.SEAT_NAME_RE.fullmatch(rec) or server._is_forever_reserved(rec):
+            if (
+                not server.SEAT_NAME_RE.fullmatch(rec)
+                or rec == seat
+                or rec.startswith("channel:")
+                or rec in broadcasts
+                or server._is_forever_reserved(rec)
+            ):
                 raise ValueError(f"invalid recipient name: {rec!r}")
         if allowed_tools is not None:
             tools_set = frozenset(allowed_tools)
@@ -410,6 +417,9 @@ def _validate_and_mint(
             )
         if "reviewer" in roles and not allowed_threads:
             raise ValueError("reviewer role requires at least one --allow-thread")
+        for ch in allowed_channels:
+            if not server.CHANNEL_NAME_RE.fullmatch(ch):
+                raise ValueError(f"invalid channel name: {ch!r}")
         if allowed_tools is not None:
             tools_set = frozenset(allowed_tools)
             if not tools_set or not tools_set <= server.BUS_SCOPE_TOOLS:
