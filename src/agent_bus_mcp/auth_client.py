@@ -943,25 +943,44 @@ def _default_token_path(
 def _check_path_segment_consistency(
     token_path: Path, *, resolved_seat: str, principal_kind: str
 ) -> None:
-    """Derived consistency check (NG-2): check seats/<x>/<file> or services/<x>/<file> at the layout boundary."""
+    """Derived consistency check (NG-2): enforce bucket/seat consistency at the layout boundary and reject nested cross-seat paths."""
     parts = list(token_path.parts)
     if len(parts) < 3:
         return
-    path_bucket = parts[-3].lower()
-    if path_bucket not in ("seats", "services"):
-        return
     bucket = "services" if principal_kind == "service" else "seats"
-    path_seat = parts[-2]
-    if path_bucket != bucket:
-        raise BusAuthConfigError(
-            "token_path_mismatch",
-            f"token path bucket {path_bucket!r} disagrees with principal_kind {principal_kind!r}",
-        )
-    if path_seat != resolved_seat:
-        raise BusAuthConfigError(
-            "token_path_mismatch",
-            f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
-        )
+    boundary_bucket = parts[-3].lower()
+    if boundary_bucket in ("seats", "services"):
+        path_seat = parts[-2]
+        if boundary_bucket != bucket:
+            raise BusAuthConfigError(
+                "token_path_mismatch",
+                f"token path bucket {boundary_bucket!r} disagrees with principal_kind {principal_kind!r}",
+            )
+        if path_seat != resolved_seat:
+            raise BusAuthConfigError(
+                "token_path_mismatch",
+                f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
+            )
+        return
+
+    # Not directly at a <bucket>/<seat>/<file> boundary: reject any token nested under a
+    # seats/<other>/... or services/<other>/... ancestor directory.
+    for idx in range(len(parts) - 4, -1, -1):
+        seg = parts[idx].lower()
+        if seg not in ("seats", "services"):
+            continue
+        path_seat = parts[idx + 1]
+        if seg != bucket:
+            raise BusAuthConfigError(
+                "token_path_mismatch",
+                f"token path bucket {seg!r} disagrees with principal_kind {principal_kind!r}",
+            )
+        if path_seat != resolved_seat:
+            raise BusAuthConfigError(
+                "token_path_mismatch",
+                f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
+            )
+        return
 
 
 def _expected_sidecar_role(expected_role: str) -> str:

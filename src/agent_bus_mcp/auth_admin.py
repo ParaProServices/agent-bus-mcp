@@ -25,6 +25,10 @@ _DURATION_RE = re.compile(r"^(\d+)([smhd])$")
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
+# Portable upper bound across 64-bit POSIX and Windows UCRT (2999-12-31T23:59:59Z).
+_MAX_UNIX_TIMESTAMP = 32503679999.0
+
+
 def parse_expires_in(spec: str) -> float:
     """Parse a positive duration like ``30d``, ``24h``, ``90m``, or ``3600s``."""
     match = _DURATION_RE.fullmatch(spec.strip().lower())
@@ -32,15 +36,16 @@ def parse_expires_in(spec: str) -> float:
         raise ValueError(
             "duration must match <positive-int>[s|m|h|d] (for example 30d, 24h, 90m)"
         )
-    amount = int(match.group(1))
-    unit = match.group(2)
-    if amount <= 0:
+    amount_str, unit = match.group(1), match.group(2)
+    significant = amount_str.lstrip("0")
+    if not significant:
         raise ValueError("duration must be positive")
-    return float(amount * _DURATION_UNITS[unit])
-
-
-# Portable upper bound across 64-bit POSIX and Windows UCRT (2999-12-31T23:59:59Z).
-_MAX_UNIX_TIMESTAMP = 32503679999.0
+    if len(significant) > 18:
+        raise ValueError("duration exceeds maximum supported range")
+    total_seconds = int(significant) * _DURATION_UNITS[unit]
+    if total_seconds > int(_MAX_UNIX_TIMESTAMP):
+        raise ValueError("duration exceeds maximum supported range")
+    return float(total_seconds)
 
 
 def _resolve_expires_at(

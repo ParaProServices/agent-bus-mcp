@@ -102,6 +102,23 @@ def test_m4_path_segment_consistency_layout_boundary(tmp_path: Path) -> None:
         )
     assert exc_bucket.value.code == "token_path_mismatch"
 
+    # 5. Nested paths inside another seat's directory are rejected
+    nested_same_tail = (
+        tmp_path / "auth-root" / "seats" / "seat-beta" / "seat-alpha" / "seat.token"
+    )
+    with pytest.raises(auth_client.BusAuthConfigError) as exc_nested1:
+        auth_client._check_path_segment_consistency(
+            nested_same_tail, resolved_seat="seat-alpha", principal_kind="seat"
+        )
+    assert exc_nested1.value.code == "token_path_mismatch"
+
+    nested_sub = tmp_path / "auth-root" / "seats" / "seat-beta" / "sub" / "seat.token"
+    with pytest.raises(auth_client.BusAuthConfigError) as exc_nested2:
+        auth_client._check_path_segment_consistency(
+            nested_sub, resolved_seat="seat-alpha", principal_kind="seat"
+        )
+    assert exc_nested2.value.code == "token_path_mismatch"
+
 
 # ---------------------------------------------------------------------------
 # M5: ReloadableAuthSession reloads cached legacy (token_path=None) sessions
@@ -246,7 +263,7 @@ def test_i6_admin_rejects_out_of_range_expiry_and_list_tolerates_legacy_overflow
     assert rc1 == 1
     assert not out1.exists()
 
-    # 2. Reject --expires-in that overflows _MAX_UNIX_TIMESTAMP
+    # 2. Reject --expires-in that overflows _MAX_UNIX_TIMESTAMP (including 400-digit int -> float overflow)
     out2 = out_parent / "bad-exp-in"
     rc2 = auth_admin.main(
         [
@@ -263,6 +280,41 @@ def test_i6_admin_rejects_out_of_range_expiry_and_list_tolerates_legacy_overflow
     )
     assert rc2 == 1
     assert not out2.exists()
+
+    out2b = out_parent / "bad-exp-in-400digits"
+    rc2b = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "seat-a",
+            "--expires-in",
+            "1" + "0" * 400 + "d",
+            "--output-dir",
+            str(out2b),
+        ]
+    )
+    assert rc2b == 1
+    assert not out2b.exists()
+
+    # rotate --overlap shares parse_expires_in and must also return 1 without OverflowError
+    out2c = out_parent / "bad-overlap-400digits"
+    rc2c = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "rotate",
+            "--seat",
+            "seat-a",
+            "--overlap",
+            "1" + "0" * 400 + "s",
+            "--output-dir",
+            str(out2c),
+        ]
+    )
+    assert rc2c == 1
+    assert not out2c.exists()
 
     # 3. Pre-existing registry entry with expires_at=1e20 must not crash `list` or `list --json`
     _tok, rec, _ = auth_server.mint_token(seat="seat-legacy")
