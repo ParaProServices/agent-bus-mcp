@@ -39,6 +39,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import unicodedata
@@ -51,7 +52,12 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Tool as MCPTool
-from pydantic import StrictBool, StrictInt
+from pydantic import StrictBool, StrictFloat, StrictInt
+
+try:
+    import pydantic_core as _pydantic_core
+except ImportError:  # pragma: no cover -- FastMCP depends on pydantic_core
+    _pydantic_core = None
 
 from agent_bus_mcp import auth_client
 from agent_bus_mcp._credentials import credential_shape
@@ -60,7 +66,24 @@ _LOGGER = logging.getLogger("bus_auth_server")
 
 VALID_AUTH_MODES = frozenset({"off", "shadow", "enforce"})
 VALID_SCOPES = frozenset({"bus", "facade", "service"})
+VALID_ROLES = frozenset({"reviewer", "operator", "admin"})
 VALID_TUNNEL_MODES = frozenset({"cloudflare", "ngrok", "tailscale"})
+
+
+def _is_valid_utf8_str(value: str) -> bool:
+    """Return True if *value* encodes cleanly as UTF-8 (rejects lone surrogates)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _mcp_json_bytes(obj: Any) -> bytes:
+    """Serialize *obj* identically to FastMCP's text-content JSON block (indent=2)."""
+    if _pydantic_core is not None:
+        return _pydantic_core.to_json(obj, fallback=str, indent=2)
+    return json.dumps(obj, indent=2, ensure_ascii=False, default=str).encode("utf-8")
 PROXY_FORWARDING_HEADERS = frozenset(
     {
         "forwarded",
@@ -305,11 +328,12 @@ def resolve_effective_auth_mode(
     *,
     explicit_mode: str | None,
     has_active_keys: bool,
+    has_key_history: bool = False,
     is_exposed: bool = False,
     insecure_override_until: str | None = None,
     now: float | None = None,
 ) -> tuple[str, float | None]:
-    """Resolve effective auth mode with fail-closed auto-enforce when active keys exist.
+    """Resolve effective auth mode with fail-closed auto-enforce when keys exist.
 
     Returns ``(effective_mode, override_deadline_ts_or_none)``.
     """
@@ -346,6 +370,19 @@ def resolve_effective_auth_mode(
                 "use 'enforce' (default) or supply --allow-insecure-override-until <ISO-UTC> (max 24h)"
             )
         return cleaned, override_ts
+
+    if has_key_history:
+        if cleaned == "enforce":
+            return "enforce", None
+        target_mode = cleaned or "off"
+        override_ts = parse_insecure_override_until(insecure_override_until, now=now)
+        if override_ts is None:
+            raise ValueError(
+                f"refusing unkeyed startup in auth mode {target_mode!r}: auth_keys.json has key "
+                "history but no active keys; mint/rotate an active key or supply "
+                "--allow-insecure-override-until <ISO-UTC> (max 24h)"
+            )
+        return target_mode, override_ts
 
     if not cleaned:
         return "off", None
@@ -480,6 +517,23 @@ def mint_token(
             f"invalid scope {resolved_scope!r}; expected one of {sorted(VALID_SCOPES)}"
         )
 
+    roles_list = list(roles)
+    if not all(isinstance(r, str) and r in VALID_ROLES for r in roles_list):
+        raise ValueError(
+            f"invalid roles {roles_list!r}; expected subset of {sorted(VALID_ROLES)}"
+        )
+    if allowed_threads is not None:
+        threads_list = list(allowed_threads)
+        if not all(
+            isinstance(t, str) and t.strip() and _is_valid_utf8_str(t)
+            for t in threads_list
+        ):
+            raise ValueError(
+                "allowed_threads must contain non-empty valid UTF-8 strings"
+            )
+    else:
+        threads_list = None
+
     if resolved_scope == "service":
         resolved_kind = "service" if principal_kind is None else principal_kind
         resolved_class = "service" if client_class is None else client_class
@@ -520,10 +574,10 @@ def mint_token(
         "principal_kind": resolved_kind,
         "client_class": resolved_class,
         "machine": resolved_machine,
-        "roles": sorted(set(roles)),
+        "roles": sorted(set(roles_list)),
         "allowed_tools": tools,
         "allowed_threads": (
-            sorted(set(allowed_threads)) if allowed_threads is not None else None
+            sorted(set(threads_list)) if threads_list is not None else None
         ),
         "allowed_channels": sorted(set(allowed_channels or ())),
         "allowed_recipients": sorted(set(allowed_recipients or ())),
@@ -836,7 +890,119 @@ class AuthKeyStore:
 
             new_revoked = p.revoked_at
             new_expires = p.expires_at
+            broadcast_set = (
+                self._broadcast_inboxes
+                if self._broadcast_inboxes is not None
+                else _broadcast_inboxes_from_env()
+            )
             for item in matching:
+                raw_secret = item.get("secret_sha256")
+                if (
+                    not isinstance(raw_secret, str)
+                    or not SHA256_HEX_RE.fullmatch(raw_secret.lower())
+                    or not hmac.compare_digest(
+                        raw_secret.lower().encode("ascii"),
+                        rec.secret_sha256.lower().encode("ascii"),
+                    )
+                ):
+                    new_revoked = (
+                        now if new_revoked is None else min(new_revoked, now)
+                    )
+                # Tighten-only: any change to authorization/scope fields on a known key_id
+                # in a rejected registry revokes the key so narrowed authority never fails open.
+                # Field normalization mirrors _parse_entries() so unchanged accepted values
+                # (such as falsy empty defaults) never cause spurious revocation.
+                raw_seat = item.get("seat")
+                eff_pk = str(item.get("principal_kind", "seat"))
+                eff_client_class = str(item.get("client_class", "interactive"))
+                raw_scope = item.get("scope")
+                if raw_scope is None:
+                    if eff_pk == "service":
+                        eff_scope: str = "service"
+                    elif eff_pk == "facade":
+                        eff_scope = "facade"
+                    else:
+                        eff_scope = "bus"
+                else:
+                    eff_scope = str(raw_scope)
+                if "machine" in item:
+                    eff_machine: str = str(item["machine"])
+                elif eff_scope == "facade":
+                    eff_machine = "external"
+                elif broadcast_set:
+                    eff_machine = sorted(broadcast_set)[0]
+                else:
+                    eff_machine = ""
+
+                raw_roles = item.get("roles") or []
+                cand_roles: frozenset[str] | None
+                if (
+                    isinstance(raw_roles, list)
+                    and all(isinstance(r, str) for r in raw_roles)
+                    and not (set(raw_roles) - VALID_ROLES)
+                ):
+                    cand_roles = frozenset(raw_roles)
+                else:
+                    cand_roles = None
+
+                raw_tools = item.get("allowed_tools")
+                cand_tools = (
+                    frozenset(raw_tools)
+                    if isinstance(raw_tools, list)
+                    and raw_tools
+                    and all(isinstance(t, str) for t in raw_tools)
+                    else None
+                )
+
+                raw_threads = item.get("allowed_threads")
+                threads_malformed = False
+                if raw_threads is None:
+                    cand_threads: frozenset[str] | None = None
+                elif isinstance(raw_threads, list) and all(
+                    isinstance(t, str) and t.strip() and _is_valid_utf8_str(t)
+                    for t in raw_threads
+                ):
+                    cand_threads = frozenset(raw_threads)
+                else:
+                    cand_threads = None
+                    threads_malformed = True
+
+                raw_channels = item.get("allowed_channels") or []
+                cand_channels: frozenset[str] | None
+                if isinstance(raw_channels, list) and all(
+                    isinstance(ch, str) and CHANNEL_NAME_RE.fullmatch(ch)
+                    for ch in raw_channels
+                ):
+                    cand_channels = frozenset(raw_channels)
+                else:
+                    cand_channels = None
+
+                raw_recipients = item.get("allowed_recipients") or []
+                cand_recipients: frozenset[str] | None
+                if isinstance(raw_recipients, list) and all(
+                    isinstance(rc, str) and SEAT_NAME_RE.fullmatch(rc)
+                    for rc in raw_recipients
+                ):
+                    cand_recipients = frozenset(raw_recipients)
+                else:
+                    cand_recipients = None
+
+                if (
+                    raw_seat != p.seat
+                    or eff_pk != p.principal_kind
+                    or eff_client_class != p.client_class
+                    or eff_scope != p.scope
+                    or eff_machine != p.machine
+                    or cand_roles != p.roles
+                    or cand_tools != p.allowed_tools
+                    or threads_malformed
+                    or cand_threads != p.allowed_threads
+                    or cand_channels != p.allowed_channels
+                    or cand_recipients != p.allowed_recipients
+                ):
+                    new_revoked = (
+                        now if new_revoked is None else min(new_revoked, now)
+                    )
                 raw_rev = item.get("revoked_at")
                 if raw_rev is not None:
                     if isinstance(raw_rev, bool):
@@ -854,17 +1020,21 @@ class AuthKeyStore:
                         else min(new_revoked, cand_rev)
                     )
                 raw_exp = item.get("expires_at")
-                if raw_exp is not None and not isinstance(raw_exp, bool):
-                    try:
-                        cand_exp = float(raw_exp)
-                    except (TypeError, ValueError, OverflowError):
-                        cand_exp = None
-                    if cand_exp is not None and math.isfinite(cand_exp):
-                        new_expires = (
-                            cand_exp
-                            if new_expires is None
-                            else min(new_expires, cand_exp)
-                        )
+                if raw_exp is not None:
+                    if isinstance(raw_exp, bool):
+                        cand_exp = now
+                    else:
+                        try:
+                            cand_exp = float(raw_exp)
+                        except (TypeError, ValueError, OverflowError):
+                            cand_exp = now
+                        if not math.isfinite(cand_exp):
+                            cand_exp = now
+                    new_expires = (
+                        cand_exp
+                        if new_expires is None
+                        else min(new_expires, cand_exp)
+                    )
             if new_revoked != p.revoked_at or new_expires != p.expires_at:
                 was_active = self._is_active(rec, now)
                 updated = _KeyRecord(
@@ -969,6 +1139,12 @@ class AuthKeyStore:
                 isinstance(r, str) for r in raw_roles
             ):
                 raise ValueError(f"roles must be a list of strings for key_id={kid!r}")
+            unknown_roles = sorted(set(raw_roles) - VALID_ROLES)
+            if unknown_roles:
+                raise ValueError(
+                    f"unknown role(s) {unknown_roles!r} for key_id={kid!r}; "
+                    f"expected subset of {sorted(VALID_ROLES)}"
+                )
             roles = frozenset(raw_roles)
 
             tools = item.get("allowed_tools")
@@ -985,10 +1161,11 @@ class AuthKeyStore:
             raw_threads = item.get("allowed_threads")
             if raw_threads is not None:
                 if not isinstance(raw_threads, list) or not all(
-                    isinstance(t, str) and t.strip() for t in raw_threads
+                    isinstance(t, str) and t.strip() and _is_valid_utf8_str(t)
+                    for t in raw_threads
                 ):
                     raise ValueError(
-                        f"allowed_threads must be a list of non-empty strings for key_id={kid!r}"
+                        f"allowed_threads must be a list of non-empty valid UTF-8 strings for key_id={kid!r}"
                     )
                 allowed_threads: frozenset[str] | None = frozenset(raw_threads)
             else:
@@ -1190,6 +1367,11 @@ class AuthKeyStore:
 
     def has_active_keys(self, now: float | None = None) -> bool:
         return self.active_key_count(now=now) > 0
+
+    def has_key_history(self) -> bool:
+        """True if the registry exists and holds at least one key record (active, revoked, or expired)."""
+        self.maybe_reload()
+        return bool(self._records)
 
     def reserved_service_seats(self) -> frozenset[str]:
         self.maybe_reload()
@@ -1854,6 +2036,7 @@ class BusAuthMiddleware:
             (b"content-type", b"application/json"),
             (b"content-length", str(len(body)).encode("ascii")),
             (b"cache-control", b"no-store"),
+            (b"x-content-type-options", b"nosniff"),
             *extra_headers,
         ]
         await send(
@@ -2194,6 +2377,7 @@ class AuthenticatedBusInstance:
         resolved_mode, override_deadline = resolve_effective_auth_mode(
             explicit_mode=explicit_mode,
             has_active_keys=self.key_store.has_active_keys(),
+            has_key_history=self.key_store.has_key_history(),
             is_exposed=self.is_exposed_instance,
             insecure_override_until=override_raw,
             now=now_wall,
@@ -2207,6 +2391,7 @@ class AuthenticatedBusInstance:
         )
         self._override_lock = threading.Lock()
         self._override_expired_alarmed = False
+        self._wal_anchor_conn: sqlite3.Connection | None = None
         self.enforce_seats = frozenset(s.strip() for s in enforce_seats if s.strip())
         self.tools: dict[str, Callable[..., Any]] = {}
         self.mcp = self._build_mcp()
@@ -2282,9 +2467,26 @@ class AuthenticatedBusInstance:
             yield
 
     def close(self) -> None:
-        self.middleware.close()
-        self.anon_rejections.close()
-        self.audit_logger.close()
+        try:
+            self.middleware.close()
+            self.anon_rejections.close()
+            self.audit_logger.close()
+        finally:
+            anchor = self._wal_anchor_conn
+            self._wal_anchor_conn = None
+            if anchor is not None:
+                try:
+                    anchor.close()
+                except Exception:  # noqa: BLE001 -- best-effort shutdown cleanup
+                    pass
+
+    def __del__(self) -> None:
+        anchor = getattr(self, "_wal_anchor_conn", None)
+        if anchor is not None:
+            try:
+                anchor.close()
+            except Exception:  # noqa: BLE001 -- best-effort GC cleanup
+                pass
 
     def _log_key_reload_failure(self, error_type: str) -> None:
         self.audit_logger.log_alarm(
@@ -2307,8 +2509,37 @@ class AuthenticatedBusInstance:
             }
         )
 
+    def _precreate_private_db_files(self) -> None:
+        """Atomically pre-create missing DB/WAL/SHM files with private permissions.
+
+        Eliminates the inherited-ACL window between SQLite creating ``bus.db``,
+        ``bus.db-wal``, or ``bus.db-shm`` and post-creation ACL tightening.
+        Existing files are never overwritten or truncated.
+        """
+        for p in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            if os.name == "nt":
+                auth_client.create_private_empty_file_windows(p)
+            else:
+                flags = (
+                    os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_WRONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                try:
+                    fd = os.open(str(p), flags, 0o600)
+                    os.close(fd)
+                except FileExistsError:
+                    pass
+
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
+        self._precreate_private_db_files()
+        self._protect_db_files()
         c = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
@@ -2321,10 +2552,22 @@ class AuthenticatedBusInstance:
                 c.execute("ROLLBACK")
             raise
         finally:
-            c.close()
+            try:
+                try:
+                    self._protect_db_files()
+                except Exception as exc:  # noqa: BLE001 -- never turn a committed write into an error
+                    try:
+                        sys.stderr.write(
+                            f"agent-bus-mcp: post-commit DB file protection failed "
+                            f"({type(exc).__name__})\n"
+                        )
+                    except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                        pass
+            finally:
+                c.close()
 
     def _protect_db_files(self) -> None:
-        """Reject symlinked DB/sidecar paths and restrict them to mode 0600 on POSIX."""
+        """Reject symlinked DB/sidecar paths and restrict them to private permissions."""
         for p in (
             self.db_path,
             Path(f"{self.db_path}-wal"),
@@ -2332,29 +2575,28 @@ class AuthenticatedBusInstance:
         ):
             try:
                 st = os.lstat(p)
-            except FileNotFoundError:
-                continue
             except OSError:
                 continue
             if stat.S_ISLNK(st.st_mode):
                 raise PermissionError(f"Refusing symlinked database file: {p}")
-            if os.name != "nt" and stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077):
-                os.chmod(p, 0o600)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(
+                    f"Refusing non-regular database file: {p}"
+                )
+            if os.name != "nt":
+                if stat.S_IMODE(st.st_mode) & 0o077:
+                    os.chmod(p, 0o600)
+            else:
+                try:
+                    auth_client._verify_windows_dacl(p)
+                except auth_client.BusAuthConfigError:
+                    auth_client.protect_windows_path(p, is_dir=False)
 
     def _init_db(self) -> None:
         _mkdir_private_ancestors(self.db_path.parent)
         self._protect_db_files()
-        if os.name != "nt":
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                fd = os.open(str(self.db_path), flags, 0o600)
-                os.close(fd)
-            except FileExistsError:
-                st = os.lstat(self.db_path)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise PermissionError(
-                        f"Refusing symlink or non-regular database file: {self.db_path}"
-                    ) from None
+        self._precreate_private_db_files()
+        self._protect_db_files()
         with self._conn() as c:
             c.execute("BEGIN")
             c.execute(
@@ -2510,6 +2752,23 @@ class AuthenticatedBusInstance:
                 "CREATE INDEX IF NOT EXISTS idx_auth_audit_result ON auth_audit(auth_result)"
             )
             c.execute("COMMIT")
+            if os.name == "nt" and self._wal_anchor_conn is None:
+                # Hold an idle WAL anchor connection for the instance lifetime on Windows so
+                # SQLite does not delete and recreate -wal/-shm sidecars with inherited
+                # parent-directory ACLs between requests.
+                anchor = sqlite3.connect(
+                    str(self.db_path),
+                    timeout=30,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                try:
+                    anchor.execute("PRAGMA journal_mode=WAL")
+                    anchor.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                except Exception:
+                    anchor.close()
+                    raise
+                self._wal_anchor_conn = anchor
             self._protect_db_files()
         self._protect_db_files()
 
@@ -2539,70 +2798,33 @@ class AuthenticatedBusInstance:
         digest = hashlib.sha256(claimed_agent.encode("utf-8")).hexdigest()[:12]
         return "<non-canonical>", digest
 
-    def record_audit(
+    def emit_audit_log(
         self,
+        log_row: dict[str, Any],
         *,
         ctx: AuthContext,
-        tool: str,
-        claimed_agent: str | None,
-        target_message_id: int | None,
-        auth_result: str,
         alarm: bool = False,
+        swallow_errors: bool = False,
     ) -> None:
-        now = time.time()
-        claimed_canon, claimed_sha = self._sanitize_claimed_agent(claimed_agent)
-        auth_principal = (
-            ctx.principal.principal_id if ctx.principal is not None else None
-        )
-        auth_kid = ctx.principal.key_id if ctx.principal is not None else None
-        client_inst = ctx.effective_client_instance_id
-        with self._conn() as c:
-            c.execute("BEGIN IMMEDIATE")
-            c.execute(
-                """
-                INSERT INTO auth_audit(
-                    created_at, correlation_id, auth_mode, tool, http_method, peer_ip,
-                    authenticated_principal, auth_key_id, client_instance_id,
-                    claimed_agent_canonical, claimed_agent_sha256_prefix,
-                    target_message_id, auth_result
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    now,
-                    ctx.correlation_id,
-                    ctx.auth_mode,
-                    tool,
-                    ctx.http_method,
-                    ctx.peer_ip,
-                    auth_principal,
-                    auth_kid,
-                    client_inst,
-                    claimed_canon,
-                    claimed_sha,
-                    target_message_id,
-                    auth_result,
-                ),
-            )
-            c.execute("COMMIT")
+        """Emit JSONL audit/alarm log rows and optional bus security alert.
 
-        log_row = {
-            "ts": now,
-            "correlation_id": ctx.correlation_id,
-            "auth_mode": ctx.auth_mode,
-            "tool": tool,
-            "http_method": ctx.http_method,
-            "peer_ip": ctx.peer_ip,
-            "authenticated_principal": auth_principal,
-            "auth_key_id": auth_kid,
-            "client_instance_id": client_inst,
-            "claimed_agent_canonical": claimed_canon,
-            "claimed_agent_sha256_prefix": claimed_sha,
-            "target_message_id": target_message_id,
-            "auth_result": auth_result,
-        }
-        self.audit_logger.log_request(log_row)
-        if alarm:
+        When ``swallow_errors=True`` (used by post-commit callers where the DB
+        mutation and ``auth_audit`` row have already committed atomically) and
+        ``alarm`` is False, logging faults are reported to stderr instead of
+        turning a committed write into an error. Rejection and ``alarm=True``
+        paths always propagate emission failures.
+        """
+        try:
+            self.audit_logger.log_request(log_row)
+            if not alarm:
+                return
             self.audit_logger.log_alarm(log_row)
+            now = float(log_row["ts"])
+            auth_result = str(log_row["auth_result"])
+            auth_principal = log_row.get("authenticated_principal")
+            auth_kid = log_row.get("auth_key_id")
+            claimed_canon = log_row.get("claimed_agent_canonical")
+            claimed_sha = log_row.get("claimed_agent_sha256_prefix")
             emit, repeat_count = self.audit_logger.should_emit_bus_alert(
                 auth_result=auth_result,
                 authenticated_principal=auth_principal,
@@ -2624,7 +2846,13 @@ class AuthenticatedBusInstance:
                 )
                 with self._conn() as c:
                     c.execute("BEGIN IMMEDIATE")
-                    for recip in tuple(r.strip() for r in os.environ.get("AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator").split(",") if r.strip()):
+                    for recip in tuple(
+                        r.strip()
+                        for r in os.environ.get(
+                            "AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator"
+                        ).split(",")
+                        if r.strip()
+                    ):
                         c.execute(
                             """
                             INSERT INTO messages(
@@ -2648,6 +2876,84 @@ class AuthenticatedBusInstance:
                             ),
                         )
                     c.execute("COMMIT")
+        except Exception as exc:  # noqa: BLE001 -- best-effort only for non-alarm post-commit logging
+            if not swallow_errors or alarm:
+                raise
+            try:
+                sys.stderr.write(
+                    f"agent-bus audit log emission failed ({type(exc).__name__})\n"
+                )
+            except Exception:  # noqa: BLE001 -- never fail a committed write on stderr error
+                pass
+
+    def record_audit(
+        self,
+        *,
+        ctx: AuthContext,
+        tool: str,
+        claimed_agent: str | None,
+        target_message_id: int | None,
+        auth_result: str,
+        alarm: bool = False,
+        conn: sqlite3.Connection | None = None,
+        emit_log: bool = True,
+    ) -> dict[str, Any]:
+        now = time.time()
+        claimed_canon, claimed_sha = self._sanitize_claimed_agent(claimed_agent)
+        auth_principal = (
+            ctx.principal.principal_id if ctx.principal is not None else None
+        )
+        auth_kid = ctx.principal.key_id if ctx.principal is not None else None
+        client_inst = ctx.effective_client_instance_id
+        insert_sql = """
+            INSERT INTO auth_audit(
+                created_at, correlation_id, auth_mode, tool, http_method, peer_ip,
+                authenticated_principal, auth_key_id, client_instance_id,
+                claimed_agent_canonical, claimed_agent_sha256_prefix,
+                target_message_id, auth_result
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """
+        insert_params = (
+            now,
+            ctx.correlation_id,
+            ctx.auth_mode,
+            tool,
+            ctx.http_method,
+            ctx.peer_ip,
+            auth_principal,
+            auth_kid,
+            client_inst,
+            claimed_canon,
+            claimed_sha,
+            target_message_id,
+            auth_result,
+        )
+        if conn is not None:
+            conn.execute(insert_sql, insert_params)
+        else:
+            with self._conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute(insert_sql, insert_params)
+                c.execute("COMMIT")
+
+        log_row = {
+            "ts": now,
+            "correlation_id": ctx.correlation_id,
+            "auth_mode": ctx.auth_mode,
+            "tool": tool,
+            "http_method": ctx.http_method,
+            "peer_ip": ctx.peer_ip,
+            "authenticated_principal": auth_principal,
+            "auth_key_id": auth_kid,
+            "client_instance_id": client_inst,
+            "claimed_agent_canonical": claimed_canon,
+            "claimed_agent_sha256_prefix": claimed_sha,
+            "target_message_id": target_message_id,
+            "auth_result": auth_result,
+        }
+        if emit_log:
+            self.emit_audit_log(log_row, ctx=ctx, alarm=alarm)
+        return log_row
 
     def _reserved_senders(self) -> frozenset[str]:
         return STATIC_RESERVED_SENDERS | self.key_store.reserved_service_seats()
@@ -3330,6 +3636,18 @@ class AuthenticatedBusInstance:
                         ),
                     )
                     mid = int(cur.lastrowid) if cur.lastrowid is not None else None
+                send_audit_row: dict[str, Any] | None = None
+                if conflict_id is None and p is not None and not already_audited:
+                    send_audit_row = inst.record_audit(
+                        ctx=ctx,
+                        tool="send_message",
+                        claimed_agent=eff_from,
+                        target_message_id=mid,
+                        auth_result="ok",
+                        alarm=False,
+                        conn=c,
+                        emit_log=False,
+                    )
                 c.execute("COMMIT")
 
             if conflict_id is not None:
@@ -3340,14 +3658,9 @@ class AuthenticatedBusInstance:
                     "existing_message_id": conflict_id,
                 }
 
-            if p is not None and not already_audited:
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="send_message",
-                    claimed_agent=eff_from,
-                    target_message_id=mid,
-                    auth_result="ok",
-                    alarm=False,
+            if send_audit_row is not None:
+                inst.emit_audit_log(
+                    send_audit_row, ctx=ctx, alarm=False, swallow_errors=True
                 )
 
             result: dict[str, Any] = {"ok": True, "message_id": mid, "to": to_agent}
@@ -3410,10 +3723,10 @@ class AuthenticatedBusInstance:
         def read_inbox(
             agent: str = "",
             unread_only: bool = True,
-            limit: int = 50,
+            limit: StrictInt = 50,
             headers_only: bool = False,
             thread: str = "",
-            since_id: int = 0,
+            since_id: StrictInt = 0,
             peek: StrictBool = False,
         ) -> dict[str, Any]:
             ctx = inst._current_ctx()
@@ -3433,6 +3746,19 @@ class AuthenticatedBusInstance:
             eff_reserved = inst._check_reserved_sender(ctx, eff, tool="read_inbox")
             if eff_reserved is not None:
                 return {**eff_reserved, "messages": []}
+
+            if not inst._strict_int(since_id) or not inst._strict_int(limit):
+                return {
+                    "ok": False,
+                    "error": "since_id and limit must be integers",
+                    "messages": [],
+                }
+            if since_id < 0 or since_id > _SQLITE_INT_MAX:
+                return {
+                    "ok": False,
+                    "error": f"since_id must be 0..{_SQLITE_INT_MAX}",
+                    "messages": [],
+                }
 
             if ctx.principal is not None and not already_audited:
                 inst.record_audit(
@@ -3477,40 +3803,233 @@ class AuthenticatedBusInstance:
                 msgs = all_msgs
                 truncated = False
             else:
+                def _mcp_json_len(obj: Any) -> int:
+                    return len(_mcp_json_bytes(obj))
+
+                def _indented_item_len(obj: Any) -> int:
+                    raw = _mcp_json_bytes(obj)
+                    return len(raw) + 4 * (raw.count(b"\n") + 1)
+
+                def _fit_str_prefix(
+                    text: str,
+                    measure_fn: Callable[[str], int],
+                    max_bytes: int,
+                ) -> str:
+                    if not text or measure_fn("") > max_bytes:
+                        return ""
+                    if measure_fn(text) <= max_bytes:
+                        return text
+                    lo, hi = 0, len(text)
+                    while lo < hi:
+                        mid_idx = (lo + hi + 1) // 2
+                        if measure_fn(text[:mid_idx]) <= max_bytes:
+                            lo = mid_idx
+                        else:
+                            hi = mid_idx - 1
+                    return text[:lo]
+
                 budget = inst.read_byte_budget
-                msgs = []
-                used_bytes = 0
-                truncated = False
-                for item in all_msgs:
-                    item_bytes = len(
-                        json.dumps(item, ensure_ascii=False).encode("utf-8")
-                    )
-                    if (used_bytes + item_bytes) > budget:
-                        if (
-                            not msgs
-                            and "body" in item
-                            and isinstance(item["body"], str)
-                        ):
-                            orig_body = item["body"]
-                            item["body_chars"] = len(orig_body)
-                            item["body_truncated"] = True
-                            overhead = len(
-                                json.dumps(
-                                    {**item, "body": ""}, ensure_ascii=False
-                                ).encode("utf-8")
-                            )
-                            avail = max(0, budget - overhead - 16)
-                            clipped = orig_body.encode("utf-8")[:avail].decode(
-                                "utf-8", errors="ignore"
-                            )
-                            item["body"] = clipped
-                            msgs.append(item)
-                            truncated = True
+                plain_env_bytes = _mcp_json_len(
+                    {
+                        "ok": True,
+                        "agent": eff,
+                        "count": len(all_msgs),
+                        "messages": [],
+                    }
+                )
+                running_plain = plain_env_bytes
+                fits_plain = running_plain <= budget
+                cached_item_bytes: list[int] = []
+                if fits_plain:
+                    for idx, item in enumerate(all_msgs):
+                        ib = _indented_item_len(item)
+                        cached_item_bytes.append(ib)
+                        running_plain += (4 + ib) if idx == 0 else (2 + ib)
+                        if running_plain > budget:
+                            fits_plain = False
                             break
-                        truncated = True
+
+                if fits_plain:
+                    msgs = all_msgs
+                    truncated = False
+                else:
+                    max_id_sample = max((int(m["id"]) for m in all_msgs), default=0)
+                    trunc_env_sample: dict[str, Any] = {
+                        "ok": True,
+                        "agent": eff,
+                        "count": len(all_msgs),
+                        "messages": [],
+                        "truncated": True,
+                        "truncated_reason": "byte_budget",
+                        "omitted": len(all_msgs),
+                        "omitted_count": len(all_msgs),
+                    }
+                    if since_id:
+                        trunc_env_sample["next_since_id"] = max_id_sample
+                    trunc_env_bytes = _mcp_json_len(trunc_env_sample)
+                    if trunc_env_bytes > budget:
+                        return {
+                            "ok": False,
+                            "error": "read_byte_budget_exceeded",
+                            "truncated": True,
+                            "count": 0,
+                            "omitted": len(all_msgs),
+                            "omitted_count": len(all_msgs),
+                            "messages": [],
+                        }
+
+                    msgs = []
+                    used_total = trunc_env_bytes
+                    truncated = True
+                    for idx, item in enumerate(all_msgs):
+                        item_bytes = (
+                            cached_item_bytes[idx]
+                            if idx < len(cached_item_bytes)
+                            else _indented_item_len(item)
+                        )
+                        delta = (4 + item_bytes) if not msgs else (2 + item_bytes)
+                        if (used_total + delta) <= budget:
+                            msgs.append(item)
+                            used_total += delta
+                            continue
+
+                        if not msgs:
+                            item_budget = max(0, budget - trunc_env_bytes - 4)
+                            orig_body = item.get("body")
+                            body_is_str = isinstance(orig_body, str)
+                            fitted: dict[str, Any] | None = None
+                            if body_is_str:
+                                cand = dict(item)
+                                cand["body_chars"] = len(orig_body)
+                                cand["body_truncated"] = True
+                                cand["body"] = ""
+                                if _indented_item_len(cand) <= item_budget:
+                                    cand["body"] = _fit_str_prefix(
+                                        orig_body,
+                                        lambda s, c=cand: _indented_item_len(
+                                            {**c, "body": s}
+                                        ),
+                                        item_budget,
+                                    )
+                                    fitted = cand
+                            if fitted is None:
+                                orig_subj = item.get("subject")
+                                subj_str = orig_subj if isinstance(orig_subj, str) else ""
+                                orig_thread = item.get("thread")
+                                orig_from = str(item["from_agent"])
+                                orig_to = str(item["to_agent"])
+                                stub: dict[str, Any] = {
+                                    "id": item["id"],
+                                    "ts": item["ts"],
+                                    "from_agent": orig_from,
+                                    "to_agent": orig_to,
+                                    "subject": "",
+                                    "thread": None if orig_thread is None else "",
+                                    "acked": item["acked"],
+                                    "done": item["done"],
+                                    "body": "",
+                                    "body_chars": len(orig_body) if body_is_str else 0,
+                                    "body_truncated": True,
+                                    "oversized": True,
+                                    "full_bytes": item_bytes,
+                                    "note": "use get_message for full content",
+                                }
+                                if _indented_item_len(stub) > item_budget:
+                                    stub["from_agent"] = ""
+                                    stub["from_agent_truncated"] = True
+                                    stub["from_agent"] = _fit_str_prefix(
+                                        orig_from,
+                                        lambda s, st=stub: _indented_item_len(
+                                            {**st, "from_agent": s}
+                                        ),
+                                        max(0, item_budget - 40),
+                                    )
+                                if _indented_item_len(stub) > item_budget:
+                                    stub["to_agent"] = ""
+                                    stub["to_agent_truncated"] = True
+                                    stub["to_agent"] = _fit_str_prefix(
+                                        orig_to,
+                                        lambda s, st=stub: _indented_item_len(
+                                            {**st, "to_agent": s}
+                                        ),
+                                        item_budget,
+                                    )
+                                if _indented_item_len(stub) <= item_budget:
+                                    if isinstance(orig_thread, str):
+                                        thread_budget = max(
+                                            0, item_budget - (36 if subj_str else 0)
+                                        )
+                                        if (
+                                            _indented_item_len({**stub, "thread": orig_thread})
+                                            <= thread_budget
+                                        ):
+                                            stub["thread"] = orig_thread
+                                        elif (
+                                            _indented_item_len(
+                                                {**stub, "thread_truncated": True, "thread": ""}
+                                            )
+                                            <= thread_budget
+                                        ):
+                                            stub["thread_truncated"] = True
+                                            stub["thread"] = _fit_str_prefix(
+                                                orig_thread,
+                                                lambda s, st=stub: _indented_item_len(
+                                                    {**st, "thread": s}
+                                                ),
+                                                thread_budget,
+                                            )
+                                    if subj_str:
+                                        if (
+                                            _indented_item_len({**stub, "subject": subj_str})
+                                            <= item_budget
+                                        ):
+                                            stub["subject"] = subj_str
+                                        elif (
+                                            _indented_item_len(
+                                                {**stub, "subject_truncated": True, "subject": ""}
+                                            )
+                                            <= item_budget
+                                        ):
+                                            stub["subject_truncated"] = True
+                                            stub["subject"] = _fit_str_prefix(
+                                                subj_str,
+                                                lambda s, st=stub: _indented_item_len(
+                                                    {**st, "subject": s}
+                                                ),
+                                                item_budget,
+                                            )
+                                if _indented_item_len(stub) > item_budget:
+                                    minimal_with_note: dict[str, Any] = {
+                                        "id": item["id"],
+                                        "body_truncated": True,
+                                        "oversized": True,
+                                        "full_bytes": item_bytes,
+                                        "note": "use get_message for full content",
+                                    }
+                                    if _indented_item_len(minimal_with_note) <= item_budget:
+                                        stub = minimal_with_note
+                                    else:
+                                        minimal_bare: dict[str, Any] = {
+                                            "id": item["id"],
+                                            "body_truncated": True,
+                                            "oversized": True,
+                                            "full_bytes": item_bytes,
+                                        }
+                                        if _indented_item_len(minimal_bare) <= item_budget:
+                                            stub = minimal_bare
+                                        else:
+                                            return {
+                                                "ok": False,
+                                                "error": "read_byte_budget_exceeded",
+                                                "truncated": True,
+                                                "count": 0,
+                                                "omitted": len(all_msgs),
+                                                "omitted_count": len(all_msgs),
+                                                "messages": [],
+                                            }
+                                fitted = stub
+                            msgs.append(fitted)
                         break
-                    msgs.append(item)
-                    used_bytes += item_bytes
 
             inst._touch(
                 ctx.principal.seat if ctx.principal is not None else eff,
@@ -3973,6 +4492,18 @@ class AuthenticatedBusInstance:
                             c.execute(
                                 "SELECT acked FROM messages WHERE id=?", (mid,)
                             ).fetchone()
+                    ack_audit_row: dict[str, Any] | None = None
+                    if outcome in ("ok", "already_acked"):
+                        ack_audit_row = inst.record_audit(
+                            ctx=ctx,
+                            tool="ack_message",
+                            claimed_agent=p.seat,
+                            target_message_id=mid,
+                            auth_result="ok",
+                            alarm=False,
+                            conn=c,
+                            emit_log=False,
+                        )
                     c.execute("COMMIT")
 
                 if outcome == "not_found":
@@ -3995,14 +4526,10 @@ class AuthenticatedBusInstance:
                         alarm=True,
                     )
                     return {"ok": False, "error": "forbidden_mutation"}
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="ack_message",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="ok",
-                    alarm=False,
-                )
+                if ack_audit_row is not None:
+                    inst.emit_audit_log(
+                        ack_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                    )
                 inst._touch(p.seat)
                 return {
                     "ok": True,
@@ -4235,6 +4762,18 @@ class AuthenticatedBusInstance:
                             notice_id = _maybe_insert_completion_notice(
                                 c, row, p.seat, now
                             )
+                    complete_audit_row: dict[str, Any] | None = None
+                    if outcome in ("ok", "already_done"):
+                        complete_audit_row = inst.record_audit(
+                            ctx=ctx,
+                            tool="complete_message",
+                            claimed_agent=p.seat,
+                            target_message_id=mid,
+                            auth_result="ok",
+                            alarm=False,
+                            conn=c,
+                            emit_log=False,
+                        )
                     c.execute("COMMIT")
 
                 if outcome == "not_found":
@@ -4257,14 +4796,10 @@ class AuthenticatedBusInstance:
                         alarm=True,
                     )
                     return {"ok": False, "error": "forbidden_mutation"}
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="complete_message",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="ok",
-                    alarm=False,
-                )
+                if complete_audit_row is not None:
+                    inst.emit_audit_log(
+                        complete_audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                    )
                 inst._touch(p.seat)
                 if outcome == "already_done":
                     return {
@@ -4386,11 +4921,23 @@ class AuthenticatedBusInstance:
 
         @mcp.tool()
         def read_changelog(
-            thread: str = "", agent: str = "", since_ts: float = 0.0, limit: int = 50
+            thread: str = "",
+            agent: str = "",
+            since_ts: StrictInt | StrictFloat = 0.0,
+            limit: StrictInt = 50,
         ) -> dict[str, Any]:
+            """Read completed tasks (``done=1``), scoped under ``enforce``.
+
+            Under ``enforce`` (I10): seat keys see rows where they are a
+            participant (``from_agent`` or ``to_agent``) or a broadcast
+            recipient (``to_agent == machine``), matching ``get_message``.
+            Keys with ``allowed_threads`` see only those threads. Keys with
+            ``operator`` or ``admin`` roles see all completed rows unless
+            further narrowed by ``allowed_threads``.
+            """
             ctx = inst._current_ctx()
             p = ctx.principal
-            enforced = inst._is_enforced(ctx)
+            enforced = inst._is_enforced(ctx, claimed_agent=agent or None)
             if p is None and enforced:
                 inst.record_audit(
                     ctx=ctx,
@@ -4421,7 +4968,18 @@ class AuthenticatedBusInstance:
                         auth_result="shadow_would_reject:forbidden_tool",
                         alarm=False,
                     )
-            elif p is not None:
+            if not inst._strict_int(limit):
+                return {"ok": False, "error": "limit must be an integer", "entries": []}
+            if isinstance(since_ts, bool) or not isinstance(since_ts, (int, float)):
+                return {"ok": False, "error": "since_ts must be a finite number >= 0", "entries": []}
+            try:
+                since_ts_val = float(since_ts)
+            except (TypeError, ValueError, OverflowError):
+                return {"ok": False, "error": "since_ts must be a finite number >= 0", "entries": []}
+            if not math.isfinite(since_ts_val) or since_ts_val < 0.0:
+                return {"ok": False, "error": "since_ts must be a finite number >= 0", "entries": []}
+
+            if p is not None and "read_changelog" in p.allowed_tools:
                 inst.record_audit(
                     ctx=ctx,
                     tool="read_changelog",
@@ -4430,7 +4988,7 @@ class AuthenticatedBusInstance:
                     auth_result="ok",
                     alarm=False,
                 )
-            elif inst.mode == "shadow":
+            elif p is None and inst.mode == "shadow":
                 inst._check_shadow_downgrade(ctx, "read_changelog", None, None)
 
             limit = max(1, min(int(limit), 200))
@@ -4439,23 +4997,61 @@ class AuthenticatedBusInstance:
                 "result,done_auth_principal FROM messages WHERE done=1"
             ]
             params: list[Any] = []
+            allowed_threads_filter: tuple[str, ...] | None = None
+            if p is not None and enforced:
+                is_operator = bool(p.roles & {"operator", "admin"})
+                is_reviewer = "reviewer" in p.roles and p.allowed_threads is not None
+                if p.allowed_threads is not None:
+                    if not p.allowed_threads:
+                        return {"ok": True, "count": 0, "entries": []}
+                    if thread:
+                        if thread not in p.allowed_threads:
+                            return {"ok": True, "count": 0, "entries": []}
+                    else:
+                        allowed_threads_filter = tuple(sorted(p.allowed_threads))
+                        q.append("AND thread IN (SELECT t FROM temp._allowed_threads)")
+                if not is_operator and not is_reviewer:
+                    own_clauses = [
+                        "from_agent=?",
+                        "to_agent=?",
+                    ]
+                    own_params: list[Any] = [
+                        p.seat,
+                        p.seat,
+                    ]
+                    if p.machine in inst.broadcast_inboxes:
+                        own_clauses.append("to_agent=?")
+                        own_params.append(p.machine)
+                    q.append(f"AND ({' OR '.join(own_clauses)})")
+                    params.extend(own_params)
             if thread:
                 q.append("AND thread=?")
                 params.append(thread)
             if agent:
                 q.append("AND (from_agent=? OR to_agent=? OR done_by=?)")
                 params.extend([agent, agent, agent])
-            if since_ts:
+            if since_ts_val:
                 q.append("AND done_ts>=?")
-                params.append(float(since_ts))
+                params.append(since_ts_val)
             q.append("ORDER BY done_ts DESC LIMIT ?")
             params.append(limit)
             with inst._conn() as c:
+                if allowed_threads_filter is not None:
+                    c.execute(
+                        "CREATE TEMP TABLE IF NOT EXISTS _allowed_threads (t TEXT PRIMARY KEY)"
+                    )
+                    c.execute("DELETE FROM temp._allowed_threads")
+                    c.executemany(
+                        "INSERT OR IGNORE INTO temp._allowed_threads(t) VALUES (?)",
+                        ((t,) for t in allowed_threads_filter),
+                    )
                 rows = c.execute(" ".join(q), params).fetchall()
             return {"ok": True, "count": len(rows), "entries": [dict(r) for r in rows]}
 
         @mcp.tool()
-        def list_agents(stale_after_seconds: int = 86400) -> dict[str, Any]:
+        def list_agents(
+            stale_after_seconds: StrictInt | StrictFloat = 86400,
+        ) -> dict[str, Any]:
             ctx = inst._current_ctx()
             p = ctx.principal
             enforced = inst._is_enforced(ctx)
@@ -4489,7 +5085,30 @@ class AuthenticatedBusInstance:
                         auth_result="shadow_would_reject:forbidden_tool",
                         alarm=False,
                     )
-            elif p is not None:
+            if (
+                isinstance(stale_after_seconds, bool)
+                or not isinstance(stale_after_seconds, (int, float))
+            ):
+                return {
+                    "ok": False,
+                    "error": "stale_after_seconds must be a finite number >= 0",
+                    "agents": [],
+                }
+            try:
+                stale_val = float(stale_after_seconds)
+            except (TypeError, ValueError, OverflowError):
+                return {
+                    "ok": False,
+                    "error": "stale_after_seconds must be a finite number >= 0",
+                    "agents": [],
+                }
+            if not math.isfinite(stale_val) or stale_val < 0.0:
+                return {
+                    "ok": False,
+                    "error": "stale_after_seconds must be a finite number >= 0",
+                    "agents": [],
+                }
+            if p is not None and "list_agents" in p.allowed_tools:
                 inst.record_audit(
                     ctx=ctx,
                     tool="list_agents",
@@ -4498,7 +5117,7 @@ class AuthenticatedBusInstance:
                     auth_result="ok",
                     alarm=False,
                 )
-            elif inst.mode == "shadow":
+            elif p is None and inst.mode == "shadow":
                 inst._check_shadow_downgrade(ctx, "list_agents", None, None)
 
             now = time.time()
