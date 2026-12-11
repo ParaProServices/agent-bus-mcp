@@ -299,6 +299,9 @@ def test_lifecycle_flush_timer_flushes_without_followup_traffic(
         tripwire_alarm_flush_interval_seconds=0.1,
     )
     try:
+        now_mono = time.monotonic()
+        inst.anon_rejections._last_flush = now_mono
+        inst.middleware._tripwire_last_flush = now_mono
         # Burst 7 tripwire alarms (2 emitted, 5 suppressed) + 4 anon rejections, then go silent
         for _ in range(7):
             inst.middleware._emit_tripwire_alarm(
@@ -668,25 +671,34 @@ def test_close_waits_for_inflight_timer_flush_before_closing_audit_logger(
         log_dir=log_dir,
         port=18858,
     )
-    inst.anon_rejections._flush_interval = 0.05
-    inst.middleware._tripwire_flush_interval = 0.05
+    inst.anon_rejections._flush_interval = 0.1
+    inst.middleware._tripwire_flush_interval = 0.1
 
     orig_log_alarm = inst.audit_logger.log_alarm
     entered_anon = threading.Event()
     entered_tw = threading.Event()
     release_flush = threading.Event()
+    flush_threads: dict[str, threading.Thread] = {}
 
     def _slow_log_alarm(record: dict[str, Any]) -> None:
         ev = record.get("event")
         if ev == "anonymous_auth_rejections_summary":
+            flush_threads["anon"] = threading.current_thread()
             entered_anon.set()
-            release_flush.wait(timeout=2.0)
+            release_flush.wait(timeout=5.0)
         elif ev == "tripwire_alarms_suppressed_summary":
+            flush_threads["tw"] = threading.current_thread()
             entered_tw.set()
-            release_flush.wait(timeout=2.0)
+            release_flush.wait(timeout=5.0)
         orig_log_alarm(record)
 
     inst.audit_logger.log_alarm = _slow_log_alarm  # type: ignore[method-assign]
+
+    # Reset _last_flush right before recording so slow VM startup cannot cause
+    # record()/_emit_tripwire_alarm() to flush synchronously on the main thread.
+    now_mono = time.monotonic()
+    inst.anon_rejections._last_flush = now_mono
+    inst.middleware._tripwire_last_flush = now_mono
 
     # Trigger both timers: 1 anon rejection + 6 tripwire alarms (5 burst + 1 suppressed)
     inst.anon_rejections.record(auth_result="missing_auth", peer_ip="127.0.0.1")
@@ -695,8 +707,10 @@ def test_close_waits_for_inflight_timer_flush_before_closing_audit_logger(
             {"event": "spoofed_proxy_header_ignored", "peer_ip": "127.0.0.1"}
         )
 
-    assert entered_anon.wait(timeout=1.5), "anon flush timer did not fire"
-    assert entered_tw.wait(timeout=1.5), "tripwire flush timer did not fire"
+    assert entered_anon.wait(timeout=2.0), "anon flush timer did not fire"
+    assert entered_tw.wait(timeout=2.0), "tripwire flush timer did not fire"
+    assert flush_threads["anon"] is not threading.main_thread()
+    assert flush_threads["tw"] is not threading.main_thread()
 
     close_done = threading.Event()
 
