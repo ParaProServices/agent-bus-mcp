@@ -727,9 +727,9 @@ def mint_token(
         tools = sorted(set(allowed_tools))
     channels_sorted = sorted(set(allowed_channels or ()))
     recipients_sorted = sorted(set(allowed_recipients or ()))
-    if len(channels_sorted) > _FACADE_MAX_CHANNELS:
+    if resolved_scope == "facade" and len(channels_sorted) > _FACADE_MAX_CHANNELS:
         raise ValueError(
-            f"allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
+            f"facade allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
         )
     if resolved_scope == "facade":
         for rec in recipients_sorted:
@@ -1443,12 +1443,16 @@ class AuthKeyStore:
                 service_seats.add(seat_canon)
             elif scope == "facade":
                 if not revoked and (raw_issued_at is None or issued_at <= 0.0):
-                    raise ValueError(
-                        f"facade key {kid!r} requires a positive finite issued_at timestamp"
+                    raise _registry_record_error(
+                        f"facade key {kid!r} requires a positive finite issued_at timestamp",
+                        key_id=kid,
+                        reason="facade_missing_issued_at",
                     )
                 if not revoked and len(allowed_channels) > _FACADE_MAX_CHANNELS:
-                    raise ValueError(
-                        f"facade key {kid!r} allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
+                    raise _registry_record_error(
+                        f"facade key {kid!r} allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries",
+                        key_id=kid,
+                        reason="facade_too_many_channels",
                     )
                 if principal_kind != "facade" or client_class != "facade":
                     raise ValueError(
@@ -4729,6 +4733,7 @@ class AuthenticatedBusInstance:
                 is_allowed_channel = (
                     row is not None
                     and p.scope == "bus"
+                    and "get_message" in p.allowed_tools
                     and isinstance(row["to_agent"], str)
                     and row["to_agent"].startswith("channel:")
                     and row["to_agent"][len("channel:") :] in p.allowed_channels
@@ -5550,6 +5555,7 @@ class AuthenticatedBusInstance:
                     name
                     for name in p.allowed_recipients
                     if name != p.seat
+                    and not FACADE_SEAT_RE.fullmatch(name)
                     and not name.startswith("channel:")
                     and name not in inst.broadcast_inboxes
                     and not _is_forever_reserved(name)

@@ -2072,3 +2072,186 @@ def test_facade_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         r["auth_result"] == "forbidden_ack_item" and r["target_message_id"] == foreign_id
         for r in rows
     )
+
+
+def test_round3_review_folds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify round-3 CodeRabbit review folds on bus channel cap, get_message grant,
+    facade list_agents ext-* exclusion, and legacy facade registry error codes."""
+    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", "fleet-primary")
+    monkeypatch.setenv("AGENT_BUS_DEFAULT_MACHINE", "fleet-primary")
+
+    # 1. 257-channel bus key mints and rotates cleanly; facade key with 257 channels is rejected.
+    many_channels = [f"ch-{i}" for i in range(257)]
+    _, rec_bus_many, _ = auth_server.mint_token(
+        seat="seat-many-ch",
+        scope="bus",
+        machine="fleet-primary",
+        allowed_channels=many_channels,
+    )
+    assert len(rec_bus_many["allowed_channels"]) == 257
+    reg_rotate = _make_registry(_private_dir(tmp_path, "rot"), [rec_bus_many])
+    rot_out = _private_dir(tmp_path, "rot-parent") / "rot-out"
+    rc_rot = auth_admin.main(
+        [
+            "--registry",
+            str(reg_rotate),
+            "rotate",
+            "--seat",
+            "seat-many-ch",
+            "--output-dir",
+            str(rot_out),
+        ]
+    )
+    assert rc_rot == 0
+    _ = capsys.readouterr()
+
+    with pytest.raises(ValueError, match="256"):
+        auth_server.mint_token(
+            seat="ext-too-many",
+            scope="facade",
+            allowed_channels=many_channels,
+        )
+
+    # 2. get_message on a channel row requires "get_message" tool grant even in off/shadow modes,
+    #    while preserving default-seat lookup for a bridge key with both grants.
+    floor = time.time() - 5.0
+    tok_ext, rec_ext, _ = auth_server.mint_token(
+        seat="ext-r3",
+        scope="facade",
+        allowed_channels=["shared-ch"],
+        allowed_recipients=["seat-bridge"],
+        issued_at=floor,
+    )
+    # Inject a legacy ext-* peer to verify list_agents excludes it just like send_task.
+    rec_ext["allowed_recipients"] = ["ext-unreachable", "seat-bridge"]
+
+    tok_no_gm, rec_no_gm, _ = auth_server.mint_token(
+        seat="seat-no-gm",
+        scope="bus",
+        machine="fleet-primary",
+        allowed_channels=["shared-ch"],
+        allowed_tools=["whoami", "read_inbox"],
+    )
+    tok_bridge, rec_bridge, _ = auth_server.mint_token(
+        seat="seat-bridge",
+        scope="bus",
+        machine="fleet-primary",
+        allowed_channels=["shared-ch"],
+    )
+    r3_dir = _private_dir(tmp_path, "r3")
+    reg = _make_registry(r3_dir, [rec_ext, rec_no_gm, rec_bridge])
+    db_path = r3_dir / "bus.db"
+    channel_msg_id: int | None = None
+
+    for mode in ("off", "shadow"):
+        inst = auth_server.AuthenticatedBusInstance(
+            db_path=db_path,
+            auth_keys_path=reg,
+            log_dir=_private_dir(r3_dir, f"logs-{mode}"),
+            mode=mode,
+            broadcast_inboxes=["fleet-primary"],
+            insecure_override_until=_iso_utc(time.time() + 3600.0),
+        )
+
+        async def _run_mode() -> None:
+            nonlocal channel_msg_id
+            async with inst.mcp.session_manager.run():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst.asgi_app),
+                    base_url="http://127.0.0.1:8765",
+                ) as client:
+                    if channel_msg_id is None:
+                        rp = await _rpc_call(
+                            client,
+                            "tools/call",
+                            {
+                                "name": "publish",
+                                "arguments": {
+                                    "channel": "shared-ch",
+                                    "body": "channel payload",
+                                },
+                            },
+                            token=tok_ext,
+                            req_id=1,
+                        )
+                        dp = _parse_tool_result(rp)
+                        assert dp["ok"] is True
+                        channel_msg_id = int(dp["message_id"])
+
+                        # 3. Facade list_agents excludes legacy ext-* peer, keeps valid internal peer.
+                        rl = await _rpc_call(
+                            client,
+                            "tools/call",
+                            {"name": "list_agents", "arguments": {}},
+                            token=tok_ext,
+                            req_id=2,
+                        )
+                        dl = _parse_tool_result(rl)
+                        assert dl["ok"] is True
+                        assert [a["agent"] for a in dl["agents"]] == ["seat-bridge"]
+
+                    # Bus key with channel grant but WITHOUT get_message tool grant is denied.
+                    r_denied = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {
+                            "name": "get_message",
+                            "arguments": {"message_id": channel_msg_id},
+                        },
+                        token=tok_no_gm,
+                        req_id=3,
+                    )
+                    assert _parse_tool_result(r_denied) == {
+                        "ok": False,
+                        "error": "forbidden_read",
+                    }
+
+                    # Bridge key with BOTH channel grant and get_message succeeds using default seat.
+                    r_ok = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {
+                            "name": "get_message",
+                            "arguments": {"message_id": channel_msg_id},
+                        },
+                        token=tok_bridge,
+                        req_id=4,
+                    )
+                    d_ok = _parse_tool_result(r_ok)
+                    assert d_ok["ok"] is True
+                    assert d_ok["message"]["body"] == "channel payload"
+
+        try:
+            asyncio.run(_run_mode())
+        finally:
+            inst.close()
+
+    # 4. Legacy non-revoked facade records report key_id + fixed reason code in auth_admin CLI.
+    for label, mutate, expected_reason in (
+        (
+            "missing-ts",
+            lambda r: r.pop("issued_at", None),
+            "facade_missing_issued_at",
+        ),
+        (
+            "too-many-ch",
+            lambda r: r.__setitem__("allowed_channels", [f"c-{i}" for i in range(257)]),
+            "facade_too_many_channels",
+        ),
+    ):
+        _, rec_bad, _ = auth_server.mint_token(
+            seat=f"ext-{label}",
+            scope="facade",
+            allowed_channels=["c-0"],
+            issued_at=floor,
+        )
+        mutate(rec_bad)
+        bad_reg = _make_registry(_private_dir(tmp_path, label), [rec_bad])
+        rc_bad = auth_admin.main(["--registry", str(bad_reg), "list"])
+        err = capsys.readouterr().err
+        assert rc_bad == 1
+        assert f"key_id={rec_bad['key_id']}" in err
+        assert f"reason={expected_reason}" in err
+        assert str(bad_reg) not in err
