@@ -276,3 +276,58 @@ def test_defensive_revocation_still_revokes_newly_malformed_active_key(
         store.reload()
     assert store.verify_bearer(f"Bearer {tok_bad}")[1] == "revoked_token"
     assert store.verify_bearer(f"Bearer {tok_keep}")[1] == "ok"
+
+
+# --- AC1 (facade): the facade's broadcast-set checks follow the same rule --------
+
+PROBE_SET = frozenset({"probe-mach-zz"})
+
+
+def _facade_record(*, recipient: str, revoked: bool) -> dict[str, Any]:
+    _, rec, _ = auth_server.mint_token(
+        seat="ext-probe-qq",
+        scope="facade",
+        allowed_channels=["probe-chan"],
+        allowed_recipients=[recipient],
+    )
+    if revoked:
+        rec["revoked_at"] = time.time() - 60
+    return rec
+
+
+def test_revoked_facade_with_recipient_in_reader_set_parses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _facade_record(recipient="probe-mach-zz", revoked=True)
+    loaded, _ = auth_server.AuthKeyStore._parse_entries([rec], broadcast_inboxes=PROBE_SET)
+    assert len(loaded) == 1
+
+
+def test_active_facade_with_recipient_in_reader_set_still_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _facade_record(recipient="probe-mach-zz", revoked=False)
+    with pytest.raises(ValueError, match="allowed_recipients cannot include"):
+        auth_server.AuthKeyStore._parse_entries([rec], broadcast_inboxes=PROBE_SET)
+
+
+def test_revoked_facade_reserved_recipient_still_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _facade_record(recipient="seat-a", revoked=True)
+    rec["allowed_recipients"] = ["agent-bus-security"]
+    with pytest.raises(ValueError, match="allowed_recipients cannot include"):
+        auth_server.AuthKeyStore._parse_entries([rec], broadcast_inboxes=DEFAULT_SET)
+
+
+def test_revoked_facade_machine_must_still_be_external(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _facade_record(recipient="seat-a", revoked=True)
+    rec["machine"] = "fleet-primary"
+    with pytest.raises(ValueError, match="machine='external'"):
+        auth_server.AuthKeyStore._parse_entries([rec], broadcast_inboxes=DEFAULT_SET)
