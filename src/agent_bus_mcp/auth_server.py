@@ -453,6 +453,10 @@ class Principal:
 class _KeyRecord:
     principal: Principal
     secret_sha256: str
+    # True when the record was already revoked at parse time. Such a record
+    # skipped the reader-dependent broadcast-set checks (#34), so it stays
+    # revoked for its loaded lifetime even if the clock later moves back.
+    revoked_at_parse: bool = False
 
 
 @dataclass(frozen=True)
@@ -1057,6 +1061,7 @@ class AuthKeyStore:
                         expires_at=new_expires,
                     ),
                     secret_sha256=rec.secret_sha256,
+                    revoked_at_parse=rec.revoked_at_parse,
                 )
                 new_records[kid] = updated
                 if was_active and not self._is_active(updated, now):
@@ -1347,6 +1352,7 @@ class AuthKeyStore:
             loaded[kid] = _KeyRecord(
                 principal=principal,
                 secret_sha256=secret_hash,
+                revoked_at_parse=revoked,
             )
         return loaded, service_seats
 
@@ -1380,6 +1386,8 @@ class AuthKeyStore:
 
     def _is_active(self, rec: _KeyRecord, now: float) -> bool:
         p = rec.principal
+        if rec.revoked_at_parse:
+            return False
         if p.revoked_at is not None and p.revoked_at <= now:
             return False
         if p.expires_at is not None and p.expires_at <= now:
@@ -1450,7 +1458,9 @@ class AuthKeyStore:
             return None, "wrong_secret"
         ts = time.time() if now is None else now
         p = rec.principal
-        if p.revoked_at is not None and p.revoked_at <= ts:
+        if rec.revoked_at_parse or (
+            p.revoked_at is not None and p.revoked_at <= ts
+        ):
             return None, "revoked_token"
         if p.expires_at is not None and p.expires_at <= ts:
             return None, "expired_token"
