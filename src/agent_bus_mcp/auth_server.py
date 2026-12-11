@@ -818,8 +818,10 @@ class AuthKeyStore:
         for item in entries:
             if isinstance(item, dict):
                 kid_raw = item.get("key_id")
-                if isinstance(kid_raw, str) and kid_raw:
-                    by_kid.setdefault(kid_raw, []).append(item)
+                if kid_raw is not None and not isinstance(kid_raw, (bool, dict, list)):
+                    kid_str = str(kid_raw)
+                    if kid_str:
+                        by_kid.setdefault(kid_str, []).append(item)
         if not by_kid:
             return []
 
@@ -1293,17 +1295,24 @@ def _mkdir_private_ancestors(target_dir: Path) -> None:
         try:
             d.mkdir(mode=0o700, exist_ok=False)
         except FileExistsError:
-            continue
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(
+                    f"Refusing symlink or non-directory at private path: {d}"
+                ) from None
+            if os.name != "nt" and hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise PermissionError(
+                    f"Refusing private directory not owned by current user: {d}"
+                ) from None
         if os.name != "nt":
-            try:
-                os.chmod(d, 0o700)
-            except OSError:
-                pass
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(
+                    f"Refusing symlink or non-directory at private path: {d}"
+                )
+            os.chmod(d, 0o700)
         else:
-            try:
-                auth_client.protect_windows_path(d, is_dir=True)
-            except (PermissionError, OSError, auth_client.BusAuthConfigError):
-                pass
+            auth_client.protect_windows_path(d, is_dir=True)
 
 
 class _SanitizedAuditLogger:
@@ -1511,8 +1520,11 @@ class _AnonymousRejectionTracker:
             return
         timer = threading.Timer(self._flush_interval, self._timer_flush)
         timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            return
         self._flush_timer = timer
-        timer.start()
 
     def _cancel_timer_locked(self) -> threading.Timer | None:
         timer = self._flush_timer
@@ -1673,8 +1685,11 @@ class BusAuthMiddleware:
             self._tripwire_flush_interval, self._timer_flush_tripwire_alarms
         )
         timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            return
         self._tripwire_flush_timer = timer
-        timer.start()
 
     def _cancel_tripwire_timer_locked(self) -> threading.Timer | None:
         timer = self._tripwire_flush_timer
@@ -2313,9 +2328,7 @@ class AuthenticatedBusInstance:
             c.close()
 
     def _protect_db_files(self) -> None:
-        """Restrict SQLite DB and WAL/SHM sidecar files to mode 0600 on POSIX."""
-        if os.name == "nt":
-            return
+        """Reject symlinked DB/sidecar paths and restrict them to mode 0600 on POSIX."""
         for p in (
             self.db_path,
             Path(f"{self.db_path}-wal"),
@@ -2323,25 +2336,29 @@ class AuthenticatedBusInstance:
         ):
             try:
                 st = os.lstat(p)
-                if stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077):
-                    os.chmod(p, 0o600)
+            except FileNotFoundError:
+                continue
             except OSError:
-                pass
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing symlinked database file: {p}")
+            if os.name != "nt" and stat.S_ISREG(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077):
+                os.chmod(p, 0o600)
 
     def _init_db(self) -> None:
         _mkdir_private_ancestors(self.db_path.parent)
-        if os.name != "nt" and not self.db_path.exists():
+        self._protect_db_files()
+        if os.name != "nt":
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
             try:
-                fd = os.open(
-                    str(self.db_path),
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o600,
-                )
+                fd = os.open(str(self.db_path), flags, 0o600)
                 os.close(fd)
             except FileExistsError:
-                pass
-            except OSError:
-                pass
+                st = os.lstat(self.db_path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(
+                        f"Refusing symlink or non-regular database file: {self.db_path}"
+                    ) from None
         with self._conn() as c:
             c.execute("BEGIN")
             c.execute(
