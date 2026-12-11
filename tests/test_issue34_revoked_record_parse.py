@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Issue #34: a revoked key minted under another broadcast set must not poison the registry.
+
+A record's ``machine`` is checked against the *reader's* broadcast set. A revoked
+record can never authenticate, so that environment-dependent check must not make
+the whole registry unparseable. Every structural and reserved-name check still
+applies to revoked records, and active records stay fail-closed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_bus_mcp import auth_admin, auth_client, auth_server
+
+FOREIGN_SET = "probe-mach-zz,probe-mach-yy"
+FOREIGN_MACHINE = "probe-mach-zz"
+SEAT = "probe-seat-qq"
+REASON = "machine_not_in_broadcast_set"
+DEFAULT_SET = frozenset({"fleet-primary", "fleet-secondary"})
+
+
+def _private_dir(base: Path, name: str) -> Path:
+    d = base / name
+    d.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        auth_client.protect_windows_path(d, is_dir=True)
+    else:
+        os.chmod(d, 0o700)
+    return d
+
+
+def _use_default_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_BUS_BROADCAST_INBOXES", raising=False)
+
+
+def _mint_foreign_via_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, str]:
+    """Mint one bus key from an environment whose broadcast set is FOREIGN_SET."""
+    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", FOREIGN_SET)
+    reg_dir = _private_dir(tmp_path, "reg")
+    creds = _private_dir(tmp_path, "creds")
+    reg = reg_dir / "auth_keys.json"
+    rc = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            SEAT,
+            "--machine",
+            FOREIGN_MACHINE,
+            "--output-dir",
+            str(creds / "c1"),
+        ]
+    )
+    assert rc == 0
+    [record] = auth_server.AuthKeyStore.read_records(reg)
+    assert record["machine"] == FOREIGN_MACHINE
+    return reg, creds, str(record["key_id"])
+
+
+def _foreign_record(*, revoked: bool, scope: str = "bus") -> dict[str, Any]:
+    now = time.time()
+    if scope == "service":
+        _, rec, _ = auth_server.mint_token(
+            seat=SEAT,
+            scope="service",
+            machine=FOREIGN_MACHINE,
+            allowed_tools=["whoami", "list_agents"],
+            expires_at=now + 3600,
+        )
+    else:
+        _, rec, _ = auth_server.mint_token(seat=SEAT, machine=FOREIGN_MACHINE)
+    if revoked:
+        rec["revoked_at"] = now - 60
+    return rec
+
+
+# --- AC1: revoked foreign record no longer poisons the registry -----------------
+
+
+def test_revoked_foreign_machine_key_parses_and_lists_under_default_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    reg, creds, kid = _mint_foreign_via_cli(tmp_path, monkeypatch)
+    token = (creds / "c1" / "bus.token").read_text(encoding="utf-8").strip()
+
+    # Revoke from the environment that minted it.
+    assert auth_admin.main(["--registry", str(reg), "revoke", "--key-id", kid]) == 0
+
+    _use_default_set(monkeypatch)
+    capsys.readouterr()
+
+    # `list` under the default set succeeds and reports the key as revoked.
+    assert auth_admin.main(["--registry", str(reg), "list", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["keys"]
+    assert [(r["key_id"], r["status"]) for r in rows] == [(kid, "revoked")]
+
+    # Server startup under the default set (env-derived and explicit, as the
+    # server passes it) accepts the registry; the revoked key cannot authenticate.
+    for store in (
+        auth_server.AuthKeyStore(reg),
+        auth_server.AuthKeyStore(reg, broadcast_inboxes=DEFAULT_SET),
+    ):
+        assert store.last_reload_error is None
+        assert store.active_key_count() == 0
+        principal, status = store.verify_bearer(f"Bearer {token}")
+        assert principal is None
+        assert status == "revoked_token"
+
+    # Repeated revoke and an unrelated mint from the default set both work again.
+    assert auth_admin.main(["--registry", str(reg), "revoke", "--key-id", kid]) == 0
+    assert (
+        auth_admin.main(
+            [
+                "--registry",
+                str(reg),
+                "mint",
+                "--seat",
+                "other-seat-qq",
+                "--output-dir",
+                str(creds / "c2"),
+            ]
+        )
+        == 0
+    )
+    assert len(auth_server.AuthKeyStore.read_records(reg)) == 2
+
+
+def test_revoked_foreign_machine_service_key_validates_under_default_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_default_set(monkeypatch)
+    auth_server.AuthKeyStore.validate_records([_foreign_record(revoked=True, scope="service")])
+
+
+# --- AC2: active foreign record still rejects the registry ----------------------
+
+
+@pytest.mark.parametrize("scope", ["bus", "service"])
+def test_active_foreign_machine_key_still_rejects_registry(
+    scope: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _foreign_record(revoked=False, scope=scope)
+    with pytest.raises(ValueError, match="configured broadcast inbox") as excinfo:
+        auth_server.AuthKeyStore.validate_records([rec])
+    assert getattr(excinfo.value, "key_id", None) == rec["key_id"]
+    assert getattr(excinfo.value, "reason", None) == REASON
+
+
+def test_scheduled_future_revocation_is_still_active_and_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _foreign_record(revoked=False)
+    rec["revoked_at"] = time.time() + 3600
+    reg = _private_dir(tmp_path, "reg") / "auth_keys.json"
+    auth_server.write_auth_keys_file(reg, [rec])
+    with pytest.raises(ValueError, match="configured broadcast inbox"):
+        auth_server.AuthKeyStore(reg)
+
+
+def test_active_foreign_machine_key_rejects_cli_from_default_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reg, _, _ = _mint_foreign_via_cli(tmp_path, monkeypatch)
+    _use_default_set(monkeypatch)
+    assert auth_admin.main(["--registry", str(reg), "list"]) == 1
+    with pytest.raises(ValueError, match="configured broadcast inbox"):
+        auth_server.AuthKeyStore(reg)
+
+
+# --- Structural checks still apply to revoked records ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("issued_at", float("inf"), "timestamps must be finite"),
+        ("expires_at", float("nan"), "timestamps must be finite"),
+        ("revoked_at", float("-inf"), "timestamps must be finite"),
+        ("revoked_at", float("nan"), "timestamps must be finite"),
+        ("roles", "not-a-list", "roles must be a list of strings"),
+        ("allowed_tools", [], "allowed_tools must be a non-empty list"),
+        ("allowed_channels", ["Bad Channel"], "allowed_channels must be"),
+        ("seat", "Probe-Seat-QQ", "reserved or non-canonical seat"),
+        ("seat", "agent-bus", "reserved or non-canonical seat"),
+        ("principal_id", "system:probe", "reserved or non-canonical seat"),
+        ("secret_sha256", "zz", "invalid secret_sha256"),
+        ("scope", "admin", "invalid scope"),
+    ],
+)
+def test_revoked_foreign_record_still_fails_structural_checks(
+    field: str, value: Any, match: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_default_set(monkeypatch)
+    rec = _foreign_record(revoked=True)
+    rec[field] = value
+    with pytest.raises(ValueError, match=match):
+        auth_server.AuthKeyStore.validate_records([rec])
+
+
+# --- AC3: CLI names the key_id and a fixed reason code, nothing else ------------
+
+
+@pytest.mark.parametrize("command", ["list", "revoke"])
+def test_unparseable_registry_cli_output_names_key_id_and_reason_only(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    reg, _, kid = _mint_foreign_via_cli(tmp_path, monkeypatch)
+    _use_default_set(monkeypatch)
+    capsys.readouterr()
+    argv = ["--registry", str(reg), command]
+    if command == "revoke":
+        argv += ["--key-id", kid]
+    assert auth_admin.main(argv) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert kid in err
+    assert REASON in err
+    assert len(err.strip().splitlines()) == 1
+    for forbidden in (
+        str(tmp_path),
+        tmp_path.name,
+        str(reg.parent),
+        FOREIGN_MACHINE,
+        SEAT,
+        "secret",
+    ):
+        assert forbidden not in err
