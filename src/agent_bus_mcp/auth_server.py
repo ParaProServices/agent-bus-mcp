@@ -52,7 +52,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import Tool as MCPTool
-from pydantic import StrictBool, StrictInt
+from pydantic import StrictBool, StrictFloat, StrictInt
 
 from agent_bus_mcp import auth_client
 from agent_bus_mcp._credentials import credential_shape
@@ -853,8 +853,13 @@ class AuthKeyStore:
             new_expires = p.expires_at
             for item in matching:
                 raw_secret = item.get("secret_sha256")
-                if not isinstance(raw_secret, str) or not hmac.compare_digest(
-                    raw_secret.strip().lower(), rec.secret_sha256.lower()
+                if (
+                    not isinstance(raw_secret, str)
+                    or not SHA256_HEX_RE.fullmatch(raw_secret.lower())
+                    or not hmac.compare_digest(
+                        raw_secret.lower().encode("ascii"),
+                        rec.secret_sha256.lower().encode("ascii"),
+                    )
                 ):
                     new_revoked = (
                         now if new_revoked is None else min(new_revoked, now)
@@ -2240,8 +2245,7 @@ class AuthenticatedBusInstance:
         )
         self._override_lock = threading.Lock()
         self._override_expired_alarmed = False
-        self._win_protected_db_files: dict[Path, tuple[int, int]] = {}
-        self._win_db_acl_lock = threading.Lock()
+        self._wal_anchor_conn: sqlite3.Connection | None = None
         self.enforce_seats = frozenset(s.strip() for s in enforce_seats if s.strip())
         self.tools: dict[str, Callable[..., Any]] = {}
         self.mcp = self._build_mcp()
@@ -2320,6 +2324,21 @@ class AuthenticatedBusInstance:
         self.middleware.close()
         self.anon_rejections.close()
         self.audit_logger.close()
+        anchor = self._wal_anchor_conn
+        self._wal_anchor_conn = None
+        if anchor is not None:
+            try:
+                anchor.close()
+            except Exception:  # noqa: BLE001 -- best-effort shutdown cleanup
+                pass
+
+    def __del__(self) -> None:
+        anchor = getattr(self, "_wal_anchor_conn", None)
+        if anchor is not None:
+            try:
+                anchor.close()
+            except Exception:  # noqa: BLE001 -- best-effort GC cleanup
+                pass
 
     def _log_key_reload_failure(self, error_type: str) -> None:
         self.audit_logger.log_alarm(
@@ -2356,7 +2375,10 @@ class AuthenticatedBusInstance:
                 c.execute("ROLLBACK")
             raise
         finally:
-            c.close()
+            try:
+                self._protect_db_files()
+            finally:
+                c.close()
 
     def _protect_db_files(self) -> None:
         """Reject symlinked DB/sidecar paths and restrict them to private permissions."""
@@ -2367,11 +2389,6 @@ class AuthenticatedBusInstance:
         ):
             try:
                 st = os.lstat(p)
-            except FileNotFoundError:
-                if os.name == "nt":
-                    with self._win_db_acl_lock:
-                        self._win_protected_db_files.pop(p, None)
-                continue
             except OSError:
                 continue
             if stat.S_ISLNK(st.st_mode):
@@ -2384,13 +2401,10 @@ class AuthenticatedBusInstance:
                 if stat.S_IMODE(st.st_mode) & 0o077:
                     os.chmod(p, 0o600)
             else:
-                stamp = (st.st_ino, st.st_ctime_ns)
-                with self._win_db_acl_lock:
-                    already = self._win_protected_db_files.get(p) == stamp
-                if not already:
+                try:
+                    auth_client._verify_windows_dacl(p)
+                except auth_client.BusAuthConfigError:
                     auth_client.protect_windows_path(p, is_dir=False)
-                    with self._win_db_acl_lock:
-                        self._win_protected_db_files[p] = stamp
 
     def _init_db(self) -> None:
         _mkdir_private_ancestors(self.db_path.parent)
@@ -2561,6 +2575,23 @@ class AuthenticatedBusInstance:
                 "CREATE INDEX IF NOT EXISTS idx_auth_audit_result ON auth_audit(auth_result)"
             )
             c.execute("COMMIT")
+            if os.name == "nt" and self._wal_anchor_conn is None:
+                # Hold an idle WAL anchor connection for the instance lifetime on Windows so
+                # SQLite does not delete and recreate -wal/-shm sidecars with inherited
+                # parent-directory ACLs between requests.
+                anchor = sqlite3.connect(
+                    str(self.db_path),
+                    timeout=30,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                try:
+                    anchor.execute("PRAGMA journal_mode=WAL")
+                    anchor.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                except Exception:
+                    anchor.close()
+                    raise
+                self._wal_anchor_conn = anchor
             self._protect_db_files()
         self._protect_db_files()
 
@@ -2664,9 +2695,12 @@ class AuthenticatedBusInstance:
                         )
                     c.execute("COMMIT")
         except Exception as exc:  # noqa: BLE001 -- best-effort post-commit logging
-            sys.stderr.write(
-                f"agent-bus audit log emission failed ({type(exc).__name__})\n"
-            )
+            try:
+                sys.stderr.write(
+                    f"agent-bus audit log emission failed ({type(exc).__name__})\n"
+                )
+            except Exception:  # noqa: BLE001 -- never fail a committed write on stderr error
+                pass
 
     def record_audit(
         self,
@@ -3503,10 +3537,10 @@ class AuthenticatedBusInstance:
         def read_inbox(
             agent: str = "",
             unread_only: bool = True,
-            limit: int = 50,
+            limit: StrictInt = 50,
             headers_only: bool = False,
             thread: str = "",
-            since_id: int = 0,
+            since_id: StrictInt = 0,
             peek: StrictBool = False,
         ) -> dict[str, Any]:
             ctx = inst._current_ctx()
@@ -3605,111 +3639,151 @@ class AuthenticatedBusInstance:
                     return text[:lo]
 
                 budget = inst.read_byte_budget
-                max_id_sample = max((int(m["id"]) for m in all_msgs), default=0)
-                plain_env_sample: dict[str, Any] = {
+                full_plain_reply: dict[str, Any] = {
                     "ok": True,
                     "agent": eff,
                     "count": len(all_msgs),
-                    "messages": [],
+                    "messages": all_msgs,
                 }
-                trunc_env_sample: dict[str, Any] = {
-                    "ok": True,
-                    "agent": eff,
-                    "count": len(all_msgs),
-                    "messages": [],
-                    "truncated": True,
-                    "truncated_reason": "byte_budget",
-                    "omitted": len(all_msgs),
-                    "omitted_count": len(all_msgs),
-                }
-                if since_id:
-                    trunc_env_sample["next_since_id"] = max_id_sample
-                plain_env_bytes = _json_utf8_len(plain_env_sample) - 2
-                trunc_env_bytes = _json_utf8_len(trunc_env_sample) - 2
+                if _json_utf8_len(full_plain_reply) <= budget:
+                    msgs = all_msgs
+                    truncated = False
+                else:
+                    max_id_sample = max((int(m["id"]) for m in all_msgs), default=0)
+                    trunc_env_sample: dict[str, Any] = {
+                        "ok": True,
+                        "agent": eff,
+                        "count": len(all_msgs),
+                        "messages": [],
+                        "truncated": True,
+                        "truncated_reason": "byte_budget",
+                        "omitted": len(all_msgs),
+                        "omitted_count": len(all_msgs),
+                    }
+                    if since_id:
+                        trunc_env_sample["next_since_id"] = max_id_sample
+                    trunc_env_bytes = _json_utf8_len(trunc_env_sample) - 2
 
-                msgs = []
-                used_msgs_bytes = 2  # "[]"
-                truncated = False
-                for idx, item in enumerate(all_msgs):
-                    item_bytes = _json_utf8_len(item)
-                    sep = 2 if msgs else 0  # ", " between list items
-                    is_last = idx == (len(all_msgs) - 1)
-                    env_bytes = plain_env_bytes if is_last else trunc_env_bytes
-                    if (env_bytes + used_msgs_bytes + sep + item_bytes) <= budget:
-                        msgs.append(item)
-                        used_msgs_bytes += sep + item_bytes
-                        continue
+                    msgs = []
+                    used_msgs_bytes = 2  # "[]"
+                    truncated = True
+                    for item in all_msgs:
+                        item_bytes = _json_utf8_len(item)
+                        sep = 2 if msgs else 0  # ", " between list items
+                        if (trunc_env_bytes + used_msgs_bytes + sep + item_bytes) <= budget:
+                            msgs.append(item)
+                            used_msgs_bytes += sep + item_bytes
+                            continue
 
-                    if not msgs:
-                        item_budget = max(0, budget - trunc_env_bytes - 2)
-                        orig_body = item.get("body")
-                        body_is_str = isinstance(orig_body, str)
-                        fitted: dict[str, Any] | None = None
-                        if body_is_str:
-                            cand = dict(item)
-                            cand["body_chars"] = len(orig_body)
-                            cand["body_truncated"] = True
-                            cand["body"] = ""
-                            if _json_utf8_len(cand) <= item_budget:
-                                cand["body"] = _fit_str_prefix(
-                                    orig_body,
-                                    lambda s, c=cand: _json_utf8_len({**c, "body": s}),
-                                    item_budget,
-                                )
-                                fitted = cand
-                        if fitted is None:
-                            orig_subj = item.get("subject")
-                            subj_str = orig_subj if isinstance(orig_subj, str) else ""
-                            orig_thread = item.get("thread")
-                            stub: dict[str, Any] = {
-                                "id": item["id"],
-                                "ts": item["ts"],
-                                "from_agent": item["from_agent"],
-                                "to_agent": item["to_agent"],
-                                "subject": "",
-                                "thread": None if orig_thread is None else "",
-                                "acked": item["acked"],
-                                "done": item["done"],
-                                "body": "",
-                                "body_chars": len(orig_body) if body_is_str else 0,
-                                "body_truncated": True,
-                                "oversized": True,
-                                "full_bytes": item_bytes,
-                                "note": "use get_message for full content",
-                            }
-                            if isinstance(orig_thread, str):
-                                if _json_utf8_len({**stub, "thread": orig_thread}) <= (
-                                    item_budget - (32 if subj_str else 0)
-                                ):
-                                    stub["thread"] = orig_thread
-                                else:
-                                    stub["thread_truncated"] = True
-                                    thread_budget = max(
-                                        0, item_budget - (32 if subj_str else 0)
+                        if not msgs:
+                            item_budget = max(0, budget - trunc_env_bytes - 2)
+                            orig_body = item.get("body")
+                            body_is_str = isinstance(orig_body, str)
+                            fitted: dict[str, Any] | None = None
+                            if body_is_str:
+                                cand = dict(item)
+                                cand["body_chars"] = len(orig_body)
+                                cand["body_truncated"] = True
+                                cand["body"] = ""
+                                if _json_utf8_len(cand) <= item_budget:
+                                    cand["body"] = _fit_str_prefix(
+                                        orig_body,
+                                        lambda s, c=cand: _json_utf8_len({**c, "body": s}),
+                                        item_budget,
                                     )
-                                    stub["thread"] = _fit_str_prefix(
-                                        orig_thread,
+                                    fitted = cand
+                            if fitted is None:
+                                orig_subj = item.get("subject")
+                                subj_str = orig_subj if isinstance(orig_subj, str) else ""
+                                orig_thread = item.get("thread")
+                                orig_from = str(item["from_agent"])
+                                orig_to = str(item["to_agent"])
+                                stub: dict[str, Any] = {
+                                    "id": item["id"],
+                                    "ts": item["ts"],
+                                    "from_agent": orig_from,
+                                    "to_agent": orig_to,
+                                    "subject": "",
+                                    "thread": None if orig_thread is None else "",
+                                    "acked": item["acked"],
+                                    "done": item["done"],
+                                    "body": "",
+                                    "body_chars": len(orig_body) if body_is_str else 0,
+                                    "body_truncated": True,
+                                    "oversized": True,
+                                    "full_bytes": item_bytes,
+                                    "note": "use get_message for full content",
+                                }
+                                if _json_utf8_len(stub) > item_budget:
+                                    stub["from_agent"] = ""
+                                    stub["from_agent_truncated"] = True
+                                    stub["from_agent"] = _fit_str_prefix(
+                                        orig_from,
                                         lambda s, st=stub: _json_utf8_len(
-                                            {**st, "thread": s}
+                                            {**st, "from_agent": s}
                                         ),
-                                        thread_budget,
+                                        max(0, item_budget - 36),
                                     )
-                            if subj_str:
-                                if _json_utf8_len({**stub, "subject": subj_str}) <= item_budget:
-                                    stub["subject"] = subj_str
-                                else:
-                                    stub["subject_truncated"] = True
-                                    stub["subject"] = _fit_str_prefix(
-                                        subj_str,
+                                if _json_utf8_len(stub) > item_budget:
+                                    stub["to_agent"] = ""
+                                    stub["to_agent_truncated"] = True
+                                    stub["to_agent"] = _fit_str_prefix(
+                                        orig_to,
                                         lambda s, st=stub: _json_utf8_len(
-                                            {**st, "subject": s}
+                                            {**st, "to_agent": s}
                                         ),
                                         item_budget,
                                     )
-                            fitted = stub
-                        msgs.append(fitted)
-                    truncated = True
-                    break
+                                if _json_utf8_len(stub) > item_budget:
+                                    minimal_with_note: dict[str, Any] = {
+                                        "id": item["id"],
+                                        "body_truncated": True,
+                                        "oversized": True,
+                                        "full_bytes": item_bytes,
+                                        "note": "use get_message for full content",
+                                    }
+                                    if _json_utf8_len(minimal_with_note) <= item_budget:
+                                        stub = minimal_with_note
+                                    else:
+                                        stub = {
+                                            "id": item["id"],
+                                            "body_truncated": True,
+                                            "oversized": True,
+                                            "full_bytes": item_bytes,
+                                        }
+                                else:
+                                    if isinstance(orig_thread, str):
+                                        if _json_utf8_len({**stub, "thread": orig_thread}) <= (
+                                            item_budget - (32 if subj_str else 0)
+                                        ):
+                                            stub["thread"] = orig_thread
+                                        else:
+                                            stub["thread_truncated"] = True
+                                            thread_budget = max(
+                                                0, item_budget - (32 if subj_str else 0)
+                                            )
+                                            stub["thread"] = _fit_str_prefix(
+                                                orig_thread,
+                                                lambda s, st=stub: _json_utf8_len(
+                                                    {**st, "thread": s}
+                                                ),
+                                                thread_budget,
+                                            )
+                                    if subj_str:
+                                        if _json_utf8_len({**stub, "subject": subj_str}) <= item_budget:
+                                            stub["subject"] = subj_str
+                                        else:
+                                            stub["subject_truncated"] = True
+                                            stub["subject"] = _fit_str_prefix(
+                                                subj_str,
+                                                lambda s, st=stub: _json_utf8_len(
+                                                    {**st, "subject": s}
+                                                ),
+                                                item_budget,
+                                            )
+                                fitted = stub
+                            msgs.append(fitted)
+                        break
 
             inst._touch(
                 ctx.principal.seat if ctx.principal is not None else eff,
@@ -4597,7 +4671,10 @@ class AuthenticatedBusInstance:
 
         @mcp.tool()
         def read_changelog(
-            thread: str = "", agent: str = "", since_ts: float = 0.0, limit: int = 50
+            thread: str = "",
+            agent: str = "",
+            since_ts: StrictInt | StrictFloat = 0.0,
+            limit: StrictInt = 50,
         ) -> dict[str, Any]:
             ctx = inst._current_ctx()
             p = ctx.principal
@@ -4636,7 +4713,10 @@ class AuthenticatedBusInstance:
                 return {"ok": False, "error": "limit must be an integer", "entries": []}
             if isinstance(since_ts, bool) or not isinstance(since_ts, (int, float)):
                 return {"ok": False, "error": "since_ts must be a finite number >= 0", "entries": []}
-            since_ts_val = float(since_ts)
+            try:
+                since_ts_val = float(since_ts)
+            except (TypeError, ValueError, OverflowError):
+                return {"ok": False, "error": "since_ts must be a finite number >= 0", "entries": []}
             if not math.isfinite(since_ts_val) or since_ts_val < 0.0:
                 return {"ok": False, "error": "since_ts must be a finite number >= 0", "entries": []}
 
@@ -4659,14 +4739,14 @@ class AuthenticatedBusInstance:
             ]
             params: list[Any] = []
             if p is not None and enforced:
+                is_operator = bool(p.roles & {"operator", "admin"})
+                is_reviewer = "reviewer" in p.roles and p.allowed_threads is not None
                 if p.allowed_threads is not None:
                     if not p.allowed_threads:
                         return {"ok": True, "count": 0, "entries": []}
-                    allowed_sorted = sorted(p.allowed_threads)
-                    marks = ",".join("?" for _ in allowed_sorted)
-                    q.append(f"AND thread IN ({marks})")
-                    params.extend(allowed_sorted)
-                elif not (p.roles & {"operator", "admin"}):
+                    q.append("AND thread IN (SELECT value FROM json_each(?))")
+                    params.append(json.dumps(sorted(p.allowed_threads)))
+                if not is_operator and not is_reviewer:
                     own_clauses = [
                         "from_agent=?",
                         "to_agent=?",
@@ -4702,7 +4782,9 @@ class AuthenticatedBusInstance:
             return {"ok": True, "count": len(rows), "entries": [dict(r) for r in rows]}
 
         @mcp.tool()
-        def list_agents(stale_after_seconds: int = 86400) -> dict[str, Any]:
+        def list_agents(
+            stale_after_seconds: StrictInt | StrictFloat = 86400,
+        ) -> dict[str, Any]:
             ctx = inst._current_ctx()
             p = ctx.principal
             enforced = inst._is_enforced(ctx)
@@ -4739,9 +4821,21 @@ class AuthenticatedBusInstance:
             if (
                 isinstance(stale_after_seconds, bool)
                 or not isinstance(stale_after_seconds, (int, float))
-                or not math.isfinite(float(stale_after_seconds))
-                or float(stale_after_seconds) < 0.0
             ):
+                return {
+                    "ok": False,
+                    "error": "stale_after_seconds must be a finite number >= 0",
+                    "agents": [],
+                }
+            try:
+                stale_val = float(stale_after_seconds)
+            except (TypeError, ValueError, OverflowError):
+                return {
+                    "ok": False,
+                    "error": "stale_after_seconds must be a finite number >= 0",
+                    "agents": [],
+                }
+            if not math.isfinite(stale_val) or stale_val < 0.0:
                 return {
                     "ok": False,
                     "error": "stale_after_seconds must be a finite number >= 0",

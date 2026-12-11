@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -104,12 +105,19 @@ def test_i10_read_changelog_scoped_by_seat_thread_and_operator(tmp_path: Path) -
         roles=("reviewer",),
         allowed_threads=("thread-review",),
     )
+    tok_scoped, rec_scoped, _ = auth_server.mint_token(
+        seat="seat-scoped",
+        machine="ws-a",
+        allowed_threads=("thread-review",),
+    )
     tok_op, rec_op, _ = auth_server.mint_token(
         seat="seat-op",
         machine="ws-a",
         roles=("operator",),
     )
-    auth_server.write_auth_keys_file(reg, [rec_a, rec_b, rec_c, rec_rev, rec_op])
+    auth_server.write_auth_keys_file(
+        reg, [rec_a, rec_b, rec_c, rec_rev, rec_scoped, rec_op]
+    )
 
     inst = auth_server.AuthenticatedBusInstance(
         db_path=d / "bus.db",
@@ -203,6 +211,13 @@ def test_i10_read_changelog_scoped_by_seat_thread_and_operator(tmp_path: Path) -
                     )
                     assert out_rev["ok"] is True
                     assert {e["subject"] for e in out_rev["entries"]} == {"rev-task"}
+
+                    # Non-reviewer seat with allowed_threads cannot read other seats' tasks on that thread
+                    out_scoped = await _call_tool(
+                        client, token=tok_scoped, name="read_changelog", arguments={}
+                    )
+                    assert out_scoped["ok"] is True
+                    assert out_scoped["entries"] == []
 
                     # Operator sees everything
                     out_op = await _call_tool(
@@ -374,6 +389,32 @@ def test_i2_m2_read_inbox_serialized_budget_and_oversized_stub(tmp_path: Path) -
         assert full["ok"] is True
         assert full["message"]["subject"] == "S" * 3000
         assert full["message"]["body"] == "full-body-value"
+
+        # 4) Oversized from_agent/to_agent stub still stays within budget
+        inst.tools["send_message"](
+            from_agent="F" * 900,
+            to_agent="seat-long-from",
+            subject="ok",
+            body="x",
+        )
+        page_lf = inst.tools["read_inbox"](agent="seat-long-from", unread_only=True)
+        assert page_lf["ok"] is True
+        assert page_lf["truncated"] is True
+        assert page_lf["messages"][0]["oversized"] is True
+        assert len(json.dumps(page_lf, ensure_ascii=False).encode("utf-8")) <= 1000
+
+        # 5) Multi-message page whose complete plain reply fits budget is NOT truncated
+        inst.tools["send_message"](
+            from_agent="seat-a", to_agent="seat-fit", subject="m1", body="a" * 200
+        )
+        inst.tools["send_message"](
+            from_agent="seat-a", to_agent="seat-fit", subject="m2", body="b" * 200
+        )
+        page_fit = inst.tools["read_inbox"](agent="seat-fit", unread_only=True)
+        assert page_fit["ok"] is True
+        assert page_fit["count"] == 2
+        assert "truncated" not in page_fit
+        assert len(json.dumps(page_fit, ensure_ascii=False).encode("utf-8")) <= 1000
     finally:
         inst.close()
 
@@ -400,11 +441,16 @@ def test_i8_send_message_audit_atomicity_and_post_commit_log_resilience(
         allowed_origins=("http://127.0.0.1:18784",),
     )
     try:
-        # Case 1: JSONL audit logger raises OSError after SQLite COMMIT -> send still succeeds
+        # Case 1: JSONL audit logger raises OSError AND sys.stderr raises OSError after COMMIT -> send still succeeds
         def _boom(_row: dict[str, Any]) -> None:
             raise OSError("simulated disk full")
 
+        class _BrokenStderr:
+            def write(self, _s: str) -> int:
+                raise OSError("stderr closed")
+
         monkeypatch.setattr(inst.audit_logger, "log_request", _boom)
+        monkeypatch.setattr(sys, "stderr", _BrokenStderr())
 
         async def _run() -> None:
             async with inst.lifespan():
@@ -473,6 +519,20 @@ def test_i8_send_message_audit_atomicity_and_post_commit_log_resilience(
                         },
                     )
                     assert resp_fail.status_code == 200
+                    ctype = resp_fail.headers.get("content-type", "")
+                    if "text/event-stream" in ctype:
+                        data_lines = [
+                            line[len("data:") :].strip()
+                            for line in resp_fail.text.splitlines()
+                            if line.startswith("data:")
+                        ]
+                        fail_payload = json.loads(data_lines[-1])
+                    else:
+                        fail_payload = resp_fail.json()
+                    assert (
+                        "error" in fail_payload
+                        or fail_payload.get("result", {}).get("isError") is True
+                    )
                     with inst._conn() as c:
                         orphan = c.execute(
                             "SELECT id FROM messages WHERE subject='must-rollback'"
@@ -539,6 +599,42 @@ def test_m1_since_id_overflow_and_negative_bounds_rejected_before_audit(
                     )
                     assert r_stale["ok"] is False
 
+                    # Float-conversion overflow rejected cleanly without raising
+                    r_stale_big = inst.tools["list_agents"](stale_after_seconds=10**309)
+                    assert r_stale_big["ok"] is False
+
+                    # Boolean arguments rejected by strict FastMCP schema before any ok audit
+                    for bad_tool, bad_args in (
+                        ("read_inbox", {"agent": "seat-a", "since_id": True}),
+                        ("read_changelog", {"since_ts": True}),
+                        ("list_agents", {"stale_after_seconds": True}),
+                    ):
+                        r_bool = await client.post(
+                            "/mcp",
+                            headers=_mcp_headers(tok_a, host="127.0.0.1:18785"),
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": {"name": bad_tool, "arguments": bad_args},
+                            },
+                        )
+                        assert r_bool.status_code == 200
+                        ctype = r_bool.headers.get("content-type", "")
+                        if "text/event-stream" in ctype:
+                            dl = [
+                                line[len("data:") :].strip()
+                                for line in r_bool.text.splitlines()
+                                if line.startswith("data:")
+                            ]
+                            bp = json.loads(dl[-1])
+                        else:
+                            bp = r_bool.json()
+                        assert (
+                            "error" in bp
+                            or bp.get("result", {}).get("isError") is True
+                        )
+
                     # Unauthenticated 401 also carries X-Content-Type-Options: nosniff
                     r_401 = await client.post(
                         "/mcp",
@@ -570,9 +666,12 @@ def test_issue32_defensive_revocation_changed_secret_and_unparseable_expiry(
     d = _private_dir(tmp_path, "issue32_rev")
     reg = d / "auth_keys.json"
     tok_sec, rec_sec, _ = auth_server.mint_token(seat="seat-sec")
+    tok_nonascii, rec_nonascii, _ = auth_server.mint_token(seat="seat-nonascii")
     tok_exp, rec_exp, _ = auth_server.mint_token(seat="seat-exp")
     tok_keep, rec_keep, _ = auth_server.mint_token(seat="seat-keep")
-    auth_server.write_auth_keys_file(reg, [rec_sec, rec_exp, rec_keep])
+    auth_server.write_auth_keys_file(
+        reg, [rec_sec, rec_nonascii, rec_exp, rec_keep]
+    )
 
     inst = auth_server.AuthenticatedBusInstance(
         db_path=d / "bus.db",
@@ -581,15 +680,17 @@ def test_issue32_defensive_revocation_changed_secret_and_unparseable_expiry(
         mode="enforce",
     )
     try:
-        # Verify all three keys start active
-        for tok in (tok_sec, tok_exp, tok_keep):
+        # Verify all four keys start active
+        for tok in (tok_sec, tok_nonascii, tok_exp, tok_keep):
             p, status = inst.key_store.verify_bearer(f"Bearer {tok}")
             assert p is not None and status == "ok"
 
         # Rewrite registry with a bad sibling entry (causing full reload rejection),
-        # while changing secret_sha256 on rec_sec and corrupting expires_at on rec_exp.
+        # while changing secret_sha256 (ASCII and non-ASCII) and corrupting expires_at.
         mutated_sec = dict(rec_sec)
         mutated_sec["secret_sha256"] = "0" * 64
+        mutated_nonascii = dict(rec_nonascii)
+        mutated_nonascii["secret_sha256"] = "\u00e9" * 64
         mutated_exp = dict(rec_exp)
         mutated_exp["expires_at"] = "not-a-timestamp"
         bad_sibling = dict(rec_keep)
@@ -597,12 +698,15 @@ def test_issue32_defensive_revocation_changed_secret_and_unparseable_expiry(
         bad_sibling["seat"] = "seat-bad"
         bad_sibling["machine"] = "not-a-configured-broadcast"
         auth_server.write_auth_keys_file(
-            reg, [mutated_sec, mutated_exp, rec_keep, bad_sibling]
+            reg, [mutated_sec, mutated_nonascii, mutated_exp, rec_keep, bad_sibling]
         )
 
         # Trigger reload via verify_bearer
         p_sec, st_sec = inst.key_store.verify_bearer(f"Bearer {tok_sec}")
         assert p_sec is None and st_sec == "revoked_token"
+
+        p_na, st_na = inst.key_store.verify_bearer(f"Bearer {tok_nonascii}")
+        assert p_na is None and st_na == "revoked_token"
 
         p_exp, st_exp = inst.key_store.verify_bearer(f"Bearer {tok_exp}")
         assert p_exp is None and st_exp == "expired_token"
@@ -611,7 +715,7 @@ def test_issue32_defensive_revocation_changed_secret_and_unparseable_expiry(
         p_keep, st_keep = inst.key_store.verify_bearer(f"Bearer {tok_keep}")
         assert p_keep is not None and st_keep == "ok"
 
-        # Alarm logged both defensively tightened key IDs
+        # Alarm logged all defensively tightened key IDs
         inst.audit_logger.close()
         alarms_path = d / "logs" / "auth-alarms.jsonl"
         alarms = [
@@ -627,6 +731,7 @@ def test_issue32_defensive_revocation_changed_secret_and_unparseable_expiry(
         assert def_events
         revoked_ids = set(def_events[-1]["revoked_key_ids"])
         assert rec_sec["key_id"] in revoked_ids
+        assert rec_nonascii["key_id"] in revoked_ids
         assert rec_exp["key_id"] in revoked_ids
         assert rec_keep["key_id"] not in revoked_ids
     finally:
@@ -659,33 +764,50 @@ def test_issue32_windows_existing_shared_dir_db_files_are_private(
     assert proc.returncode == 0, proc.stderr
 
     db_path = shared_dir / "bus.db"
-    inst = auth_server.AuthenticatedBusInstance(
+    # 1) First instance: write message, verify bus.db / -wal / -shm are all strict-private
+    # without calling inst._conn() again (so verification observes real sidecar DACLs).
+    inst1 = auth_server.AuthenticatedBusInstance(
         db_path=db_path,
         auth_keys_path=None,
-        log_dir=tmp_path / "logs",
+        log_dir=tmp_path / "logs1",
         mode="off",
     )
     try:
-        # Perform a write so bus.db, bus.db-wal, and bus.db-shm are all materialized
-        res = inst.tools["send_message"](
+        res = inst1.tools["send_message"](
             from_agent="seat-a",
             to_agent="seat-b",
-            subject="acl-check",
-            body="private-db",
+            subject="acl-check-1",
+            body="private-db-1",
         )
         assert res["ok"] is True
-
-        # Keep a live SQLite connection open to ensure -wal and -shm exist during verification
-        with inst._conn() as c:
-            assert c.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
-            for p in (
-                db_path,
-                Path(f"{db_path}-wal"),
-                Path(f"{db_path}-shm"),
-            ):
-                assert p.exists(), f"expected {p.name} to exist"
-                auth_client._verify_windows_dacl(p)
+        for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            assert p.exists(), f"expected {p.name} to exist"
+            auth_client._verify_windows_dacl(p)
     finally:
-        inst.close()
-        # Verify bus.db stays private after close as well
+        inst1.close()
+
+    # After close, SQLite removes -wal/-shm; bus.db itself stays strict-private.
+    auth_client._verify_windows_dacl(db_path)
+
+    # 2) Restart (forces -wal/-shm recreation inside the shared directory):
+    # all three files must again be strict-private immediately without calling inst._conn().
+    inst2 = auth_server.AuthenticatedBusInstance(
+        db_path=db_path,
+        auth_keys_path=None,
+        log_dir=tmp_path / "logs2",
+        mode="off",
+    )
+    try:
+        res2 = inst2.tools["send_message"](
+            from_agent="seat-a",
+            to_agent="seat-b",
+            subject="acl-check-2",
+            body="private-db-2",
+        )
+        assert res2["ok"] is True
+        for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            assert p.exists(), f"expected {p.name} to exist after restart"
+            auth_client._verify_windows_dacl(p)
+    finally:
+        inst2.close()
         auth_client._verify_windows_dacl(db_path)
