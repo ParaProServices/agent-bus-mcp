@@ -1206,15 +1206,32 @@ def test_p2_and_bugbot_lazy_import_exposure_parity_and_rate_limit_order(
     assert probe.returncode == 0, probe.stderr
     assert not (fake_home / ".agent-bus").exists()
 
-    # Bugbot #3: _validate_runtime_posture and build_server_instance agree on 0 active keys
+    # Bugbot #3 + Step 2: _validate_runtime_posture and build_server_instance agree
+    # that deleted AGENT_BUS_ALLOW_NON_LOOPBACK is refused and 0 active keys on
+    # loopback resolves to off.
     empty_dir = _private_dir(tmp_path, "empty_keys_dir")
     empty_reg = empty_dir / "auth_keys.json"
     auth_server.write_auth_keys_file(empty_reg, [])
     monkeypatch.setenv("AGENT_BUS_ALLOW_NON_LOOPBACK", "1")
     monkeypatch.delenv("AGENT_BUS_PUBLIC_HOST", raising=False)
     monkeypatch.delenv("AGENT_BUS_ALLOWED_HOSTS", raising=False)
+    with pytest.raises(SystemExit, match="AGENT_BUS_ALLOW_NON_LOOPBACK"):
+        server._validate_runtime_posture(
+            host="0.0.0.0",
+            auth_keys_path=empty_reg,
+            explicit_mode="off",
+        )
+    with pytest.raises(ValueError, match="AGENT_BUS_ALLOW_NON_LOOPBACK"):
+        server.build_server_instance(
+            db_path=empty_dir / "bus.db",
+            auth_keys_path=empty_reg,
+            mode="off",
+            host="0.0.0.0",
+            port=18773,
+        )
+    monkeypatch.delenv("AGENT_BUS_ALLOW_NON_LOOPBACK", raising=False)
     server._validate_runtime_posture(
-        host="0.0.0.0",
+        host="127.0.0.1",
         auth_keys_path=empty_reg,
         explicit_mode="off",
     )
@@ -1222,7 +1239,7 @@ def test_p2_and_bugbot_lazy_import_exposure_parity_and_rate_limit_order(
         db_path=empty_dir / "bus.db",
         auth_keys_path=empty_reg,
         mode="off",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=18773,
     )
     try:
@@ -1230,7 +1247,6 @@ def test_p2_and_bugbot_lazy_import_exposure_parity_and_rate_limit_order(
         assert inst_empty.mode == "off"
     finally:
         inst_empty.close()
-    monkeypatch.delenv("AGENT_BUS_ALLOW_NON_LOOPBACK", raising=False)
 
     # P3-4: exposed instance refuses check_key_file_perms=False
     with pytest.raises(ValueError, match="check_key_file_perms=False"):

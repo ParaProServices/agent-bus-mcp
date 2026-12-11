@@ -6,22 +6,35 @@ Single tool registry backed by :class:`agent_bus_mcp.auth_server.AuthenticatedBu
 behind :class:`agent_bus_mcp.auth_server.BusAuthMiddleware`, served via explicit
 ``uvicorn.Config(..., proxy_headers=False, server_header=False)``.
 
-Auth mode defaults:
+Auth mode defaults & fail-closed remote binding (v0.2 Step 1 & Step 2):
+- Loopback bind host classification resolves hostnames via ``socket.getaddrinfo``
+  and requires every resolved IP to satisfy ``ipaddress.ip_address(...).is_loopback``.
+- ``AGENT_BUS_ALLOW_NON_LOOPBACK`` is removed and always refused at startup.
 - If an ``auth_keys.json`` registry has one or more active keys, the server
   automatically starts in ``enforce`` mode.
 - Starting in ``off`` or ``shadow`` mode while active keys exist is refused
   unless an explicit loopback-only ``--allow-insecure-override-until`` ISO-8601
   UTC deadline (at most 24 hours in the future) is supplied.
-- When no active keys exist on loopback, the server starts in ``off`` mode for
-  local unauthenticated development.
+- Any non-loopback bind, non-loopback ``AGENT_BUS_ALLOWED_HOSTS`` /
+  ``--allowed-host``, ``--public-host`` / ``AGENT_BUS_PUBLIC_HOST``, or
+  ``--tunnel-mode`` / ``AGENT_BUS_TUNNEL_MODE`` requires ``enforce`` mode,
+  at least one active key, bare RFC hostnames, and strict key-file permissions.
+- Environment variables and CLI flags are merged and validated as one
+  configuration object (:class:`ServerConfig`), with explicit CLI flags winning
+  over environment variables.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
+import re
+import socket
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import uvicorn
 
@@ -39,8 +52,10 @@ from agent_bus_mcp.auth_server import BROADCAST_WAKE_MAX_AGE_S as BROADCAST_WAKE
 from agent_bus_mcp.auth_server import BROADCAST_WAKE_THREADS as BROADCAST_WAKE_THREADS
 from agent_bus_mcp.auth_server import PRESENCE_STATUS_MAX_SECONDS as PRESENCE_STATUS_MAX_SECONDS
 from agent_bus_mcp.auth_server import PRESENCE_STATUSES as PRESENCE_STATUSES
+from agent_bus_mcp.auth_server import PROXY_FORWARDING_HEADERS as PROXY_FORWARDING_HEADERS
 from agent_bus_mcp.auth_server import STALE_RECIPIENT_WARN_SECONDS as STALE_RECIPIENT_WARN_SECONDS
 from agent_bus_mcp.auth_server import UNREAD_RECIPIENT_WARN_SECONDS as UNREAD_RECIPIENT_WARN_SECONDS
+from agent_bus_mcp.auth_server import VALID_TUNNEL_MODES as VALID_TUNNEL_MODES
 from agent_bus_mcp.auth_server import WAKE_PAGE_MAX as WAKE_PAGE_MAX
 from agent_bus_mcp.auth_server import (
     AuthenticatedBusInstance,
@@ -60,9 +75,12 @@ __all__ = [
     "PORT",
     "PRESENCE_STATUSES",
     "PRESENCE_STATUS_MAX_SECONDS",
+    "PROXY_FORWARDING_HEADERS",
     "READ_INBOX_BYTE_BUDGET",
     "STALE_RECIPIENT_WARN_SECONDS",
+    "ServerConfig",
     "UNREAD_RECIPIENT_WARN_SECONDS",
+    "VALID_TUNNEL_MODES",
     "WAKE_PAGE_MAX",
     "_broadcast_row_wakes",
     "_credential_shape",
@@ -83,26 +101,220 @@ __all__ = [
     "read_inbox",
     "read_inbox_ids",
     "read_inbox_status",
+    "resolve_server_config",
     "send_message",
+    "validate_bare_hostname",
     "whoami",
 ]
 
-DB_PATH = os.environ.get("AGENT_BUS_DB", str(Path.home() / ".agent-bus" / "bus.db"))
-HOST = os.environ.get("AGENT_BUS_HOST", "127.0.0.1")
-PORT = int(os.environ.get("AGENT_BUS_PORT", "8765"))
+_DEFAULT_DB_PATH = str(Path.home() / ".agent-bus" / "bus.db")
+_DEFAULT_HOST = "127.0.0.1"
+_DEFAULT_PORT = 8765
+
+
+def _initial_port_from_env() -> int:
+    raw = os.environ.get("AGENT_BUS_PORT", "").strip()
+    if not raw:
+        return _DEFAULT_PORT
+    try:
+        return int(raw)
+    except ValueError:
+        return _DEFAULT_PORT
+
+
+DB_PATH = os.environ.get("AGENT_BUS_DB", "").strip() or _DEFAULT_DB_PATH
+HOST = os.environ.get("AGENT_BUS_HOST", "").strip() or _DEFAULT_HOST
+PORT = _initial_port_from_env()
 BROADCAST_INBOXES: frozenset[str] = _broadcast_inboxes_from_env()
 READ_INBOX_BYTE_BUDGET = _read_budget_from_env()
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_BARE_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """Validated, merged runtime configuration across CLI flags and env vars."""
+
+    host: str
+    port: int
+    db_path: Path
+    auth_keys_path: Path
+    is_explicit_keys: bool
+    explicit_mode: str | None
+    effective_mode: str
+    insecure_override_until: str | None
+    public_host: str | None
+    extra_hosts: tuple[str, ...]
+    extra_origins: tuple[str, ...]
+    tunnel_mode: str | None
+    log_dir: Path
+    check_key_file_perms: bool
+    is_exposed: bool
+    has_active_keys: bool
+
+
+def _is_syntactic_loopback_host(host: str) -> bool:
+    """Classify a Host/allowed-host entry as loopback strictly syntactically (no DNS).
+
+    Used for ``AGENT_BUS_ALLOWED_HOSTS`` / ``--allowed-host`` and ``--public-host``
+    exposure classification so loopback-resolving external domains (e.g. ``lvh.me``
+    or DNS-rebinding names) can never bypass exposure checks or trigger startup DNS.
+    """
+    cleaned = (host or "").strip().lower()
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    return _is_loopback_ip(cleaned)
 
 
 def _is_loopback_bind_host(host: str) -> bool:
-    cleaned = (host or "").strip().lower()
+    """Classify bind host as loopback strictly by resolved IP address(es).
+
+    Never trusts the literal string ``localhost`` without resolving it via
+    ``socket.getaddrinfo`` and confirming every resolved IP is loopback.
+    Any resolution error or non-loopback address fails closed (returns False).
+    """
+    cleaned = (host or "").strip()
+    if not cleaned:
+        return False
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
-    if cleaned in _LOOPBACK_HOSTS:
-        return True
-    return _is_loopback_ip(cleaned)
+    candidate_ip = cleaned.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(candidate_ip).is_loopback
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(cleaned, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    return all(_is_loopback_ip(str(info[4][0])) for info in infos)
+
+
+def validate_bare_hostname(raw: str, *, field_name: str) -> str:
+    """Validate that *raw* is a bare RFC hostname (no scheme, port, path, query, fragment, userinfo, or ``*``)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty")
+    if len(cleaned) > 253 or not cleaned.isascii():
+        raise ValueError(
+            f"{field_name} value {raw!r} must be a bare ASCII RFC hostname (max 253 chars)"
+        )
+    if not _BARE_HOSTNAME_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"{field_name} value {raw!r} must be a bare RFC hostname "
+            "(no scheme, port, path, query, fragment, userinfo, or wildcard '*')"
+        )
+    return cleaned.lower()
+
+
+def _validate_origin(raw: str, *, field_name: str) -> str:
+    """Validate and canonicalize an explicit opt-in browser Origin (``http(s)://host[:port]``, never ``*``)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty")
+    if not cleaned.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(
+            f"{field_name} value {raw!r} must contain only printable ASCII characters"
+        )
+    if (
+        "*" in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(
+            f"{field_name} value {raw!r} must not contain wildcards ('*'), query, fragment, or whitespace"
+        )
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"{field_name} value {raw!r} must use an explicit http:// or https:// origin"
+        )
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path != ""
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"{field_name} value {raw!r} must be a bare origin (scheme://host[:port]) "
+            "with no path, query, fragment, or userinfo"
+        )
+    netloc = parsed.netloc
+    if netloc.startswith("["):
+        end_bracket = netloc.find("]")
+        if end_bracket == -1:
+            raise ValueError(f"{field_name} value {raw!r} has an unclosed IPv6 bracket")
+        host_literal = netloc[1:end_bracket]
+        rest = netloc[end_bracket + 1 :]
+        try:
+            ipv6_addr = ipaddress.IPv6Address(host_literal)
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} value {raw!r} has an invalid IPv6 host literal"
+            ) from exc
+        canonical_host = f"[{ipv6_addr.compressed}]"
+    else:
+        if ":" in netloc:
+            host_literal, port_str = netloc.split(":", 1)
+            rest = f":{port_str}"
+        else:
+            host_literal = netloc
+            rest = ""
+        try:
+            ipv4_addr = ipaddress.IPv4Address(host_literal)
+            canonical_host = str(ipv4_addr)
+        except ValueError:
+            canonical_host = validate_bare_hostname(
+                host_literal, field_name=field_name
+            )
+
+    if rest:
+        if not rest.startswith(":"):
+            raise ValueError(f"{field_name} value {raw!r} has invalid netloc syntax")
+        port_part = rest[1:]
+        if not port_part or not port_part.isdigit():
+            raise ValueError(f"{field_name} value {raw!r} has an invalid port")
+        port_num = int(port_part)
+        if not (1 <= port_num <= 65535):
+            raise ValueError(f"{field_name} value {raw!r} port must be 1..65535")
+        return f"{scheme}://{canonical_host}:{port_num}"
+    return f"{scheme}://{canonical_host}"
+
+
+def _reject_deleted_allow_non_loopback_env() -> None:
+    if os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip():
+        raise ValueError(
+            "AGENT_BUS_ALLOW_NON_LOOPBACK was removed in v0.2 and is always refused. "
+            "Unset AGENT_BUS_ALLOW_NON_LOOPBACK, configure auth_keys.json with at least one "
+            "active key, and start in 'enforce' mode."
+        )
+
+
+def _split_csv_values(values: list[str] | None, *, env_var: str) -> list[str]:
+    """Merge CLI list (winning over env when provided) or CSV env var into stripped entries."""
+    if values is not None:
+        raw_items = values
+    else:
+        raw_env = os.environ.get(env_var, "")
+        raw_items = [raw_env] if raw_env.strip() else []
+    result: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                result.append(cleaned)
+    return result
 
 
 def _discover_auth_keys_path(
@@ -125,14 +337,9 @@ def _discover_auth_keys_path(
 def _build_allowed_hosts(
     *,
     port: int,
-    extra_hosts: list[str] | None = None,
+    extra_hosts: tuple[str, ...] | list[str] = (),
     public_host: str | None = None,
 ) -> list[str]:
-    env_extra = [
-        h.strip()
-        for h in os.environ.get("AGENT_BUS_ALLOWED_HOSTS", "").split(",")
-        if h.strip()
-    ]
     hosts = [
         f"127.0.0.1:{port}",
         f"localhost:{port}",
@@ -140,86 +347,35 @@ def _build_allowed_hosts(
         "127.0.0.1",
         "localhost",
         "[::1]",
-        *env_extra,
     ]
-    if extra_hosts:
-        hosts.extend(h.strip() for h in extra_hosts if h.strip())
+    for entry in extra_hosts:
+        cleaned = entry.strip()
+        if cleaned:
+            hosts.append(cleaned)
+            if ":" not in cleaned:
+                hosts.append(f"{cleaned}:{port}")
     if public_host and public_host.strip():
         pub = public_host.strip()
         hosts.append(pub)
         if ":" not in pub:
             hosts.append(f"{pub}:{port}")
-    # Preserve order while deduplicating.
     return list(dict.fromkeys(hosts))
-
-
-def _strip_host_port(entry: str) -> str:
-    raw = entry.strip()
-    if raw.startswith("["):
-        end = raw.find("]")
-        return raw[1:end] if end != -1 else raw
-    if raw.count(":") == 1:
-        host_part, _port_part = raw.rsplit(":", 1)
-        return host_part.strip()
-    return raw
-
-
-def _has_non_loopback_allowed_hosts(extra_hosts: list[str] | None = None) -> bool:
-    candidates = [
-        h.strip()
-        for h in os.environ.get("AGENT_BUS_ALLOWED_HOSTS", "").split(",")
-        if h.strip()
-    ]
-    if extra_hosts:
-        candidates.extend(h.strip() for h in extra_hosts if h.strip())
-    return any(
-        not _is_loopback_bind_host(_strip_host_port(entry)) for entry in candidates
-    )
 
 
 def _build_allowed_origins(
     *,
     port: int,
-    extra_origins: list[str] | None = None,
+    extra_origins: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
     # Per Design §4.4 / §5.1, allowed_origins NEVER auto-adds https://<public-host>;
     # browser origins are strictly opt-in via --allowed-origin / AGENT_BUS_ALLOWED_ORIGINS.
-    env_extra = [
-        o.strip()
-        for o in os.environ.get("AGENT_BUS_ALLOWED_ORIGINS", "").split(",")
-        if o.strip()
-    ]
     origins = [
         f"http://127.0.0.1:{port}",
         f"http://localhost:{port}",
         f"http://[::1]:{port}",
-        *env_extra,
+        *(o.strip() for o in extra_origins if o.strip()),
     ]
-    if extra_origins:
-        origins.extend(o.strip() for o in extra_origins if o.strip())
     return list(dict.fromkeys(origins))
-
-
-def _compute_is_exposed(
-    *,
-    host: str,
-    public_host: str,
-    extra_hosts: list[str] | None,
-    has_active_keys: bool,
-) -> bool:
-    is_loopback = _is_loopback_bind_host(host)
-    non_loopback_hosts = _has_non_loopback_allowed_hosts(extra_hosts)
-    allow_non_loopback = (
-        os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip() == "1"
-    )
-    # Any public host, non-loopback ALLOWED_HOSTS, or non-loopback bind host marks
-    # the instance exposed (only legacy AGENT_BUS_ALLOW_NON_LOOPBACK=1 with 0 active
-    # keys preserves v0.1's unauthenticated non-loopback escape hatch until Step 2).
-    return (
-        bool(public_host)
-        or non_loopback_hosts
-        or (not is_loopback and (has_active_keys or not allow_non_loopback))
-    )
 
 
 def _probe_has_active_keys(
@@ -227,48 +383,73 @@ def _probe_has_active_keys(
 ) -> bool:
     from agent_bus_mcp.auth_server import AuthKeyStore
 
+    if os.path.islink(keys_path):
+        raise PermissionError(f"refusing symlink key file: {keys_path}")
     if not keys_path.exists():
         if is_explicit:
-            raise FileNotFoundError(f"Configured auth_keys.json does not exist: {keys_path}")
+            raise FileNotFoundError(
+                f"Configured auth_keys.json does not exist: {keys_path}"
+            )
         return False
     store = AuthKeyStore(keys_path, check_perms=check_perms)
     return store.has_active_keys()
 
 
-def _validate_runtime_posture(
+def _resolve_db_path(db_path: Path | str | None) -> Path:
+    if db_path is not None:
+        raw = str(db_path).strip()
+        if not raw:
+            raise ValueError("--db / db_path must not be empty")
+        return Path(raw)
+    raw_env = os.environ.get("AGENT_BUS_DB")
+    if raw_env is not None:
+        cleaned = raw_env.strip()
+        if cleaned:
+            return Path(cleaned)
+        return Path(DB_PATH or _DEFAULT_DB_PATH)
+    return Path(DB_PATH or _DEFAULT_DB_PATH)
+
+
+def resolve_server_config(
     *,
     host: str | None = None,
+    port: int | None = None,
+    db_path: Path | None = None,
     auth_keys_path: Path | None = None,
     is_explicit_keys: bool | None = None,
     explicit_mode: str | None = None,
     insecure_override_until: str | None = None,
     public_host: str | None = None,
     extra_hosts: list[str] | None = None,
-) -> None:
-    """Fail closed on unsafe host/auth posture before starting the HTTP server."""
+    extra_origins: list[str] | None = None,
+    tunnel_mode: str | None = None,
+    log_dir: Path | None = None,
+    check_key_file_perms: bool = True,
+) -> ServerConfig:
+    """Merge CLI flags over environment variables and validate fail-closed posture."""
+    _reject_deleted_allow_non_loopback_env()
+
     eff_host = (
         os.environ.get("AGENT_BUS_HOST", HOST) if host is None else host
     ).strip()
-    eff_mode = (
-        os.environ.get("AGENT_BUS_AUTH_MODE", "")
-        if explicit_mode is None
-        else explicit_mode
-    ).strip().lower()
-    eff_override = (
-        os.environ.get("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", "")
-        if insecure_override_until is None
-        else insecure_override_until
-    ).strip()
-    eff_public = (
-        os.environ.get("AGENT_BUS_PUBLIC_HOST", "")
-        if public_host is None
-        else public_host
-    ).strip()
+    if not eff_host:
+        raise ValueError("host must not be empty")
+
+    if port is None:
+        raw_port = os.environ.get("AGENT_BUS_PORT", str(PORT)).strip()
+        try:
+            eff_port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError(f"invalid AGENT_BUS_PORT={raw_port!r}") from exc
+    else:
+        eff_port = int(port)
+    if not (1 <= eff_port <= 65535):
+        raise ValueError(f"port must be between 1 and 65535, got {eff_port}")
+
+    eff_db = _resolve_db_path(db_path)
 
     if auth_keys_path is None:
-        eff_keys, inferred_explicit = _discover_auth_keys_path(
-            db_path=Path(os.environ.get("AGENT_BUS_DB", DB_PATH))
-        )
+        eff_keys, inferred_explicit = _discover_auth_keys_path(db_path=eff_db)
         eff_explicit = (
             inferred_explicit if is_explicit_keys is None else bool(is_explicit_keys)
         )
@@ -276,46 +457,196 @@ def _validate_runtime_posture(
         eff_keys = Path(auth_keys_path)
         eff_explicit = True if is_explicit_keys is None else bool(is_explicit_keys)
 
+    eff_mode = (
+        os.environ.get("AGENT_BUS_AUTH_MODE", "")
+        if explicit_mode is None
+        else explicit_mode
+    ).strip().lower() or None
+
+    eff_override = (
+        os.environ.get("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", "")
+        if insecure_override_until is None
+        else insecure_override_until
+    ).strip() or None
+
+    raw_tunnel = (
+        os.environ.get("AGENT_BUS_TUNNEL_MODE", "")
+        if tunnel_mode is None
+        else tunnel_mode
+    ).strip().lower()
+    if raw_tunnel and raw_tunnel not in VALID_TUNNEL_MODES:
+        raise ValueError(
+            f"invalid tunnel mode {raw_tunnel!r}; expected one of {sorted(VALID_TUNNEL_MODES)}"
+        )
+    eff_tunnel: str | None = raw_tunnel or None
+
+    raw_public = (
+        os.environ.get("AGENT_BUS_PUBLIC_HOST", "")
+        if public_host is None
+        else public_host
+    ).strip()
+    eff_public: str | None = (
+        validate_bare_hostname(
+            raw_public, field_name="--public-host / AGENT_BUS_PUBLIC_HOST"
+        )
+        if raw_public
+        else None
+    )
+
+    if eff_tunnel is not None:
+        if eff_public is None or _is_syntactic_loopback_host(eff_public):
+            raise ValueError(
+                "--tunnel-mode / AGENT_BUS_TUNNEL_MODE requires a non-loopback "
+                "--public-host / AGENT_BUS_PUBLIC_HOST bare RFC hostname"
+            )
+
+    raw_extra_hosts = _split_csv_values(extra_hosts, env_var="AGENT_BUS_ALLOWED_HOSTS")
+    validated_hosts = tuple(
+        validate_bare_hostname(
+            entry, field_name="--allowed-host / AGENT_BUS_ALLOWED_HOSTS"
+        )
+        for entry in raw_extra_hosts
+    )
+
+    raw_extra_origins = _split_csv_values(
+        extra_origins, env_var="AGENT_BUS_ALLOWED_ORIGINS"
+    )
+    validated_origins = tuple(
+        _validate_origin(
+            entry, field_name="--allowed-origin / AGENT_BUS_ALLOWED_ORIGINS"
+        )
+        for entry in raw_extra_origins
+    )
+
+    is_loopback = _is_loopback_bind_host(eff_host)
+    has_non_loopback_allowed = any(
+        not _is_syntactic_loopback_host(entry) for entry in validated_hosts
+    )
+    is_exposed = (
+        (not is_loopback)
+        or (eff_public is not None)
+        or has_non_loopback_allowed
+        or (eff_tunnel is not None)
+    )
+
+    if is_exposed and not check_key_file_perms:
+        raise ValueError(
+            "check_key_file_perms=False is forbidden on exposed/non-loopback/tunnel instances"
+        )
+
+    has_active_keys = _probe_has_active_keys(
+        eff_keys, is_explicit=eff_explicit, check_perms=check_key_file_perms
+    )
+
+    if eff_mode == "enforce" and not has_active_keys:
+        raise ValueError(
+            "Refusing to start with AGENT_BUS_AUTH_MODE='enforce' when no active keys exist in auth_keys.json."
+        )
+
+    effective_mode, _ = resolve_effective_auth_mode(
+        explicit_mode=eff_mode,
+        has_active_keys=has_active_keys,
+        is_exposed=is_exposed,
+        insecure_override_until=eff_override,
+    )
+
+    if log_dir is not None:
+        eff_log_dir = Path(log_dir)
+    else:
+        env_log = os.environ.get("AGENT_BUS_LOG_DIR", "").strip()
+        eff_log_dir = Path(env_log) if env_log else (eff_db.parent / "logs")
+
+    return ServerConfig(
+        host=eff_host,
+        port=eff_port,
+        db_path=eff_db,
+        auth_keys_path=eff_keys,
+        is_explicit_keys=eff_explicit,
+        explicit_mode=eff_mode,
+        effective_mode=effective_mode,
+        insecure_override_until=eff_override,
+        public_host=eff_public,
+        extra_hosts=validated_hosts,
+        extra_origins=validated_origins,
+        tunnel_mode=eff_tunnel,
+        log_dir=eff_log_dir,
+        check_key_file_perms=check_key_file_perms,
+        is_exposed=is_exposed,
+        has_active_keys=has_active_keys,
+    )
+
+
+def _validate_runtime_posture(
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    db_path: Path | None = None,
+    auth_keys_path: Path | None = None,
+    is_explicit_keys: bool | None = None,
+    explicit_mode: str | None = None,
+    insecure_override_until: str | None = None,
+    public_host: str | None = None,
+    extra_hosts: list[str] | None = None,
+    extra_origins: list[str] | None = None,
+    tunnel_mode: str | None = None,
+    log_dir: Path | None = None,
+    check_key_file_perms: bool = True,
+) -> ServerConfig:
+    """Fail closed on unsafe host/auth/tunnel posture before starting the HTTP server."""
     try:
-        has_active_keys = _probe_has_active_keys(
-            eff_keys, is_explicit=eff_explicit, check_perms=True
+        return resolve_server_config(
+            host=host,
+            port=port,
+            db_path=db_path,
+            auth_keys_path=auth_keys_path,
+            is_explicit_keys=is_explicit_keys,
+            explicit_mode=explicit_mode,
+            insecure_override_until=insecure_override_until,
+            public_host=public_host,
+            extra_hosts=extra_hosts,
+            extra_origins=extra_origins,
+            tunnel_mode=tunnel_mode,
+            log_dir=log_dir,
+            check_key_file_perms=check_key_file_perms,
         )
     except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+    except (ValueError, PermissionError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
     except Exception as exc:
         raise SystemExit(f"Invalid auth_keys.json ({type(exc).__name__}).") from exc
 
-    is_loopback = _is_loopback_bind_host(eff_host)
-    allow_non_loopback = (
-        os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip() == "1"
+
+def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
+    """Construct ``AuthenticatedBusInstance`` from an already-validated ``ServerConfig``.
+
+    Passes explicit empty strings instead of ``None`` for unset optional mode and
+    override fields so ``AuthenticatedBusInstance`` never re-reads process env vars
+    behind ``ServerConfig``'s back.
+    """
+    return AuthenticatedBusInstance(
+        db_path=cfg.db_path,
+        auth_keys_path=cfg.auth_keys_path,
+        mode=cfg.explicit_mode or "",
+        log_dir=cfg.log_dir,
+        check_key_file_perms=cfg.check_key_file_perms,
+        allow_missing_keys=not cfg.is_explicit_keys,
+        is_exposed_instance=cfg.is_exposed,
+        tunnel_mode=cfg.tunnel_mode,
+        insecure_override_until=cfg.insecure_override_until or "",
+        allowed_hosts=_build_allowed_hosts(
+            port=cfg.port,
+            extra_hosts=cfg.extra_hosts,
+            public_host=cfg.public_host,
+        ),
+        allowed_origins=_build_allowed_origins(
+            port=cfg.port,
+            extra_origins=cfg.extra_origins,
+        ),
+        port=cfg.port,
+        broadcast_inboxes=_broadcast_inboxes_from_env(),
+        read_byte_budget=_read_budget_from_env(),
     )
-    is_exposed = _compute_is_exposed(
-        host=eff_host,
-        public_host=eff_public,
-        extra_hosts=extra_hosts,
-        has_active_keys=has_active_keys,
-    )
-
-    if not is_loopback and not allow_non_loopback and not has_active_keys:
-        raise SystemExit(
-            f"Refusing to bind server to non-loopback host {eff_host!r} without active auth keys. "
-            "Keep AGENT_BUS_HOST=127.0.0.1 (default), or configure auth_keys.json in enforce mode."
-        )
-
-    if eff_mode == "enforce" and not has_active_keys:
-        raise SystemExit(
-            "Refusing to start with AGENT_BUS_AUTH_MODE='enforce' when no active keys exist in auth_keys.json."
-        )
-
-    try:
-        resolve_effective_auth_mode(
-            explicit_mode=eff_mode or None,
-            has_active_keys=has_active_keys,
-            is_exposed=is_exposed,
-            insecure_override_until=eff_override or None,
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
 
 
 def build_server_instance(
@@ -330,68 +661,27 @@ def build_server_instance(
     extra_hosts: list[str] | None = None,
     extra_origins: list[str] | None = None,
     public_host: str | None = None,
+    tunnel_mode: str | None = None,
     insecure_override_until: str | None = None,
     check_key_file_perms: bool = True,
 ) -> AuthenticatedBusInstance:
     """Build the unified authenticated bus instance used by CLI and module exports."""
-    eff_db = (
-        Path(os.environ.get("AGENT_BUS_DB", DB_PATH))
-        if db_path is None
-        else Path(db_path)
-    )
-    eff_host = (os.environ.get("AGENT_BUS_HOST", HOST) if host is None else host).strip()
-    eff_port = (
-        int(os.environ.get("AGENT_BUS_PORT", str(PORT))) if port is None else int(port)
-    )
-    if auth_keys_path is None:
-        eff_keys, inferred_explicit = _discover_auth_keys_path(db_path=eff_db)
-        eff_explicit = (
-            inferred_explicit if is_explicit_keys is None else bool(is_explicit_keys)
-        )
-    else:
-        eff_keys = Path(auth_keys_path)
-        eff_explicit = True if is_explicit_keys is None else bool(is_explicit_keys)
-
-    eff_public = (
-        os.environ.get("AGENT_BUS_PUBLIC_HOST", "")
-        if public_host is None
-        else public_host
-    ).strip()
-    has_active_keys = _probe_has_active_keys(
-        eff_keys, is_explicit=eff_explicit, check_perms=check_key_file_perms
-    )
-    is_exposed = _compute_is_exposed(
-        host=eff_host,
-        public_host=eff_public,
-        extra_hosts=extra_hosts,
-        has_active_keys=has_active_keys,
-    )
-
-    eff_log_dir = log_dir
-    if eff_log_dir is None:
-        env_log = os.environ.get("AGENT_BUS_LOG_DIR", "").strip()
-        if env_log:
-            eff_log_dir = Path(env_log)
-
-    return AuthenticatedBusInstance(
-        db_path=eff_db,
-        auth_keys_path=eff_keys,
-        mode=mode,
-        log_dir=eff_log_dir,
-        check_key_file_perms=check_key_file_perms,
-        allow_missing_keys=not eff_explicit,
-        is_exposed_instance=is_exposed,
+    cfg = resolve_server_config(
+        host=host,
+        port=port,
+        db_path=db_path,
+        auth_keys_path=auth_keys_path,
+        is_explicit_keys=is_explicit_keys,
+        explicit_mode=mode,
         insecure_override_until=insecure_override_until,
-        allowed_hosts=_build_allowed_hosts(
-            port=eff_port, extra_hosts=extra_hosts, public_host=eff_public or None
-        ),
-        allowed_origins=_build_allowed_origins(
-            port=eff_port, extra_origins=extra_origins
-        ),
-        port=eff_port,
-        broadcast_inboxes=_broadcast_inboxes_from_env(),
-        read_byte_budget=_read_budget_from_env(),
+        public_host=public_host,
+        extra_hosts=extra_hosts,
+        extra_origins=extra_origins,
+        tunnel_mode=tunnel_mode,
+        log_dir=log_dir,
+        check_key_file_perms=check_key_file_perms,
     )
+    return _build_instance_from_config(cfg)
 
 
 _DEFAULT_INSTANCE: AuthenticatedBusInstance | None = None
@@ -451,38 +741,44 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--host",
-        default=os.environ.get("AGENT_BUS_HOST", HOST),
-        help="Bind host (default 127.0.0.1)",
+        default=None,
+        help="Bind host (overrides AGENT_BUS_HOST; default 127.0.0.1)",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("AGENT_BUS_PORT", str(PORT))),
-        help="Bind port (default 8765)",
+        default=None,
+        help="Bind port (overrides AGENT_BUS_PORT; default 8765)",
     )
     parser.add_argument(
         "--db",
         type=Path,
-        default=Path(os.environ.get("AGENT_BUS_DB", DB_PATH)),
-        help="SQLite mailbox path",
+        default=None,
+        help="SQLite mailbox path (overrides AGENT_BUS_DB)",
     )
     parser.add_argument(
         "--auth-keys",
         type=Path,
         default=None,
-        help="Path to protected auth_keys.json registry",
+        help="Path to protected auth_keys.json registry (overrides AGENT_BUS_AUTH_KEYS)",
     )
     parser.add_argument(
         "--auth-mode",
         choices=("off", "shadow", "enforce"),
         default=None,
-        help="Auth mode override (auto-enforces whenever active keys exist)",
+        help="Auth mode override (overrides AGENT_BUS_AUTH_MODE; auto-enforces whenever active keys exist)",
+    )
+    parser.add_argument(
+        "--tunnel-mode",
+        choices=tuple(sorted(VALID_TUNNEL_MODES)),
+        default=None,
+        help="Declared tunnel provider (cloudflare|ngrok|tailscale; requires enforce, active keys, and --public-host)",
     )
     parser.add_argument(
         "--log-dir",
         type=Path,
         default=None,
-        help="Directory for sanitized rotating JSONL auth logs",
+        help="Directory for sanitized rotating JSONL auth logs (overrides AGENT_BUS_LOG_DIR)",
     )
     parser.add_argument(
         "--allow-insecure-override-until",
@@ -491,20 +787,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--public-host",
-        default=os.environ.get("AGENT_BUS_PUBLIC_HOST", "").strip() or None,
-        help="Explicit public hostname (marks instance exposed and adds to DNS-rebinding allowlist)",
+        default=None,
+        help="Explicit bare RFC public hostname (marks instance exposed and adds to DNS-rebinding allowlist)",
     )
     parser.add_argument(
         "--allowed-host",
         action="append",
-        default=[],
-        help="Additional allowed Host header entry (repeatable)",
+        default=None,
+        help="Additional allowed bare RFC Host header entry (repeatable; overrides AGENT_BUS_ALLOWED_HOSTS)",
     )
     parser.add_argument(
         "--allowed-origin",
+        "--allowed-origins",
         action="append",
-        default=[],
-        help="Additional allowed browser Origin header entry (repeatable; opt-in only)",
+        dest="allowed_origin",
+        default=None,
+        help="Additional allowed browser Origin entry (repeatable; opt-in only, never '*'; overrides AGENT_BUS_ALLOWED_ORIGINS)",
     )
     return parser.parse_args(argv)
 
@@ -512,40 +810,33 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     """Run the unified authenticated agent-bus MCP server via uvicorn."""
     args = _parse_args(argv)
+    eff_db = _resolve_db_path(args.db)
     eff_keys, is_explicit = _discover_auth_keys_path(
-        db_path=args.db, explicit_auth_keys=args.auth_keys
+        db_path=eff_db, explicit_auth_keys=args.auth_keys
     )
-    _validate_runtime_posture(
+    cfg = _validate_runtime_posture(
         host=args.host,
+        port=args.port,
+        db_path=eff_db,
         auth_keys_path=eff_keys,
         is_explicit_keys=is_explicit,
         explicit_mode=args.auth_mode,
         insecure_override_until=args.allow_insecure_override_until,
         public_host=args.public_host,
         extra_hosts=args.allowed_host,
-    )
-    log_dir = args.log_dir
-    if log_dir is None:
-        env_log = os.environ.get("AGENT_BUS_LOG_DIR", "").strip()
-        log_dir = Path(env_log) if env_log else (args.db.parent / "logs")
-
-    srv_instance = build_server_instance(
-        db_path=args.db,
-        auth_keys_path=eff_keys,
-        is_explicit_keys=is_explicit,
-        mode=args.auth_mode,
-        log_dir=log_dir,
-        host=args.host,
-        port=args.port,
-        extra_hosts=args.allowed_host,
         extra_origins=args.allowed_origin,
-        public_host=args.public_host,
-        insecure_override_until=args.allow_insecure_override_until,
+        tunnel_mode=args.tunnel_mode,
+        log_dir=args.log_dir,
     )
+
+    try:
+        srv_instance = _build_instance_from_config(cfg)
+    except (ValueError, PermissionError, FileNotFoundError, OSError) as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
     config = uvicorn.Config(
         srv_instance.asgi_app,
-        host=args.host,
-        port=args.port,
+        host=cfg.host,
+        port=cfg.port,
         proxy_headers=False,
         server_header=False,
     )

@@ -60,6 +60,26 @@ _LOGGER = logging.getLogger("bus_auth_server")
 
 VALID_AUTH_MODES = frozenset({"off", "shadow", "enforce"})
 VALID_SCOPES = frozenset({"bus", "facade", "service"})
+VALID_TUNNEL_MODES = frozenset({"cloudflare", "ngrok", "tailscale"})
+PROXY_FORWARDING_HEADERS = frozenset(
+    {
+        "forwarded",
+        "via",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "cf-connecting-ip",
+        "cf-ray",
+        "cf-visitor",
+        "cf-access-jwt-assertion",
+        "cdn-loop",
+        "x-real-ip",
+        "true-client-ip",
+        "tailscale-user-login",
+        "tailscale-funnel-request",
+    }
+)
 _MAX_INSECURE_OVERRIDE_SECONDS = 24 * 60 * 60
 
 
@@ -190,14 +210,30 @@ def _is_loopback_ip(ip_str: str | None) -> bool:
     if not ip_str:
         return False
     cleaned = ip_str.strip()
+    bracketed = False
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
+        bracketed = True
     if "%" in cleaned:
-        cleaned = cleaned.split("%", 1)[0]
+        addr_part, _zone = cleaned.split("%", 1)
+        try:
+            addr = ipaddress.ip_address(addr_part)
+        except ValueError:
+            return False
+        return isinstance(addr, ipaddress.IPv6Address) and addr.is_loopback
     try:
-        return ipaddress.ip_address(cleaned).is_loopback
+        addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
+    if bracketed and not isinstance(addr, ipaddress.IPv6Address):
+        return False
+    return addr.is_loopback
+
+
+def _is_valid_port_str(port_part: str) -> bool:
+    if not port_part or not port_part.isascii() or not port_part.isdigit():
+        return False
+    return 1 <= int(port_part) <= 65535
 
 
 def _is_loopback_host_header(host_header: str | None) -> bool:
@@ -212,17 +248,17 @@ def _is_loopback_host_header(host_header: str | None) -> bool:
             return False
         host_part = raw[1:end]
         rest = raw[end + 1 :]
-        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+        if rest and not (rest.startswith(":") and _is_valid_port_str(rest[1:])):
             return False
+        return _is_loopback_ip(f"[{host_part}]")
+    if raw.count(":") == 1:
+        host_part, port_part = raw.split(":", 1)
+        if not _is_valid_port_str(port_part):
+            return False
+    elif ":" in raw:
+        return False
     else:
-        if raw.count(":") == 1:
-            host_part, port_part = raw.split(":", 1)
-            if not port_part.isdigit():
-                return False
-        elif ":" in raw:
-            return False
-        else:
-            host_part = raw
+        host_part = raw
     if host_part == "localhost":
         return True
     return _is_loopback_ip(host_part)
@@ -594,11 +630,36 @@ class AuthKeyStore:
         self._reserved_service_seats: frozenset[str] = frozenset()
         self.last_reload_error: str | None = None
         if self._path is not None:
+            if os.path.islink(self._path):
+                raise PermissionError(f"refusing symlink key file: {self._path}")
             if self._allow_missing and not self._path.exists():
                 self._records = {}
                 self._stamp = None
             else:
                 self.reload()
+
+    @staticmethod
+    def _verify_posix_key_path_perms(path: Path, st: Any) -> None:
+        if st.st_mode & 0o077:
+            raise PermissionError(
+                f"key file {path} mode {oct(stat.S_IMODE(st.st_mode))} permits group/other access"
+            )
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"key file {path} owner uid={st.st_uid} != current uid={os.getuid()}"
+            )
+        parent = path.parent
+        parent_st = os.lstat(parent)
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise PermissionError(f"key parent is not a directory: {parent}")
+        if hasattr(os, "getuid") and parent_st.st_uid != os.getuid():
+            raise PermissionError(
+                f"key directory {parent} owner uid={parent_st.st_uid} != current uid={os.getuid()}"
+            )
+        if parent_st.st_mode & 0o077:
+            raise PermissionError(
+                f"key directory {parent} mode {oct(stat.S_IMODE(parent_st.st_mode))} permits group/other access"
+            )
 
     def _check_path_and_parent_security(self, path: Path) -> os.stat_result:
         if ".." in path.parts:
@@ -610,7 +671,8 @@ class AuthKeyStore:
             raise PermissionError(f"refusing symlink key parent directory: {parent}")
         if os.name == "nt":
             try:
-                auth_client._check_no_reparse_ancestors(path)
+                anchored = auth_client._anchor_token_path(path)
+                auth_client._check_no_reparse_ancestors(anchored)
             except auth_client.BusAuthConfigError as exc:
                 raise PermissionError(str(exc)) from exc
         st = os.lstat(path)
@@ -618,21 +680,7 @@ class AuthKeyStore:
             raise PermissionError(f"key file is not a regular file: {path}")
         if self._check_perms:
             if os.name != "nt":
-                if st.st_mode & 0o077:
-                    raise PermissionError(
-                        f"key file {path} mode {oct(stat.S_IMODE(st.st_mode))} permits group/other access"
-                    )
-                if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                    raise PermissionError(
-                        f"key file {path} owner uid={st.st_uid} != current uid={os.getuid()}"
-                    )
-                parent_st = os.lstat(parent)
-                if not stat.S_ISDIR(parent_st.st_mode):
-                    raise PermissionError(f"key parent is not a directory: {parent}")
-                if parent_st.st_mode & 0o077:
-                    raise PermissionError(
-                        f"key directory {parent} mode {oct(stat.S_IMODE(parent_st.st_mode))} permits group/other access"
-                    )
+                self._verify_posix_key_path_perms(path, st)
             else:
                 try:
                     auth_client.verify_windows_protected_path(path, check_parent=True)
@@ -1422,6 +1470,67 @@ class BusAuthMiddleware:
         correlation_id = str(uuid.uuid4())
         mode = self.instance.effective_mode
 
+        # Undeclared-tunnel tripwire (Design §5.2): in off/shadow modes, reject
+        # non-loopback peer IPs with 403, non-loopback/missing/duplicate Host
+        # headers with 421, and any proxy forwarding header with 403 before
+        # invoking FastMCP or touching SQLite.
+        if mode in ("off", "shadow"):
+            if not peer_ip or not _is_loopback_ip(peer_ip):
+                self.instance.audit_logger.log_alarm(
+                    {
+                        "event": "undeclared_tunnel_non_loopback_peer",
+                        "ts": time.time(),
+                        "correlation_id": correlation_id,
+                        "auth_mode": mode,
+                        "peer_ip": peer_ip,
+                    }
+                )
+                await self._send_json(
+                    send,
+                    403,
+                    {"ok": False, "error": "forbidden"},
+                )
+                return
+
+            if host_header is None or not _is_loopback_host_header(host_header):
+                self.instance.audit_logger.log_alarm(
+                    {
+                        "event": "undeclared_tunnel_non_loopback_host",
+                        "ts": time.time(),
+                        "correlation_id": correlation_id,
+                        "auth_mode": mode,
+                        "peer_ip": peer_ip,
+                        "host_count": len(host_vals),
+                    }
+                )
+                await self._send_json(
+                    send,
+                    421,
+                    {"ok": False, "error": "misdirected_request"},
+                )
+                return
+
+            matched_forwarding = sorted(
+                hdr for hdr in PROXY_FORWARDING_HEADERS if hdr in header_lists
+            )
+            if matched_forwarding:
+                self.instance.audit_logger.log_alarm(
+                    {
+                        "event": "undeclared_tunnel_forwarding_header",
+                        "ts": time.time(),
+                        "correlation_id": correlation_id,
+                        "auth_mode": mode,
+                        "peer_ip": peer_ip,
+                        "headers": matched_forwarding,
+                    }
+                )
+                await self._send_json(
+                    send,
+                    403,
+                    {"ok": False, "error": "forbidden"},
+                )
+                return
+
         auth_vals = header_lists.get("authorization", [])
         if len(auth_vals) > 1:
             principal, auth_status = None, "malformed_token"
@@ -1546,6 +1655,7 @@ class AuthenticatedBusInstance:
         allow_missing_keys: bool = False,
         alarm_window_seconds: float = 60.0,
         is_exposed_instance: bool = False,
+        tunnel_mode: str | None = None,
         insecure_override_until: str | None = None,
         allowed_hosts: Iterable[str] | None = None,
         allowed_origins: Iterable[str] | None = None,
@@ -1560,7 +1670,15 @@ class AuthenticatedBusInstance:
         anon_flush_threshold: int = 100,
     ) -> None:
         self.db_path = Path(db_path)
-        self.is_exposed_instance = bool(is_exposed_instance)
+        cleaned_tunnel = (tunnel_mode or "").strip().lower() or None
+        if cleaned_tunnel is not None and cleaned_tunnel not in VALID_TUNNEL_MODES:
+            raise ValueError(
+                f"invalid tunnel_mode={cleaned_tunnel!r}; expected one of {sorted(VALID_TUNNEL_MODES)}"
+            )
+        self.tunnel_mode: str | None = cleaned_tunnel
+        self.is_exposed_instance = bool(is_exposed_instance) or (
+            self.tunnel_mode is not None
+        )
         if self.is_exposed_instance and not check_key_file_perms:
             raise ValueError(
                 "check_key_file_perms=False is forbidden on exposed/non-loopback instances"
@@ -1688,6 +1806,8 @@ class AuthenticatedBusInstance:
                 return "enforce"
             return self._configured_mode
         if self._configured_mode != "enforce" and self.key_store.has_active_keys():
+            with self._override_lock:
+                self._configured_mode = "enforce"
             return "enforce"
         return self._configured_mode
 
