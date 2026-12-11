@@ -78,12 +78,18 @@ def _read_budget_from_env() -> int:
     return max(1_000, value)
 
 
+def _unread_warn_seconds_from_env() -> int:
+    try:
+        value = int(os.environ.get("AGENT_BUS_UNREAD_WARN_SECONDS", "3600"))
+    except ValueError:
+        return 3600
+    return max(0, value)
+
+
 BROADCAST_INBOXES = _broadcast_inboxes_from_env()
 WAKE_PAGE_MAX = 200
 STALE_RECIPIENT_WARN_SECONDS = 86400
-UNREAD_RECIPIENT_WARN_SECONDS = max(
-    0, int(os.environ.get("AGENT_BUS_UNREAD_WARN_SECONDS", "3600"))
-)
+UNREAD_RECIPIENT_WARN_SECONDS = _unread_warn_seconds_from_env()
 POLLER_LIVE_PHRASING_SECONDS = 600
 PRESENCE_STATUSES: tuple[str, ...] = ("blocked-on-operator",)
 PRESENCE_STATUS_MAX_SECONDS = 43_200
@@ -393,6 +399,11 @@ _AUTH_CTX: contextvars.ContextVar[AuthContext | None] = contextvars.ContextVar(
 )
 
 
+def _default_machine_from_env() -> str:
+    broadcasts = _broadcast_inboxes_from_env()
+    return "fleet-primary" if "fleet-primary" in broadcasts else sorted(broadcasts)[0]
+
+
 def mint_token(
     *,
     seat: str,
@@ -428,7 +439,9 @@ def mint_token(
     if resolved_scope == "service":
         resolved_kind = "service" if principal_kind is None else principal_kind
         resolved_class = "service" if client_class is None else client_class
-        resolved_machine = "fleet-primary" if machine is None else machine
+        resolved_machine = (
+            _default_machine_from_env() if machine is None else machine
+        )
     elif resolved_scope == "facade":
         resolved_kind = "facade" if principal_kind is None else principal_kind
         resolved_class = "facade" if client_class is None else client_class
@@ -436,7 +449,9 @@ def mint_token(
     else:
         resolved_kind = "seat" if principal_kind is None else principal_kind
         resolved_class = "interactive" if client_class is None else client_class
-        resolved_machine = "fleet-primary" if machine is None else machine
+        resolved_machine = (
+            _default_machine_from_env() if machine is None else machine
+        )
 
     kid = key_id or f"k{secrets.token_hex(4)}"
     secret = secrets.token_urlsafe(32)
@@ -562,6 +577,7 @@ class AuthKeyStore:
         *,
         allowed_seats: Iterable[str] | None = None,
         check_perms: bool = True,
+        allow_missing: bool = False,
         on_reload_error: Callable[[str], None] | None = None,
     ) -> None:
         self._path = Path(keys_path) if keys_path is not None else None
@@ -569,13 +585,19 @@ class AuthKeyStore:
             frozenset(allowed_seats) if allowed_seats is not None else None
         )
         self._check_perms = check_perms
+        self._allow_missing = bool(allow_missing)
+        self._ever_loaded = False
         self._on_reload_error = on_reload_error
         self._stamp: tuple[int, int, int, int, int] | None = None
         self._records: dict[str, _KeyRecord] = {}
         self._reserved_service_seats: frozenset[str] = frozenset()
         self.last_reload_error: str | None = None
         if self._path is not None:
-            self.reload()
+            if self._allow_missing and not self._path.exists():
+                self._records = {}
+                self._stamp = None
+            else:
+                self.reload()
 
     def _check_path_and_parent_security(self, path: Path) -> os.stat_result:
         if ".." in path.parts:
@@ -700,6 +722,7 @@ class AuthKeyStore:
             st.st_size,
             st.st_mode,
         )
+        self._ever_loaded = True
         self.last_reload_error = None
         return [dict(item) for item in entries]
 
@@ -826,9 +849,24 @@ class AuthKeyStore:
                 )
             allowed_recipients = frozenset(raw_recipients)
 
-            machine = str(item.get("machine", "external" if scope == "facade" else "fleet-primary"))
+            machine = str(
+                item.get(
+                    "machine",
+                    "external"
+                    if scope == "facade"
+                    else sorted(broadcast_set)[0],
+                )
+            )
 
             if scope == "service":
+                if FACADE_SEAT_RE.fullmatch(seat):
+                    raise ValueError(
+                        f"service key {kid!r} cannot use facade-reserved 'ext-*' prefix"
+                    )
+                if machine not in broadcast_set:
+                    raise ValueError(
+                        f"service key {kid!r} machine {machine!r} must be a configured broadcast inbox"
+                    )
                 if principal_kind != "service" or client_class != "service":
                     raise ValueError(
                         "auth_keys.json service scope requires principal_kind='service' and client_class='service'"
@@ -879,6 +917,14 @@ class AuthKeyStore:
                             f"facade key {kid!r} allowed_recipients cannot include broadcast/reserved name {rec!r}"
                         )
             else:
+                if FACADE_SEAT_RE.fullmatch(seat):
+                    raise ValueError(
+                        f"bus key {kid!r} cannot use facade-reserved 'ext-*' prefix"
+                    )
+                if machine not in broadcast_set:
+                    raise ValueError(
+                        f"bus key {kid!r} machine {machine!r} must be a configured broadcast inbox"
+                    )
                 if principal_kind != "seat" or client_class in ("service", "facade"):
                     raise ValueError(
                         f"bus key {kid!r} requires principal_kind='seat' and non-service/facade client_class"
@@ -947,7 +993,12 @@ class AuthKeyStore:
                 self.reload()
         except (PermissionError, ValueError, KeyError, TypeError, OSError) as exc:
             if isinstance(exc, FileNotFoundError):
-                # Loss of the configured registry revokes availability of its keys.
+                # Watching a default sibling path that has not been minted yet is not an error.
+                if self._allow_missing and not self._ever_loaded:
+                    self._records = {}
+                    self._stamp = None
+                    return
+                # Loss of a previously loaded registry revokes availability of its keys.
                 # Reservations remain in effect independently.
                 self._records = {}
                 self._stamp = None
@@ -1400,7 +1451,12 @@ class BusAuthMiddleware:
                 auth_result="probe_406" if is_liveness_probe else auth_status,
                 peer_ip=peer_ip,
             )
-            if not self.instance.anon_reject_bucket.allow():
+            bucket = (
+                self.instance.probe_406_bucket
+                if is_liveness_probe
+                else self.instance.anon_reject_bucket
+            )
+            if not bucket.allow():
                 await self._send_json(
                     send,
                     429,
@@ -1433,6 +1489,15 @@ class BusAuthMiddleware:
             return
 
         if principal is not None:
+            if not self.instance.per_key_limiter.allow(principal.key_id):
+                await self._send_json(
+                    send,
+                    429,
+                    {"ok": False, "error": "rate_limited"},
+                    extra_headers=[(b"retry-after", b"1")],
+                )
+                return
+
             if principal.scope == "service" and (
                 self.instance.is_exposed_instance
                 or not _is_loopback_ip(peer_ip)
@@ -1453,15 +1518,6 @@ class BusAuthMiddleware:
                     send,
                     403,
                     {"ok": False, "error": "forbidden"},
-                )
-                return
-
-            if not self.instance.per_key_limiter.allow(principal.key_id):
-                await self._send_json(
-                    send,
-                    429,
-                    {"ok": False, "error": "rate_limited"},
-                    extra_headers=[(b"retry-after", b"1")],
                 )
                 return
 
@@ -1486,6 +1542,7 @@ class AuthenticatedBusInstance:
         allowed_seats: Iterable[str] | None = None,
         log_dir: Path | None = None,
         check_key_file_perms: bool = True,
+        allow_missing_keys: bool = False,
         alarm_window_seconds: float = 60.0,
         is_exposed_instance: bool = False,
         insecure_override_until: str | None = None,
@@ -1503,6 +1560,10 @@ class AuthenticatedBusInstance:
     ) -> None:
         self.db_path = Path(db_path)
         self.is_exposed_instance = bool(is_exposed_instance)
+        if self.is_exposed_instance and not check_key_file_perms:
+            raise ValueError(
+                "check_key_file_perms=False is forbidden on exposed/non-loopback instances"
+            )
         self.port = int(port)
         self._allowed_hosts = (
             list(allowed_hosts)
@@ -1535,6 +1596,9 @@ class AuthenticatedBusInstance:
         self.anon_reject_bucket = _TokenBucket(
             anon_reject_rate_per_sec, anon_reject_burst
         )
+        self.probe_406_bucket = _TokenBucket(
+            anon_reject_rate_per_sec, anon_reject_burst
+        )
         self.per_key_limiter = _PerKeyRateLimiter(
             per_key_rate_per_sec, per_key_burst
         )
@@ -1542,6 +1606,7 @@ class AuthenticatedBusInstance:
             auth_keys_path,
             allowed_seats=allowed_seats,
             check_perms=check_key_file_perms,
+            allow_missing=allow_missing_keys,
             on_reload_error=self._log_key_reload_failure,
         )
         explicit_mode = (
@@ -1552,14 +1617,23 @@ class AuthenticatedBusInstance:
             if insecure_override_until is None
             else insecure_override_until
         )
+        now_wall = time.time()
         resolved_mode, override_deadline = resolve_effective_auth_mode(
             explicit_mode=explicit_mode,
             has_active_keys=self.key_store.has_active_keys(),
             is_exposed=self.is_exposed_instance,
             insecure_override_until=override_raw,
+            now=now_wall,
         )
         self._configured_mode = resolved_mode
         self.insecure_override_until = override_deadline
+        self._override_monotonic_deadline: float | None = (
+            time.monotonic() + max(0.0, override_deadline - now_wall)
+            if override_deadline is not None
+            else None
+        )
+        self._override_lock = threading.Lock()
+        self._override_expired_alarmed = False
         self.enforce_seats = frozenset(s.strip() for s in enforce_seats if s.strip())
         self.tools: dict[str, Callable[..., Any]] = {}
         self.mcp = self._build_mcp()
@@ -1571,15 +1645,48 @@ class AuthenticatedBusInstance:
         self.inner_app = self.mcp.streamable_http_app()
         self.middleware = BusAuthMiddleware(self.inner_app, self)
         self.asgi_app = self.middleware
+        if self._configured_mode != "enforce" and self.insecure_override_until is not None:
+            self.audit_logger.log_alarm(
+                {
+                    "event": "insecure_override_active",
+                    "mode": self._configured_mode,
+                    "override_until": self.insecure_override_until,
+                    "active_keys": self.key_store.active_key_count(),
+                    "ts": now_wall,
+                }
+            )
 
     @property
     def mode(self) -> str:
-        """Current auth mode; automatically snaps back to 'enforce' when an override expires."""
+        """Current auth mode: live auto-enforce on active keys + alarmed override snapback."""
         if (
             self.insecure_override_until is not None
             and self._configured_mode != "enforce"
-            and time.time() >= self.insecure_override_until
         ):
+            now_wall = time.time()
+            mono_expired = (
+                self._override_monotonic_deadline is not None
+                and time.monotonic() >= self._override_monotonic_deadline
+            )
+            if now_wall >= self.insecure_override_until or mono_expired:
+                emit_alarm = False
+                with self._override_lock:
+                    if not self._override_expired_alarmed:
+                        self._override_expired_alarmed = True
+                        emit_alarm = True
+                if emit_alarm:
+                    self.audit_logger.log_alarm(
+                        {
+                            "event": "insecure_override_expired",
+                            "previous_mode": self._configured_mode,
+                            "new_mode": "enforce",
+                            "override_until": self.insecure_override_until,
+                            "ts": now_wall,
+                        }
+                    )
+                return "enforce"
+            return self._configured_mode
+        if self._configured_mode != "enforce" and self.key_store.has_active_keys():
             return "enforce"
         return self._configured_mode
 
@@ -1622,7 +1729,16 @@ class AuthenticatedBusInstance:
             c.close()
 
     def _init_db(self) -> None:
+        parent_existed = self.db_path.parent.exists()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            if os.name != "nt":
+                os.chmod(self.db_path.parent, 0o700)
+            else:
+                try:
+                    auth_client.protect_windows_path(self.db_path.parent, is_dir=True)
+                except (PermissionError, OSError, auth_client.BusAuthConfigError):
+                    pass
         with self._conn() as c:
             c.execute("BEGIN")
             c.execute(
@@ -2103,7 +2219,9 @@ class AuthenticatedBusInstance:
             return p.seat, None, False
 
         allowed_match = raw_claimed == p.seat or (
-            allow_machine_broadcast and raw_claimed == p.machine
+            allow_machine_broadcast
+            and raw_claimed == p.machine
+            and p.machine in self.broadcast_inboxes
         )
         if not allowed_match:
             if enforced:
@@ -3053,7 +3171,11 @@ class AuthenticatedBusInstance:
                     row["to_agent"],
                     row["from_agent"],
                 )
-                is_broadcast = row is not None and row["to_agent"] == p.machine
+                is_broadcast = (
+                    row is not None
+                    and row["to_agent"] == p.machine
+                    and p.machine in inst.broadcast_inboxes
+                )
                 is_reviewer = (
                     row is not None
                     and "reviewer" in p.roles

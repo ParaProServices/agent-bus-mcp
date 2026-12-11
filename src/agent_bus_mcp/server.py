@@ -20,8 +20,18 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import uvicorn
+
+if TYPE_CHECKING:
+    from mcp.server.fastmcp import FastMCP
+
+    from agent_bus_mcp.auth_server import AuthenticatedBusInstance, BusAuthMiddleware
+
+    instance: AuthenticatedBusInstance
+    mcp: FastMCP
+    asgi_app: BusAuthMiddleware
 
 from agent_bus_mcp._credentials import credential_shape as _credential_shape
 from agent_bus_mcp.auth_server import BROADCAST_WAKE_MAX_AGE_S as BROADCAST_WAKE_MAX_AGE_S
@@ -96,16 +106,19 @@ def _is_loopback_bind_host(host: str) -> bool:
 
 def _discover_auth_keys_path(
     *, db_path: Path, explicit_auth_keys: str | Path | None = None
-) -> Path | None:
+) -> tuple[Path, bool]:
+    """Return ``(keys_path, is_explicit)``.
+
+    Always watches the default sibling ``<db_dir>/auth_keys.json`` when no
+    explicit path is configured (``is_explicit=False``), so minting the first
+    key after server startup automatically transitions the bus to ``enforce``.
+    """
     if explicit_auth_keys is not None and str(explicit_auth_keys).strip():
-        return Path(explicit_auth_keys)
+        return Path(explicit_auth_keys), True
     env_keys = os.environ.get("AGENT_BUS_AUTH_KEYS", "").strip()
     if env_keys:
-        return Path(env_keys)
-    sibling = db_path.parent / "auth_keys.json"
-    if sibling.exists():
-        return sibling
-    return None
+        return Path(env_keys), True
+    return db_path.parent / "auth_keys.json", False
 
 
 def _build_allowed_hosts(
@@ -186,10 +199,46 @@ def _build_allowed_origins(
     return list(dict.fromkeys(origins))
 
 
+def _compute_is_exposed(
+    *,
+    host: str,
+    public_host: str,
+    extra_hosts: list[str] | None,
+    has_active_keys: bool,
+) -> bool:
+    is_loopback = _is_loopback_bind_host(host)
+    non_loopback_hosts = _has_non_loopback_allowed_hosts(extra_hosts)
+    allow_non_loopback = (
+        os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip() == "1"
+    )
+    # Any public host, non-loopback ALLOWED_HOSTS, or non-loopback bind host marks
+    # the instance exposed (only legacy AGENT_BUS_ALLOW_NON_LOOPBACK=1 with 0 active
+    # keys preserves v0.1's unauthenticated non-loopback escape hatch until Step 2).
+    return (
+        bool(public_host)
+        or non_loopback_hosts
+        or (not is_loopback and (has_active_keys or not allow_non_loopback))
+    )
+
+
+def _probe_has_active_keys(
+    keys_path: Path, *, is_explicit: bool, check_perms: bool = True
+) -> bool:
+    from agent_bus_mcp.auth_server import AuthKeyStore
+
+    if not keys_path.exists():
+        if is_explicit:
+            raise FileNotFoundError(f"Configured auth_keys.json does not exist: {keys_path}")
+        return False
+    store = AuthKeyStore(keys_path, check_perms=check_perms)
+    return store.has_active_keys()
+
+
 def _validate_runtime_posture(
     *,
     host: str | None = None,
     auth_keys_path: Path | None = None,
+    is_explicit_keys: bool | None = None,
     explicit_mode: str | None = None,
     insecure_override_until: str | None = None,
     public_host: str | None = None,
@@ -215,38 +264,35 @@ def _validate_runtime_posture(
         else public_host
     ).strip()
 
-    eff_keys = auth_keys_path
-    if eff_keys is None:
-        eff_keys = _discover_auth_keys_path(
+    if auth_keys_path is None:
+        eff_keys, inferred_explicit = _discover_auth_keys_path(
             db_path=Path(os.environ.get("AGENT_BUS_DB", DB_PATH))
         )
+        eff_explicit = (
+            inferred_explicit if is_explicit_keys is None else bool(is_explicit_keys)
+        )
+    else:
+        eff_keys = Path(auth_keys_path)
+        eff_explicit = True if is_explicit_keys is None else bool(is_explicit_keys)
 
-    has_active_keys = False
-    if eff_keys is not None:
-        if not eff_keys.exists():
-            raise SystemExit(f"Configured auth_keys.json does not exist: {eff_keys}")
-        from agent_bus_mcp.auth_server import AuthKeyStore
-
-        try:
-            store = AuthKeyStore(eff_keys)
-            has_active_keys = store.has_active_keys()
-        except Exception as exc:
-            raise SystemExit(
-                f"Invalid auth_keys.json ({type(exc).__name__})."
-            ) from exc
+    try:
+        has_active_keys = _probe_has_active_keys(
+            eff_keys, is_explicit=eff_explicit, check_perms=True
+        )
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+    except Exception as exc:
+        raise SystemExit(f"Invalid auth_keys.json ({type(exc).__name__}).") from exc
 
     is_loopback = _is_loopback_bind_host(eff_host)
-    non_loopback_hosts = _has_non_loopback_allowed_hosts(extra_hosts)
     allow_non_loopback = (
         os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip() == "1"
     )
-    # Any public host, non-loopback ALLOWED_HOSTS, or non-loopback bind host marks
-    # the instance exposed (only legacy AGENT_BUS_ALLOW_NON_LOOPBACK=1 without keys
-    # preserves v0.1's unauthenticated non-loopback escape hatch until Step 2 removes it).
-    is_exposed = (
-        bool(eff_public)
-        or non_loopback_hosts
-        or (not is_loopback and (has_active_keys or not allow_non_loopback))
+    is_exposed = _compute_is_exposed(
+        host=eff_host,
+        public_host=eff_public,
+        extra_hosts=extra_hosts,
+        has_active_keys=has_active_keys,
     )
 
     if not is_loopback and not allow_non_loopback and not has_active_keys:
@@ -275,6 +321,7 @@ def build_server_instance(
     *,
     db_path: Path | None = None,
     auth_keys_path: Path | None = None,
+    is_explicit_keys: bool | None = None,
     mode: str | None = None,
     log_dir: Path | None = None,
     host: str | None = None,
@@ -295,23 +342,28 @@ def build_server_instance(
     eff_port = (
         int(os.environ.get("AGENT_BUS_PORT", str(PORT))) if port is None else int(port)
     )
-    eff_keys = _discover_auth_keys_path(
-        db_path=eff_db, explicit_auth_keys=auth_keys_path
-    )
+    if auth_keys_path is None:
+        eff_keys, inferred_explicit = _discover_auth_keys_path(db_path=eff_db)
+        eff_explicit = (
+            inferred_explicit if is_explicit_keys is None else bool(is_explicit_keys)
+        )
+    else:
+        eff_keys = Path(auth_keys_path)
+        eff_explicit = True if is_explicit_keys is None else bool(is_explicit_keys)
+
     eff_public = (
         os.environ.get("AGENT_BUS_PUBLIC_HOST", "")
         if public_host is None
         else public_host
     ).strip()
-    allow_non_loopback = (
-        os.environ.get("AGENT_BUS_ALLOW_NON_LOOPBACK", "").strip() == "1"
+    has_active_keys = _probe_has_active_keys(
+        eff_keys, is_explicit=eff_explicit, check_perms=check_key_file_perms
     )
-    non_loopback_hosts = _has_non_loopback_allowed_hosts(extra_hosts)
-    is_loopback = _is_loopback_bind_host(eff_host)
-    is_exposed = (
-        bool(eff_public)
-        or non_loopback_hosts
-        or (not is_loopback and (eff_keys is not None or not allow_non_loopback))
+    is_exposed = _compute_is_exposed(
+        host=eff_host,
+        public_host=eff_public,
+        extra_hosts=extra_hosts,
+        has_active_keys=has_active_keys,
     )
 
     eff_log_dir = log_dir
@@ -326,6 +378,7 @@ def build_server_instance(
         mode=mode,
         log_dir=eff_log_dir,
         check_key_file_perms=check_key_file_perms,
+        allow_missing_keys=not eff_explicit,
         is_exposed_instance=is_exposed,
         insecure_override_until=insecure_override_until,
         allowed_hosts=_build_allowed_hosts(
@@ -340,43 +393,54 @@ def build_server_instance(
     )
 
 
-def _create_default_instance() -> AuthenticatedBusInstance:
-    """Create module-level default instance for direct in-process/test imports."""
-    eff_db = Path(DB_PATH)
-    eff_keys = _discover_auth_keys_path(db_path=eff_db)
-    explicit_mode = os.environ.get("AGENT_BUS_AUTH_MODE")
-    if explicit_mode is None and eff_keys is None:
-        explicit_mode = "off"
-    return AuthenticatedBusInstance(
-        db_path=eff_db,
-        auth_keys_path=eff_keys,
-        mode=explicit_mode,
-        allowed_hosts=_build_allowed_hosts(port=PORT),
-        allowed_origins=_build_allowed_origins(port=PORT),
-        port=PORT,
-        broadcast_inboxes=BROADCAST_INBOXES,
-        read_byte_budget=READ_INBOX_BYTE_BUDGET,
-    )
+_DEFAULT_INSTANCE: AuthenticatedBusInstance | None = None
 
 
-# Module-level unified instance & tool bindings (single source of truth).
-instance = _create_default_instance()
-mcp = instance.mcp
-asgi_app = instance.asgi_app
+def _get_default_instance() -> AuthenticatedBusInstance:
+    """Lazily construct the module-level unified instance on first attribute/tool access.
 
-whoami = instance.tools["whoami"]
-ping = instance.tools["ping"]
-send_message = instance.tools["send_message"]
-read_inbox = instance.tools["read_inbox"]
-read_inbox_ids = instance.tools["read_inbox_ids"]
-read_inbox_status = instance.tools["read_inbox_status"]
-read_broadcast_headers = instance.tools["read_broadcast_headers"]
-read_broadcast_wake_ids = instance.tools["read_broadcast_wake_ids"]
-get_message = instance.tools["get_message"]
-ack_message = instance.tools["ack_message"]
-complete_message = instance.tools["complete_message"]
-read_changelog = instance.tools["read_changelog"]
-list_agents = instance.tools["list_agents"]
+    Deferring construction avoids touching ``~/.agent-bus`` on import and ensures
+    CLI arguments are parsed before any instance or DB is opened. Delegates to
+    ``build_server_instance()`` so ``asgi_app`` honors all host/exposure env vars.
+    """
+    global _DEFAULT_INSTANCE
+    if _DEFAULT_INSTANCE is None:
+        _DEFAULT_INSTANCE = build_server_instance()
+    return _DEFAULT_INSTANCE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "instance":
+        return _get_default_instance()
+    if name == "mcp":
+        return _get_default_instance().mcp
+    if name == "asgi_app":
+        return _get_default_instance().asgi_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _make_lazy_tool(tool_name: str) -> Any:
+    def _dispatch(*args: Any, **kwargs: Any) -> Any:
+        return _get_default_instance().tools[tool_name](*args, **kwargs)
+
+    _dispatch.__name__ = tool_name
+    _dispatch.__qualname__ = tool_name
+    return _dispatch
+
+
+whoami = _make_lazy_tool("whoami")
+ping = _make_lazy_tool("ping")
+send_message = _make_lazy_tool("send_message")
+read_inbox = _make_lazy_tool("read_inbox")
+read_inbox_ids = _make_lazy_tool("read_inbox_ids")
+read_inbox_status = _make_lazy_tool("read_inbox_status")
+read_broadcast_headers = _make_lazy_tool("read_broadcast_headers")
+read_broadcast_wake_ids = _make_lazy_tool("read_broadcast_wake_ids")
+get_message = _make_lazy_tool("get_message")
+ack_message = _make_lazy_tool("ack_message")
+complete_message = _make_lazy_tool("complete_message")
+read_changelog = _make_lazy_tool("read_changelog")
+list_agents = _make_lazy_tool("list_agents")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -447,12 +511,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     """Run the unified authenticated agent-bus MCP server via uvicorn."""
     args = _parse_args(argv)
-    eff_keys = _discover_auth_keys_path(
+    eff_keys, is_explicit = _discover_auth_keys_path(
         db_path=args.db, explicit_auth_keys=args.auth_keys
     )
     _validate_runtime_posture(
         host=args.host,
         auth_keys_path=eff_keys,
+        is_explicit_keys=is_explicit,
         explicit_mode=args.auth_mode,
         insecure_override_until=args.allow_insecure_override_until,
         public_host=args.public_host,
@@ -466,6 +531,7 @@ def main(argv: list[str] | None = None) -> None:
     srv_instance = build_server_instance(
         db_path=args.db,
         auth_keys_path=eff_keys,
+        is_explicit_keys=is_explicit,
         mode=args.auth_mode,
         log_dir=log_dir,
         host=args.host,

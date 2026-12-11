@@ -91,6 +91,34 @@ def _ensure_private_directory(path: Path) -> None:
             os.chmod(path, 0o700)
         else:
             auth_client.protect_windows_path(path, is_dir=True)
+    else:
+        # If an existing directory (such as a default ~/.agent-bus created by the server)
+        # is owned by the current user and has no symlink/reparse point, tighten its ACL
+        # before verifying so first-time minting succeeds smoothly without adopting another
+        # user's directory.
+        if os.name != "nt":
+            if path.resolve(strict=True) != path:
+                raise ValueError(
+                    "use an absolute directory path without symlinks or traversal"
+                )
+            info = path.stat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                raise PermissionError(
+                    "directory must be private and owned by the current user"
+                )
+            if info.st_mode & 0o077:
+                os.chmod(path, 0o700)
+        else:
+            try:
+                auth_client.verify_windows_owner(path)
+            except auth_client.BusAuthConfigError as exc:
+                raise PermissionError(str(exc)) from exc
+            if not path.is_dir():
+                raise PermissionError("directory must exist and be a directory")
+            try:
+                auth_client._verify_windows_dacl(auth_client._anchor_token_path(path))
+            except auth_client.BusAuthConfigError:
+                auth_client.protect_windows_path(path, is_dir=True)
     _check_private_directory(path)
 
 
@@ -325,6 +353,8 @@ def _validate_and_mint(
         client_class = "facade"
         principal_kind = "facade"
     elif scope == "service":
+        if server.FACADE_SEAT_RE.fullmatch(seat):
+            raise ValueError("service seats cannot use facade-reserved 'ext-*' prefix")
         if roles:
             raise ValueError("service keys cannot carry roles")
         if not allowed_tools:
@@ -336,11 +366,23 @@ def _validate_and_mint(
             raise ValueError("service keys require an explicit expiration")
         principal_kind = "service"
         client_class = "service"
-        machine = machine or "fleet-primary"
+        broadcasts = server._broadcast_inboxes_from_env()
+        machine = machine or server._default_machine_from_env()
+        if machine not in broadcasts:
+            raise ValueError(
+                f"machine {machine!r} must be one of the configured broadcast inboxes"
+            )
     else:
+        if server.FACADE_SEAT_RE.fullmatch(seat):
+            raise ValueError("bus seats cannot use facade-reserved 'ext-*' prefix")
         principal_kind = "seat"
         client_class = client_class or "interactive"
-        machine = machine or "fleet-primary"
+        broadcasts = server._broadcast_inboxes_from_env()
+        machine = machine or server._default_machine_from_env()
+        if machine not in broadcasts:
+            raise ValueError(
+                f"machine {machine!r} must be one of the configured broadcast inboxes"
+            )
         if "reviewer" in roles and not allowed_threads:
             raise ValueError("reviewer role requires at least one --allow-thread")
         if allowed_tools is not None:
@@ -430,7 +472,7 @@ def _mint_service(
         seat=args.seat,
         scope="service",
         client_class="service",
-        machine="fleet-primary",
+        machine=server._default_machine_from_env(),
         roles=[],
         allowed_tools=list(args.allow_tool),
         allowed_threads=None,
@@ -664,10 +706,11 @@ def main(argv: list[str] | None = None) -> int:
         with _registry_lock(args.registry, allow_create_parent=allow_init):
             if not args.registry.exists():
                 if allow_init:
-                    server.write_auth_keys_file(args.registry, [])
+                    records = []
                 else:
                     raise FileNotFoundError(f"registry does not exist: {args.registry}")
-            records = server.AuthKeyStore.read_records(args.registry)
+            else:
+                records = server.AuthKeyStore.read_records(args.registry)
             now = time.time()
             if args.command == "mint":
                 key_id = _mint_general(args, records, now)

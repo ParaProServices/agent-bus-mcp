@@ -861,10 +861,28 @@ def test_review_folds_origins_channel_audit_admin_prevalidate_and_probe_limit(
                     assert payload["ok"] is False
                     assert payload["error"] == "forbidden_channel"
 
-                    # 4. Unauthenticated GET /mcp 406 probes consume anon_reject_bucket -> 429.
+                    # 4. Unauthenticated GET /mcp 406 probes use dedicated probe_406_bucket
+                    # so anonymous 401 floods cannot starve local liveness probes.
                     inst_ext.anon_reject_bucket = auth_server._TokenBucket(
+                        rate_per_sec=0.001, burst=1.0
+                    )
+                    inst_ext.probe_406_bucket = auth_server._TokenBucket(
                         rate_per_sec=0.001, burst=2.0
                     )
+                    # Exhaust 401 bucket first:
+                    assert (
+                        await client.post(
+                            "/mcp",
+                            json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+                        )
+                    ).status_code == 401
+                    assert (
+                        await client.post(
+                            "/mcp",
+                            json={"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
+                        )
+                    ).status_code == 429
+                    # Liveness probes still succeed up to probe_406_bucket burst, then 429:
                     assert (await client.get("/mcp")).status_code == 406
                     assert (await client.get("/mcp")).status_code == 406
                     r_429 = await client.get("/mcp")
@@ -905,3 +923,381 @@ def test_review_folds_origins_channel_audit_admin_prevalidate_and_probe_limit(
     assert rc == 1
     assert reg.read_bytes() == before_bytes
     assert not (bad_out / "bus.token").exists()
+
+
+def test_p1_1_live_auto_enforce_on_first_mint_empty_and_missing_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: minting the first active key transitions running bus to enforce without restart.
+
+    Covers both:
+    (a) explicit empty registry ``{"keys": []}`` -> mint -> anonymous gets 401;
+    (b) missing default sibling ``<db_dir>/auth_keys.json`` -> mint -> anonymous gets 401.
+    """
+    monkeypatch.delenv("AGENT_BUS_AUTH_MODE", raising=False)
+    monkeypatch.delenv("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", raising=False)
+    monkeypatch.delenv("AGENT_BUS_AUTH_KEYS", raising=False)
+
+    # (a) Explicit empty registry at startup
+    dir_a = _private_dir(tmp_path, "case_a")
+    reg_a = dir_a / "auth_keys.json"
+    auth_server.write_auth_keys_file(reg_a, [])
+    inst_a = server.build_server_instance(
+        db_path=dir_a / "bus.db",
+        auth_keys_path=reg_a,
+        log_dir=dir_a / "logs",
+        host="127.0.0.1",
+        port=18771,
+    )
+    try:
+        assert inst_a.mode == "off"
+
+        async def _run_a() -> None:
+            async with inst_a.mcp.session_manager.run():
+                transport = httpx.ASGITransport(app=inst_a.asgi_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:18771"
+                ) as client:
+                    # Before minting: anonymous succeeds in off mode
+                    r_before = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(None, host="127.0.0.1:18771"),
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    assert r_before.status_code == 200
+
+                    # Mint first active key while server is running
+                    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+                    auth_server.write_auth_keys_file(reg_a, [rec_a])
+
+                    # Without restart: anonymous is now 401, minted key is 200
+                    r_anon = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(None, host="127.0.0.1:18771"),
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    )
+                    assert r_anon.status_code == 401
+                    assert inst_a.mode == "enforce"
+
+                    r_authed = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(tok_a, host="127.0.0.1:18771"),
+                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                    )
+                    assert r_authed.status_code == 200
+
+        asyncio.run(_run_a())
+    finally:
+        inst_a.close()
+
+    # (b) Default sibling auth_keys.json absent at startup
+    dir_b = _private_dir(tmp_path, "case_b")
+    sibling_reg = dir_b / "auth_keys.json"
+    assert not sibling_reg.exists()
+    inst_b = server.build_server_instance(
+        db_path=dir_b / "bus.db",
+        log_dir=dir_b / "logs",
+        host="127.0.0.1",
+        port=18772,
+    )
+    try:
+        assert inst_b.mode == "off"
+
+        async def _run_b() -> None:
+            async with inst_b.mcp.session_manager.run():
+                transport = httpx.ASGITransport(app=inst_b.asgi_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:18772"
+                ) as client:
+                    # Before sibling exists: anonymous works and produces no reload errors
+                    r_before = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(None, host="127.0.0.1:18772"),
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    assert r_before.status_code == 200
+                    assert inst_b.key_store.last_reload_error is None
+
+                    # Mint into default sibling auth_keys.json via admin CLI
+                    out_b = dir_b / "seat-b-creds"
+                    rc = auth_admin.main(
+                        [
+                            "--registry",
+                            str(sibling_reg),
+                            "mint",
+                            "--seat",
+                            "seat-b",
+                            "--output-dir",
+                            str(out_b),
+                        ]
+                    )
+                    assert rc == 0
+                    tok_b = (out_b / "bus.token").read_text(encoding="utf-8").strip()
+
+                    # Without restart: anonymous gets 401, minted key gets 200
+                    r_anon = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(None, host="127.0.0.1:18772"),
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    )
+                    assert r_anon.status_code == 401
+                    assert inst_b.mode == "enforce"
+
+                    r_authed = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(tok_b, host="127.0.0.1:18772"),
+                        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                    )
+                    assert r_authed.status_code == 200
+
+        asyncio.run(_run_b())
+    finally:
+        inst_b.close()
+
+
+def test_p1_2_machine_must_be_broadcast_inbox_and_blocks_ext_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2 + P3-9: machine cannot point at another seat; bus/service cannot use ext-*."""
+    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", "fleet-primary")
+    reg_dir = _private_dir(tmp_path, "machine_reg")
+    reg = reg_dir / "auth_keys.json"
+
+    # Admin CLI rejects --machine seat-b (not a configured broadcast inbox)
+    rc_bad_machine = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "seat-a",
+            "--machine",
+            "seat-b",
+            "--output-dir",
+            str(reg_dir / "out-a"),
+        ]
+    )
+    assert rc_bad_machine == 1
+    assert not reg.exists()
+
+    # Admin CLI rejects bus/service seat with ext-* prefix (P3-9)
+    rc_bad_bus_ext = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "ext-sneaky",
+            "--scope",
+            "bus",
+            "--output-dir",
+            str(reg_dir / "out-ext"),
+        ]
+    )
+    assert rc_bad_bus_ext == 1
+    rc_bad_svc_ext = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "ext-svc",
+            "--scope",
+            "service",
+            "--allow-tool",
+            "whoami",
+            "--allow-tool",
+            "ping",
+            "--expires-in",
+            "1h",
+            "--output-dir",
+            str(reg_dir / "out-svc-ext"),
+        ]
+    )
+    assert rc_bad_svc_ext == 1
+
+    # Server AuthKeyStore also rejects hand-edited machine='seat-b' and ext-* bus keys
+    _, rec_bad_machine, _ = auth_server.mint_token(seat="seat-a", machine="seat-b")
+    auth_server.write_auth_keys_file(reg, [rec_bad_machine])
+    with pytest.raises(ValueError, match="configured broadcast inbox"):
+        auth_server.AuthKeyStore(reg)
+
+    _, rec_bad_ext, _ = auth_server.mint_token(seat="ext-bus", machine="fleet-primary")
+    auth_server.write_auth_keys_file(reg, [rec_bad_ext])
+    with pytest.raises(ValueError, match="ext-\\*"):
+        auth_server.AuthKeyStore(reg)
+
+
+def test_p1_3_insecure_override_accept_and_snapback_emit_alarms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3 + P3-1: insecure override logs alarms on accept and on expiry snapback."""
+    reg_dir = _private_dir(tmp_path, "override_alarms")
+    reg = reg_dir / "auth_keys.json"
+    _, rec, _ = auth_server.mint_token(seat="seat-a")
+    auth_server.write_auth_keys_file(reg, [rec])
+    log_dir = _private_dir(tmp_path, "logs")
+
+    deadline_iso = _iso_utc(time.time() + 600.0)
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus.db",
+        auth_keys_path=reg,
+        mode="off",
+        log_dir=log_dir,
+        insecure_override_until=deadline_iso,
+        is_exposed_instance=False,
+    )
+    try:
+        assert inst.mode == "off"
+        alarm_file = log_dir / "auth-alarms.jsonl"
+        assert alarm_file.exists()
+        events_accept = [
+            json.loads(line)["event"]
+            for line in alarm_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert "insecure_override_active" in events_accept
+
+        # Simulate monotonic expiry even if wall clock moved backward (P3-1)
+        assert inst._override_monotonic_deadline is not None
+        inst._override_monotonic_deadline = time.monotonic() - 1.0
+        assert inst.mode == "enforce"
+        # Calling mode again does not duplicate the expiry alarm
+        assert inst.mode == "enforce"
+
+        events_after = [
+            json.loads(line)["event"]
+            for line in alarm_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert events_after.count("insecure_override_expired") == 1
+    finally:
+        inst.close()
+
+
+def test_p2_and_bugbot_lazy_import_exposure_parity_and_rate_limit_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers P2-1, P2-3, P3-4, Bugbot #2, #3, #4, #6."""
+    # P2-1 + Bugbot #6: importing server does not create ~/.agent-bus and tolerates bad env int
+    fake_home = tmp_path / "isolated_home"
+    fake_home.mkdir()
+    env = os.environ.copy()
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
+    env["AGENT_BUS_UNREAD_WARN_SECONDS"] = "not-an-int"
+    env.pop("AGENT_BUS_DB", None)
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import agent_bus_mcp.server as s; "
+                "assert s.UNREAD_RECIPIENT_WARN_SECONDS == 3600; "
+                "assert s._DEFAULT_INSTANCE is None"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert not (fake_home / ".agent-bus").exists()
+
+    # Bugbot #3: _validate_runtime_posture and build_server_instance agree on 0 active keys
+    empty_dir = _private_dir(tmp_path, "empty_keys_dir")
+    empty_reg = empty_dir / "auth_keys.json"
+    auth_server.write_auth_keys_file(empty_reg, [])
+    monkeypatch.setenv("AGENT_BUS_ALLOW_NON_LOOPBACK", "1")
+    monkeypatch.delenv("AGENT_BUS_PUBLIC_HOST", raising=False)
+    monkeypatch.delenv("AGENT_BUS_ALLOWED_HOSTS", raising=False)
+    server._validate_runtime_posture(
+        host="0.0.0.0",
+        auth_keys_path=empty_reg,
+        explicit_mode="off",
+    )
+    inst_empty = server.build_server_instance(
+        db_path=empty_dir / "bus.db",
+        auth_keys_path=empty_reg,
+        mode="off",
+        host="0.0.0.0",
+        port=18773,
+    )
+    try:
+        assert inst_empty.is_exposed_instance is False
+        assert inst_empty.mode == "off"
+    finally:
+        inst_empty.close()
+    monkeypatch.delenv("AGENT_BUS_ALLOW_NON_LOOPBACK", raising=False)
+
+    # P3-4: exposed instance refuses check_key_file_perms=False
+    with pytest.raises(ValueError, match="check_key_file_perms=False"):
+        auth_server.AuthenticatedBusInstance(
+            db_path=tmp_path / "exposed_perms.db",
+            auth_keys_path=empty_reg,
+            is_exposed_instance=True,
+            check_key_file_perms=False,
+        )
+
+    # Bugbot #4: per-key limiter triggers 429 before service-scope 403 refusal/alarm
+    svc_dir = _private_dir(tmp_path, "svc_rl")
+    svc_reg = svc_dir / "auth_keys.json"
+    svc_tok, svc_rec, _ = auth_server.mint_token(
+        seat="svc-rl",
+        scope="service",
+        allowed_tools=["whoami", "ping"],
+        expires_at=time.time() + 3600,
+    )
+    auth_server.write_auth_keys_file(svc_reg, [svc_rec])
+    svc_logs = _private_dir(tmp_path, "svc_rl_logs")
+    inst_svc = server.build_server_instance(
+        db_path=svc_dir / "bus.db",
+        auth_keys_path=svc_reg,
+        log_dir=svc_logs,
+        host="127.0.0.1",
+        port=18774,
+        public_host="bus.example.test",
+    )
+    try:
+        inst_svc.per_key_limiter = auth_server._PerKeyRateLimiter(
+            rate_per_sec=0.001, burst=1.0
+        )
+
+        async def _run_svc_rl() -> None:
+            async with inst_svc.mcp.session_manager.run():
+                transport = httpx.ASGITransport(app=inst_svc.asgi_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:18774"
+                ) as client:
+                    # First request uses the 1 token and gets 403 (service refused on exposed)
+                    r1 = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(svc_tok, host="127.0.0.1:18774"),
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    assert r1.status_code == 403
+                    # Second request is rate-limited (429) before hitting 403/alarm
+                    r2 = await client.post(
+                        "/mcp",
+                        headers=_mcp_headers(svc_tok, host="127.0.0.1:18774"),
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    )
+                    assert r2.status_code == 429
+
+        asyncio.run(_run_svc_rl())
+        alarm_lines = (svc_logs / "auth-alarms.jsonl").read_text(encoding="utf-8").splitlines()
+        svc_alarms = [
+            json.loads(line)
+            for line in alarm_lines
+            if line.strip() and json.loads(line).get("event") == "service_scope_remote_refused"
+        ]
+        assert len(svc_alarms) == 1
+    finally:
+        inst_svc.close()
+
+    # P2-3: Windows icacls resolves under SystemRoot\System32 and owner check passes
+    if os.name == "nt":
+        icacls_path = auth_client._windows_icacls_exe()
+        assert icacls_path.lower().endswith("\\system32\\icacls.exe")
+        auth_client.verify_windows_owner(svc_reg)
