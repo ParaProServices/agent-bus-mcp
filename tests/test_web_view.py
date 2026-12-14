@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import http.client
+import os
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
@@ -20,7 +22,8 @@ RESULT_CANARY = "RESULT-CANARY-51be02"
 
 @pytest.fixture
 def bus(tmp_path):
-    """A real bus DB built by the server itself, left open so its WAL sidecars exist."""
+    """A real bus DB built by the server itself, left open (on Windows its WAL anchor keeps the
+    sidecars; on POSIX SQLite removes them on each last close and recreates them on open)."""
     inst = AuthenticatedBusInstance(
         db_path=tmp_path / "bus.db", mode="off", log_dir=tmp_path / "logs"
     )
@@ -133,6 +136,7 @@ def test_missing_database_is_refused_and_not_created(tmp_path):
     assert not missing.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the sidecar refusal is Windows-only")
 def test_wal_database_without_sidecars_is_refused_without_creating_them(tmp_path):
     inst = AuthenticatedBusInstance(
         db_path=tmp_path / "bus.db", mode="off", log_dir=tmp_path / "logs"
@@ -147,6 +151,28 @@ def test_wal_database_without_sidecars_is_refused_without_creating_them(tmp_path
         web_view.open_readonly(tmp_path / "bus.db")
     assert not wal.exists()
     assert not shm.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX sidecar creation mode")
+def test_posix_idle_wal_database_opens_and_sidecars_take_the_database_mode(tmp_path):
+    inst = AuthenticatedBusInstance(
+        db_path=tmp_path / "bus.db", mode="off", log_dir=tmp_path / "logs"
+    )
+    inst.tools["ping"](agent="agent-a")
+    inst.close()
+    db = tmp_path / "bus.db"
+    os.chmod(db, 0o600)
+    conn = web_view.open_readonly(db)
+    try:
+        assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] > 0
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE web_view_write_probe(x)")
+    finally:
+        conn.close()
+    for name in ("bus.db-wal", "bus.db-shm"):
+        side = tmp_path / name
+        if side.exists():
+            assert stat.S_IMODE(side.stat().st_mode) == 0o600, name
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "8.8.8.8", "example.invalid", ""])

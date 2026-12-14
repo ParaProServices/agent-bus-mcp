@@ -141,7 +141,12 @@ def open_readonly(db_path: Path | str) -> sqlite3.Connection:
     shm = Path(f"{path}-shm")
     have_wal = _refuse_unsafe_file(wal, required=False)
     have_shm = _refuse_unsafe_file(shm, required=False)
-    if _is_wal_database(path) and not (have_wal and have_shm):
+    # Windows only. There a new -wal/-shm takes the parent directory's inherited ACL, which is
+    # why the server holds a WAL anchor connection on Windows alone (auth_server.py, the
+    # ``os.name == "nt"`` anchor) so its sidecars persist while it runs. On POSIX, SQLite
+    # creates the sidecars with the database file's own mode, and SQLite deletes them on
+    # every last close, so this refusal would fire whenever the server is idle.
+    if os.name == "nt" and _is_wal_database(path) and not (have_wal and have_shm):
         raise WebViewError(
             "the bus database is in WAL mode but its -wal/-shm files are absent, so a "
             "read-only open would create them with inherited permissions; start "
