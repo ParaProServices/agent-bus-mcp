@@ -557,6 +557,14 @@ def wake(
         )
     if not held:
         return 0, "agent-bus wake: this session already has a wake hook running"
+
+    def pause(seconds: float) -> None:
+        # Never into the margin: the session lock must be free by the budget's end, or a
+        # wake hook started by the next stop finds it held and does not arm.
+        room = end - clock() - WAKE_MARGIN_S
+        if room > 0:
+            sleep(min(seconds, room))
+
     try:
         while True:
             left = end - clock() - WAKE_MARGIN_S
@@ -584,9 +592,9 @@ def wake(
                 ids, truncated = answer
                 if ids:
                     return 2, describe(cfg.seat, ids, truncated)
-                sleep(WAKE_RETRY_PAUSE_S)
+                pause(WAKE_RETRY_PAUSE_S)
             elif rc == EW_WATCHER_DEAD:
-                sleep(NO_POLLER_PAUSE_S)  # no live poller yet; it may start later
+                pause(NO_POLLER_PAUSE_S)  # no live poller yet; it may start later
             elif rc == EW_MAX_WAIT:
                 return 0, "agent-bus wake: max wait elapsed; not armed until the next stop"
             else:

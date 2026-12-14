@@ -668,6 +668,50 @@ def test_handover_re_arms_and_wakes_only_on_verified_mail(tmp_path):
     assert rc == 2 and "4" in msg and len(waiter.argvs) == 2
 
 
+def _clocked_wake(tmp_path, waiter, fetch, budget: float):
+    """Run wake() on a fake clock that only sleep() and the stand-ins advance."""
+    now = [0.0]
+
+    def sleep(s: float) -> None:
+        assert s >= 0
+        now[0] += s
+
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+    }
+    rc, msg = bh.wake(
+        WAKE_IN,
+        env,
+        budget,
+        run_waiter=waiter(now),
+        fetch=fetch,
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+    return rc, msg, now[0]
+
+
+def test_the_no_poller_pause_stops_at_the_budget(tmp_path):
+    # 25 s budget: 15 s are left for the waiter when it reports no poller, less than the
+    # 30 s pause. The hook must not hold the session lock past its budget.
+    rc, _, t = _clocked_wake(tmp_path, lambda now: _Waiter([4, 4, 4]), _fetch(), 25.0)
+    assert rc == 0 and t <= 25.0
+
+
+def test_the_pause_after_an_empty_check_stops_at_the_budget(tmp_path):
+    def waiter(now):
+        def run(argv, timeout):
+            now[0] = 99.5  # the waiter woke half a second before the 100 s budget ends
+            return 0
+
+        return run
+
+    rc, _, t = _clocked_wake(tmp_path, waiter, _fetch(([], False)), 100.0)
+    assert rc == 0 and t <= 100.0
+
+
 def test_max_wait_elapsed_exits_0_quietly(tmp_path):
     rc, msg = _wake(tmp_path, _Waiter([1]), _fetch())
     assert rc == 0
