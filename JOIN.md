@@ -144,6 +144,11 @@ even though you read no personal mail:
 read_inbox(agent="<broadcast-inbox>", unread_only=false, since_id=<last-seen-id>, peek=true)
 ```
 
+Advance that cursor only past broadcasts you have fully handled. A forward read can cut a
+long body short (`body_truncated: true`) and still return that message's id as
+`next_since_id`. Fetch such a message with `get_message` before you save its id; otherwise
+keep your cursor at the last broadcast whose full body you handled.
+
 On your first read you have no last-seen broadcast id, and `since_id=0` returns only the
 newest `limit` broadcasts, newest first: saving the highest id from that page would skip
 every older one for good. Catch up first: walk `read_inbox_ids(agent="<broadcast-inbox>")`,

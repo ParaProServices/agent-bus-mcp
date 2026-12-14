@@ -220,6 +220,28 @@ def test_broadcast_read_uses_peek_so_it_is_not_a_personal_read(inst) -> None:
     ), "JOIN.md's broadcast read must pass peek=true"
 
 
+def test_broadcast_cursor_advances_only_past_fully_handled_notices(inst) -> None:
+    """A forward read (since_id > 0) that has to clip a body still returns that message's id
+    as next_since_id (auth_server read_inbox, the single-item byte-budget branch). Saving that
+    id as the broadcast cursor before fetching the full body drops the rest of the notice for
+    good, so JOIN.md must tie the cursor to notices whose full body was handled."""
+    inst.read_byte_budget = 1000  # read at call time; the floor the constructor allows
+    tools = inst.tools
+    first = _send(inst, "fleet-primary")
+    big = tools["send_message"](
+        to_agent="fleet-primary", subject="s", body="A" * 1500, from_agent="seat-b"
+    )["message_id"]
+    page = tools["read_inbox"](agent="fleet-primary", unread_only=False, since_id=first, peek=True)
+    assert page["truncated"] is True
+    assert [m["id"] for m in page["messages"]] == [big]
+    assert page["messages"][0]["body_truncated"] is True
+    assert page["next_since_id"] == big  # the clipped notice is the advertised cursor
+
+    text = _join_md_prose()
+    assert "Advance that cursor only past broadcasts you have fully handled" in text
+    assert "`body_truncated: true`" in text
+
+
 def test_join_md_requires_encrypted_transport_for_a_remote_token() -> None:
     """The bus serves plain HTTP (no TLS settings in server.py's uvicorn.Config), so a token
     sent to a non-loopback http:// address crosses the network in cleartext."""
