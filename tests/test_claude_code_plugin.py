@@ -206,7 +206,7 @@ def _raw_server(respond) -> http.server.ThreadingHTTPServer:
             pass
 
         def do_POST(self) -> None:  # noqa: N802 -- http.server's name
-            self.rfile.read(int(self.headers["Content-Length"]))
+            self.req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             try:
                 respond(self)
             except OSError:
@@ -237,6 +237,38 @@ def test_a_trickling_reply_is_cut_off_at_the_overall_deadline():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _short_fixed_length_reply(h) -> None:
+    # A complete, valid JSON-RPC reply, but 20 bytes short of its Content-Length: the
+    # connection closed early, so this is not the whole response the server sent.
+    req = h.req
+    if "id" not in req:
+        h.wfile.write(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+        return
+    if req["method"] == "initialize":
+        result: dict = {"protocolVersion": "2025-06-18", "capabilities": {}}
+    else:
+        result = {"structuredContent": _ids_reply([41]), "isError": False}
+    body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}).encode()
+    short = req["method"] != "initialize"
+    length = len(body) + (20 if short else 0)
+    h.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+    h.wfile.write(f"Content-Length: {length}\r\nConnection: close\r\n\r\n".encode())
+    h.wfile.write(body)
+    h.wfile.flush()
+    h.close_connection = True
+
+
+def test_a_body_short_of_its_content_length_is_not_trusted():
+    srv = _raw_server(_short_fixed_length_reply)
+    try:
+        out = bh.stop_guard(STOP, _env(f"http://127.0.0.1:{srv.server_port}/mcp"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert out is not None and "decision" not in out, out
+    assert "not blocking" in out["systemMessage"]
 
 
 def _bad_status_line(h) -> None:

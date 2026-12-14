@@ -272,12 +272,18 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
                     return None
                 body = resp.read(1 << 20)
                 ctype = resp.headers.get("Content-Type") or ""
+                # http.client counts down a fixed-length body in ``length``: bytes still
+                # owed mean the connection closed early or the reply is over the cap.
+                # Never parse part of a response, even one that happens to be valid JSON.
+                incomplete = bool(getattr(resp, "length", None))
         except urllib.error.HTTPError as exc:
             raise BusUnavailable(f"HTTP {exc.code}") from None
         # URLError, timeouts, resets; and http.client's BadStatusLine and IncompleteRead,
         # which are HTTPException and not OSError.
         except (OSError, ValueError, http.client.HTTPException) as exc:
             raise BusUnavailable(type(exc).__name__) from None
+        if incomplete:
+            raise BusReplyError("the reply ended before its Content-Length, or is over 1 MiB")
         try:
             return _rpc_result(body, ctype, payload["id"])
         except (UnicodeError, ValueError) as exc:
