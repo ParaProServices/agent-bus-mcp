@@ -63,6 +63,9 @@ DEFAULT_TIMEOUT_S = 5.0
 #: Smallest accepted --timeout (one poll cycle's budget), in seconds. Below it a cycle
 #: cannot finish even one loopback call, so it is rejected rather than raised (D8Z70).
 MIN_TIMEOUT_S = 0.2
+#: Largest accepted --timeout. Far larger finite values overflow the platform's socket and
+#: time range (1e9 s already does on Windows) and failed every poll with OverflowError.
+MAX_TIMEOUT_S = 3600.0
 DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
 _PAGE_LIMIT = 200
@@ -194,8 +197,10 @@ def validate_localhost_url(bus_url: str) -> str:
 
 def _checked_timeout(value: float) -> float:
     timeout = float(value)
-    if not timeout >= MIN_TIMEOUT_S:
-        raise ValueError(f"timeout must be at least {MIN_TIMEOUT_S:g} s, got {value!r}")
+    if not MIN_TIMEOUT_S <= timeout <= MAX_TIMEOUT_S:
+        raise ValueError(
+            f"timeout must be {MIN_TIMEOUT_S:g} to {MAX_TIMEOUT_S:g} s, got {value!r}"
+        )
     return timeout
 
 
@@ -900,11 +905,11 @@ def main(argv: list[str] | None = None) -> int:
         math.isfinite(args.interval)
         and math.isfinite(args.timeout)
         and args.interval >= 0
-        and args.timeout >= MIN_TIMEOUT_S
+        and MIN_TIMEOUT_S <= args.timeout <= MAX_TIMEOUT_S
     ):
         print(
             "[buspoller] --interval must be a finite number >= 0 and --timeout a finite "
-            f"number >= {MIN_TIMEOUT_S:g}",
+            f"number from {MIN_TIMEOUT_S:g} to {MAX_TIMEOUT_S:g}",
             file=sys.stderr,
         )
         return EXIT_USAGE

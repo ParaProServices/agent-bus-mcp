@@ -2187,3 +2187,28 @@ def test_d8z70_timeout_below_the_minimum_is_rejected_not_raised(
         )
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "`--timeout` must be at least 0.2 seconds" in doc
+
+
+def test_hermes_nit_huge_timeout_is_a_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hermes nit: a finite --timeout beyond the platform's time range (1e100, and 1e9 on
+    Windows) passed validation and then raised OverflowError inside every poll, so a
+    daemon failed every cycle. It is now a usage error, with a one-hour ceiling."""
+    with pytest.raises(OverflowError):  # what the old path hit, inside the first call
+        exit_wake._local_opener(time.monotonic() + 1e100).open(
+            "http://127.0.0.1:1/mcp", data=b"{}", timeout=1e100
+        )
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once"]
+    for value in ("1e100", "1e9", str(poller.MAX_TIMEOUT_S * 2)):
+        assert poller.main(base + ["--timeout", value]) == poller.EXIT_USAGE, value
+    assert poller.main(base + ["--timeout", str(poller.MAX_TIMEOUT_S)]) == poller.EXIT_OK
+    with pytest.raises(ValueError):
+        poller.IdOnlyBusClient(timeout=1e100)
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "at most 3600 seconds" in doc
