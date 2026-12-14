@@ -143,6 +143,13 @@ def _utc_stamp(now: float | None = None) -> str:
 
 
 def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> bool:
+    """Write *payload* to *path* via a per-process temp file and ``os.replace``.
+
+    On Windows the replace is refused (PermissionError, winerror 5) while another handle
+    holds the target open, as ``exit_wake.watcher_live`` does for a moment when it reads
+    the watcher lock; the lock is written once, at startup, so one refusal made the
+    daemon exit 1. The replace is retried like ``exit_wake.save_cursor``'s.
+    """
     target = str(path)
     parent = os.path.dirname(target)
     tmp = f"{target}.{os.getpid()}.tmp"
@@ -155,8 +162,15 @@ def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> bool:
             json.dump(payload, f, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, target)
-        return True
+        for attempt in range(exit_wake._SAVE_TRIES):
+            try:
+                os.replace(tmp, target)
+                return True
+            except PermissionError:
+                if attempt + 1 >= exit_wake._SAVE_TRIES:
+                    raise
+                time.sleep(exit_wake._SAVE_PAUSE_S)
+        return False  # unreachable: the last try returns or raises
     except OSError as exc:
         print(f"[buspoller] failed to write {target}: {exc}", file=sys.stderr)
         try:

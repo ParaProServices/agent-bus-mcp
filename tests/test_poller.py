@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -2512,3 +2514,23 @@ def test_n4_bus_dir_that_is_a_file_exits_2(tmp_path: Path) -> None:
         ["--agent", "agent-a", "--bus-dir", str(tmp_path / "ok"), "--once", *lock_under_file]
     )
     assert rc == poller.EXIT_USAGE
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a POSIX rename replaces an open file")
+def test_q2_atomic_write_retries_while_a_reader_holds_the_target(tmp_path: Path) -> None:
+    """lex-cli-11 open question 2, answered: on Windows ``os.replace`` onto a file another
+    handle holds open (as ``watcher_live``'s ``read_text`` does, for a moment) fails with
+    PermissionError (winerror 5), and the poller writes its watcher lock once, at startup,
+    with no retry, so a waiter reading the lock at that instant made the daemon exit 1.
+    The replace is now retried like exit_wake.save_cursor's."""
+    target = tmp_path / "buswatch-agent-a.lock"
+    target.write_text("{}", encoding="utf-8")
+    reader = open(target, encoding="utf-8")  # noqa: SIM115 -- closed by the timer
+    closer = threading.Timer(0.15, reader.close)
+    closer.start()
+    try:
+        assert poller._atomic_write_json(target, {"seat": "agent-a"}) is True
+    finally:
+        closer.cancel()
+        reader.close()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"seat": "agent-a"}
