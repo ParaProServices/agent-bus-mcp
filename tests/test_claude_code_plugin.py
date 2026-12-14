@@ -932,9 +932,10 @@ def live_bus(tmp_path):
     reg = reg_dir / "auth_keys.json"
     auth_server.write_auth_keys_file(reg, [rec_a, rec_b])
     port = _closed_port()
-    env = dict(os.environ)
-    for k in ("AGENT_BUS_AUTH_MODE", "AGENT_BUS_PUBLIC_HOST", "AGENT_BUS_ALLOWED_HOSTS"):
-        env.pop(k, None)
+    # The server reads its posture from AGENT_BUS_* variables (tunnel mode, public host,
+    # auth mode, ...). Drop every one a developer's shell may carry, and keep the rest of
+    # the environment (PATH, SYSTEMROOT, ...) that the interpreter needs.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(_HOOK_ENV_PREFIXES)}
     proc = subprocess.Popen(
         [
             sys.executable,
