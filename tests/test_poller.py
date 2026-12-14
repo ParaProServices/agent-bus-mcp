@@ -1578,3 +1578,29 @@ def test_d6kmf_checkpoint_is_bound_to_its_seat(
         assert poller.main(argv) == poller.EXIT_OK
     assert seen == [("agent-a", 0), ("agent-b", 0), ("agent-b", 40)]
     assert _logged_ids(tmp_path / "bus" / "buswatch-agent-b-tethered.log", "agent-b") == [40]
+
+
+def test_d6klx_stop_keeps_completed_broadcast_pages(tmp_path: Path) -> None:
+    """D6kLX: a SIGTERM during broadcast paging must keep the pages the bus already
+    returned (a STOP can age out before the restart) and stop further requests."""
+    stop = {"v": False}
+    calls: list[int] = []
+
+    class _StopMidPaging(_FakeBus):
+        def read_broadcast_wake_ids(self, agent: str, **kw: Any) -> dict[str, Any]:
+            calls.append(kw["since_id"])
+            stop["v"] = True  # SIGTERM lands while page 1 is in flight
+            return {
+                "ok": True, "agent": agent, "ids": [77], "next_since_id": 200,
+                "scanned": poller._PAGE_LIMIT, "head_id": 300,
+            }
+
+    log = tmp_path / "lx.log"
+    st = tmp_path / "lx.state.json"
+    poller.poll_once(
+        client=_StopMidPaging([]), agent="agent-a", state=poller.PollerState(), log_path=log,
+        state_path=st, broadcast_inboxes=("fleet-primary",), stop_check=lambda: stop["v"],
+    )
+    assert calls == [0]  # no page requested after the stop
+    assert _logged_ids(log, "fleet-primary") == [77]
+    assert poller.PollerState.load(st).broadcast_since_ids == {"fleet-primary": 200}

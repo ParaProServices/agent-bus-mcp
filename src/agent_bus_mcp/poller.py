@@ -709,7 +709,10 @@ def poll_once(
         except Exception as exc:  # noqa: BLE001 -- isolate per-inbox broadcast error
             errors.append((b_inbox, exc))
 
-        if b_ids and not _stopped():
+        # Pages already returned are kept even if a stop arrived mid-paging (D6kLX):
+        # a STOP can age out before the restart. The stop check above only prevents
+        # requesting further pages.
+        if b_ids:
             # read_broadcast_wake_ids already evaluated wake eligibility and stop
             # freshness against the server clock; judged_clock=None tells exit_wake
             # not to re-age this row and avoids an authenticated ping (presence write).
@@ -722,7 +725,7 @@ def poll_once(
                     include_judged_clock=True,
                 )
             )
-        if not _stopped() and b_cursor > state.broadcast_since_ids.get(b_inbox, 0):
+        if b_cursor > state.broadcast_since_ids.get(b_inbox, 0):
             new_broadcast_cursors[b_inbox] = b_cursor
 
     # Emit the entire cycle's worklist lines in a single write (at most one rotation).
