@@ -379,20 +379,28 @@ class PollerState:
     broadcast_since_ids: dict[str, int] = field(default_factory=dict)
     dirty: bool = field(default=False, repr=False, compare=False)
     bus_url: str | None = None
+    agent: str | None = None
 
     @classmethod
-    def load(cls, path: str | Path, bus_url: str | None = None) -> PollerState:
-        """Load cursors from *path*. With *bus_url*, cursors saved against any other bus
-        (or with no bus recorded) are discarded: message IDs are per bus, so a cursor from
-        bus A would suppress bus B's fresh IDs. Starting over replays unread IDs once."""
+    def load(
+        cls, path: str | Path, bus_url: str | None = None, agent: str | None = None
+    ) -> PollerState:
+        """Load cursors from *path*. With *bus_url* or *agent*, cursors saved against any
+        other bus or seat (or with none recorded) are discarded: message IDs are per bus,
+        so a cursor from bus A would suppress bus B's fresh IDs, and a directed cursor is
+        per seat, so agent-a's cursor 100 would hide agent-b's unread ID 40. Starting over
+        replays unread IDs once."""
+        fresh = cls(bus_url=bus_url, agent=agent)
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError):
-            return cls(bus_url=bus_url)
+            return fresh
         if not isinstance(raw, dict):
-            return cls(bus_url=bus_url)
+            return fresh
         if bus_url is not None and raw.get("bus_url") != bus_url:
-            return cls(bus_url=bus_url)
+            return fresh
+        if agent is not None and raw.get("agent") != agent:
+            return fresh
         d_since = raw.get("directed_since_id")
         if type(d_since) is not int or d_since < 0:
             d_since = 0
@@ -402,7 +410,9 @@ class PollerState:
             for k, v in b_raw.items():
                 if isinstance(k, str) and type(v) is int and v >= 0:
                     b_map[k] = v
-        return cls(directed_since_id=d_since, broadcast_since_ids=b_map, bus_url=bus_url)
+        return cls(
+            directed_since_id=d_since, broadcast_since_ids=b_map, bus_url=bus_url, agent=agent
+        )
 
     def save(self, path: str | Path) -> bool:
         payload: dict[str, Any] = {
@@ -412,6 +422,8 @@ class PollerState:
         }
         if self.bus_url is not None:
             payload["bus_url"] = self.bus_url
+        if self.agent is not None:
+            payload["agent"] = self.agent
         return _atomic_write_json(path, payload)
 
 
@@ -942,7 +954,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         bearer_token=token,
     )
-    state = PollerState.load(state_path, bus_url=args.bus_url)
+    state = PollerState.load(state_path, bus_url=args.bus_url, agent=args.agent)
 
     consecutive_failures = 0
     polls = 0

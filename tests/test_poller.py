@@ -1554,3 +1554,27 @@ def test_d6klt_non_finite_interval_or_timeout_is_a_usage_error(
     ):
         assert poller.main(base + [flag, value]) == poller.EXIT_USAGE, (flag, value)
     assert poller.main(base + ["--interval", "0"]) == poller.EXIT_OK  # 0 stays valid
+
+
+def test_d6kmf_checkpoint_is_bound_to_its_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D6kMF: a --state file reused for another seat must not apply the old seat's cursor."""
+    seen: list[tuple[str, int]] = []
+    unread = {"agent-a": [100], "agent-b": [40]}
+
+    def _ids(
+        self: Any, agent: str, *, since_id: int = -1, limit: int = 200,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        seen.append((agent, since_id))
+        ids = [i for i in unread[agent] if i > since_id]
+        return {"ok": True, "agent": agent, "ids": ids, "next_since_id": ids[-1] if ids else since_id}
+
+    monkeypatch.setattr(poller.IdOnlyBusClient, "read_inbox_ids", _ids)
+    state = tmp_path / "shared.state.json"
+    for seat in ("agent-a", "agent-b", "agent-b"):
+        argv = ["--agent", seat, "--bus-dir", str(tmp_path / "bus"), "--state", str(state), "--once"]
+        assert poller.main(argv) == poller.EXIT_OK
+    assert seen == [("agent-a", 0), ("agent-b", 0), ("agent-b", 40)]
+    assert _logged_ids(tmp_path / "bus" / "buswatch-agent-b-tethered.log", "agent-b") == [40]
