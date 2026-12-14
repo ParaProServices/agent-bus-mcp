@@ -394,6 +394,41 @@ def test_wake_when_the_count_check_fails_keeps_waiting(tmp_path):
     assert rc == 0 and len(waiter.argvs) == 2
 
 
+@pytest.mark.parametrize("consumed", [0, 6], ids=["woke", "handover"])
+def test_a_failed_count_check_after_a_wake_is_retried_not_re_armed(tmp_path, consumed):
+    # Exit 0 saved the cursor past the line that woke the waiter, and exit 6 may follow a
+    # holder that did the same: re-arming now would start past that line and strand its mail.
+    waiter = _Waiter([consumed, 1])
+    fetch = _fetch(bh.BusUnavailable("down"), bh.BusReplyError("bad"), ([5], False))
+    rc, msg = _wake(tmp_path, waiter, fetch)
+    assert rc == 2 and "(ids 5)" in msg
+    assert len(waiter.argvs) == 1
+
+
+def test_count_check_retries_end_when_the_budget_runs_out(tmp_path):
+    now = [0.0]
+
+    def sleep(s: float) -> None:
+        now[0] += s
+
+    def fetch(cfg, timeout=None):
+        now[0] += 1.0
+        raise bh.BusUnavailable("down")
+
+    waiter = _Waiter([0])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+    }
+    rc, msg = bh.wake(
+        WAKE_IN, env, 100.0, run_waiter=waiter, fetch=fetch, sleep=sleep, clock=lambda: now[0]
+    )
+    assert rc == 0 and len(waiter.argvs) == 1
+    assert now[0] <= 100.0
+    assert "budget" in msg
+
+
 def test_handover_re_arms_and_wakes_only_on_verified_mail(tmp_path):
     waiter = _Waiter([6, 0])
     rc, msg = _wake(tmp_path, waiter, _fetch(([], False), ([4], False)))

@@ -97,7 +97,11 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
    `--owner-pid` set to the hook's own process, so the waiter exits if the hook is killed;
 3. when the waiter exits 0 (woke) or 6 (took over from another waiter), asks the bus for the
    unread count. Only if the count is above zero does the hook exit 2, which makes Claude
-   Code wake the session and show Claude the count-and-ids notice. Otherwise it waits again;
+   Code wake the session and show Claude the count-and-ids notice. Otherwise it waits again.
+   If the bus does not answer that check, the hook asks again with a growing pause (1 s,
+   doubling to 30 s) instead of waiting again: the waiter has already moved its cursor past
+   the line that woke it, so a new waiter would not see that mail. If the bus still has not
+   answered when the budget ends, the hook ends without a wake;
 4. when the waiter reports no live poller (exit 4), retries every 30 s;
 5. ends quietly after a 4-hour budget (the hook's timeout is set a minute above it), or when
    the waiter exits for any other reason.

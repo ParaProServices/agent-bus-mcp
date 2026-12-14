@@ -45,6 +45,8 @@ BUS_TIMEOUT_S = 5.0
 WAKE_RETRY_PAUSE_S = 2.0  # between waiter runs that did not end in a wake
 NO_POLLER_PAUSE_S = 30.0  # after the waiter reports no live poller (exit 4)
 WAKE_MARGIN_S = 10.0  # the waiter must return this long before the budget ends
+CONFIRM_RETRY_FIRST_S = 1.0  # first pause before re-asking a bus that failed the count check
+CONFIRM_RETRY_MAX_S = 30.0  # the pause doubles up to this
 
 # agent-bus-exit-wake exit codes (src/agent_bus_mcp/exit_wake.py)
 EW_WOKE, EW_MAX_WAIT, EW_WATCHER_DEAD, EW_HANDOVER = 0, 1, 4, 6
@@ -369,6 +371,33 @@ def _data_dir(env: Mapping[str, str]) -> str:
     )
 
 
+def _confirm_unread(
+    cfg: Config,
+    fetch: Fetch,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+    end: float,
+) -> Optional[tuple[list[int], bool]]:
+    """The unread check after a wake, retried with backoff while the bus fails it.
+
+    The waiter saved its cursor past the line that woke it before exiting 0, and a waiter
+    that exits 6 may follow a holder that did the same. Re-arming on a failed check would
+    start past that line and strand its mail, so the check is retried until it answers.
+    None means the budget ran out first.
+    """
+    pause = CONFIRM_RETRY_FIRST_S
+    while True:
+        try:
+            return fetch(cfg)
+        except (BusUnavailable, BusReplyError):
+            pass
+        left = end - clock() - BUS_TIMEOUT_S
+        if left <= 0:
+            return None
+        sleep(min(pause, left))
+        pause = min(pause * 2, CONFIRM_RETRY_MAX_S)
+
+
 def wake(
     raw: bytes,
     env: Mapping[str, str],
@@ -410,10 +439,13 @@ def wake(
             if rc in (EW_WOKE, EW_HANDOVER):
                 # The waiter woke (or took over from one that did). Wake the session only
                 # when the bus confirms unread directed mail; otherwise keep waiting.
-                try:
-                    ids, truncated = fetch(cfg)
-                except (BusUnavailable, BusReplyError):
-                    ids, truncated = [], False
+                answer = _confirm_unread(cfg, fetch, sleep, clock, end)
+                if answer is None:
+                    return 0, (
+                        "agent-bus wake: the waiter woke but the bus did not answer the "
+                        "unread check before the budget ran out; not armed until the next stop"
+                    )
+                ids, truncated = answer
                 if ids:
                     return 2, describe(cfg.seat, ids, truncated)
                 sleep(WAKE_RETRY_PAUSE_S)
