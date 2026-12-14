@@ -83,7 +83,9 @@ Cursor state is saved in `<bus-dir>/buswatch-<agent>.state.json` together with t
 URL. A state file saved against a different `--bus-url` is discarded, because message IDs
 are per bus; the first cycle after a change can therefore re-emit IDs that are still
 unread. The poller saves its state once at startup and exits with code 2 if it cannot,
-rather than poll without a checkpoint and re-emit the same IDs on every run.
+rather than poll without a checkpoint and re-emit the same IDs on every run. `--log`,
+`--lock` and `--state` must name three different files (a checkpoint saved over the log
+would erase the wake it was written after); the poller exits with code 2 otherwise.
 
 `--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
 so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`

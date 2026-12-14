@@ -1514,3 +1514,23 @@ def test_d6kkw_state_dir_creation_failure_is_a_save_failure(
     rc_ok = poller.main(argv + ["--state", str(tmp_path / "new-dir" / "state.json")])
     assert rc_ok == poller.EXIT_OK
     assert (tmp_path / "new-dir" / "state.json").is_file()
+
+
+def test_d6kl5_log_lock_and_state_must_be_different_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D6kL5: a checkpoint saved over the worklist log would erase the wake it just wrote."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [1], "next_since_id": 1},
+    )
+    same = tmp_path / "same.file"
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once"]
+    for pair in (("--log", "--state"), ("--log", "--lock"), ("--lock", "--state")):
+        argv = base + [pair[0], str(same), pair[1], str(same)]
+        assert poller.main(argv) == poller.EXIT_USAGE, pair
+    # The same file spelled two ways is still the same file.
+    alias = tmp_path / "sub" / ".." / "same.file"
+    assert poller.main(base + ["--log", str(same), "--state", str(alias)]) == poller.EXIT_USAGE
+    assert not same.exists()

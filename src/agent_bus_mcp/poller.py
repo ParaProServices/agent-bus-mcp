@@ -871,6 +871,23 @@ def main(argv: list[str] | None = None) -> int:
     log_path = Path(args.log) if args.log else (bus_dir / f"buswatch-{args.agent}-tethered.log")
     lock_path = Path(args.lock) if args.lock else (bus_dir / f"buswatch-{args.agent}.lock")
     state_path = Path(args.state) if args.state else (bus_dir / f"buswatch-{args.agent}.state.json")
+    # Each file is replaced or appended to on its own schedule: a checkpoint saved over the
+    # log would erase the wake line it was written after, so no two may be the same file.
+    seen_paths: dict[str, str] = {}
+    for flag, p in (
+        ("--log", log_path),
+        ("--lock", lock_path),
+        ("--state", state_path),
+        ("the instance lock", Path(str(lock_path) + ".instance")),
+    ):
+        key = os.path.normcase(os.path.realpath(p))
+        if key in seen_paths:
+            print(
+                f"[buspoller] {seen_paths[key]} and {flag} name the same file: {p}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        seen_paths[key] = flag
 
     broadcast_list: list[str] = list(args.broadcast_inbox or [])
     if args.include_broadcast:
