@@ -389,11 +389,18 @@ class PollerState:
         other bus or seat (or with none recorded) are discarded: message IDs are per bus,
         so a cursor from bus A would suppress bus B's fresh IDs, and a directed cursor is
         per seat, so agent-a's cursor 100 would hide agent-b's unread ID 40. Starting over
-        replays unread IDs once."""
+        replays unread IDs once.
+
+        A missing file is a fresh start. Any other read error is raised: a checkpoint that
+        exists but cannot be read must not be replaced by the startup save (D7qI6)."""
         fresh = cls(bus_url=bus_url, agent=agent)
         try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
+            text = Path(path).read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeError):  # missing, or readable but corrupt
+            return fresh
+        try:
+            raw = json.loads(text)
+        except ValueError:
             return fresh
         if not isinstance(raw, dict):
             return fresh
@@ -956,12 +963,20 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         bearer_token=token,
     )
-    state = PollerState.load(state_path, bus_url=args.bus_url, agent=args.agent)
-
     consecutive_failures = 0
     polls = 0
     rc = EXIT_OK
     try:
+        try:
+            state = PollerState.load(state_path, bus_url=args.bus_url, agent=args.agent)
+        except OSError as exc:
+            # Saving a fresh state over a checkpoint we could not read would reset its
+            # cursors; refuse instead (D7qI6).
+            print(
+                f"[buspoller] cannot read poller state {state_path}: {exc}", file=sys.stderr
+            )
+            rc = EXIT_USAGE
+            return rc
         # A durable checkpoint comes first: with no writable state, every restart would
         # re-emit the same IDs, so refuse to poll rather than replay them.
         if not state.save(state_path):

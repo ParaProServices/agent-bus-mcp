@@ -1781,3 +1781,50 @@ def test_d7qh_dash_service_key_needs_the_documented_tool_grants(tmp_path: Path) 
     for tool in ("whoami", "read_inbox_ids", "read_inbox_status", "read_broadcast_wake_ids"):
         assert f"--allow-tool {tool}" in doc, tool
     assert "forbidden_tool" in doc
+
+
+def test_d7qi6_unreadable_checkpoint_is_not_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D7qI6: a checkpoint that exists but cannot be read (a mode-000 file in a writable
+    directory) must not be treated as a fresh start: the startup save would replace
+    cursor 500 with 0 and the next start would re-emit every unread ID. A missing
+    checkpoint is still a fresh start."""
+    bus_dir = tmp_path / "bus"
+    bus_dir.mkdir()
+    st = bus_dir / "buswatch-agent-a.state.json"
+    poller.PollerState(
+        directed_since_id=500, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a"
+    ).save(st)
+    before = st.read_bytes()
+
+    real_read_text = Path.read_text
+
+    def _read_text(self: Path, *a: Any, **k: Any) -> str:
+        if self == st:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_text(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", _read_text)
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    with pytest.raises(PermissionError):
+        poller.PollerState.load(st, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a")
+    capsys.readouterr()
+    rc = poller.main(["--agent", "agent-a", "--bus-dir", str(bus_dir), "--once"])
+    assert rc == poller.EXIT_USAGE
+    assert str(st) in capsys.readouterr().err
+    assert st.read_bytes() == before
+
+    # Control: a missing checkpoint is a fresh start, and a corrupt one still resets.
+    assert poller.PollerState.load(tmp_path / "absent.json").directed_since_id == 0
+    junk = tmp_path / "junk.json"
+    junk.write_text("{not json", encoding="utf-8")
+    assert poller.PollerState.load(junk).directed_since_id == 0
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "if a state file exists but cannot be read" in doc
+    junk.write_bytes(b"\xff\xfe not utf-8")
+    assert poller.PollerState.load(junk).directed_since_id == 0

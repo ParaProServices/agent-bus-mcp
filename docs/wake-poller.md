@@ -99,7 +99,8 @@ If you replace the bus database behind the same URL, stop the poller and delete
 `<bus-dir>/buswatch-<agent>.state.json` before restarting it; otherwise new messages
 with IDs at or below the saved cursor never wake the seat.
 The poller saves its state once at startup and exits with code 2 if it cannot,
-rather than poll without a checkpoint and re-emit the same IDs on every run. `--log`,
+rather than poll without a checkpoint and re-emit the same IDs on every run. It also
+exits with code 2, leaving the file untouched, if a state file exists but cannot be read. `--log`,
 `--lock` and `--state` must name three different files (a checkpoint saved over the log
 would erase the wake it was written after); the poller exits with code 2 otherwise.
 
