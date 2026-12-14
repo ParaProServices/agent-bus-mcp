@@ -70,8 +70,8 @@ broadcast wakes. ``--no-broadcast-filter`` turns it off.
 
 Per-seat broadcast delivery. A machine row's ``acked`` flag is set by whichever reader
 acks it first, so it is never this seat's evidence: machine-inbox hits are never ack-checked
-(only seat-inbox hits are), and a broadcast older than 6 h by the bus clock never wakes (rule
-BR-5; it stays readable by the session-start and session-end scan).
+(only seat-inbox hits are), and a broadcast older than 6 h by the bus clock never wakes
+(it stays readable by the session-start and session-end scan).
 
 Exit codes: 0 woke (matching lines printed) | 1 max-wait elapsed, nothing matched |
 2 bad usage | 3 owner pid gone | 4 no live tethered watcher for the seat |
@@ -1421,10 +1421,9 @@ def _broadcast_inboxes_from_env() -> frozenset[str]:
 
 
 BROADCAST_INBOXES = _broadcast_inboxes_from_env()
-#: rule BR-5. A machine broadcast older than this, by the bus clock, never wakes a seat.
+#: A broadcast older than this, by the bus clock, never wakes an idle agent.
 #: It applies to every thread, migration-lock included; the row stays readable by the
-#: session-start and session-end scan. Mirrors the local watcher BROADCAST_WAKE_MAX_AGE_S and
-#: merge_ready's BUS_STOP_LOOKBACK_S.
+#: session-start and session-end scan.
 BROADCAST_WAKE_MAX_AGE_S = 6 * 3600
 
 
