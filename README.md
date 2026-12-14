@@ -10,20 +10,23 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 > **PyPI name notice:** This project's distribution name is **`agent-bus-server`**; the
 > command it installs is still `agent-bus-mcp`, and the Python module is still
-> `agent_bus_mcp`. `agent-bus-server` is not on PyPI yet, so install from GitHub with the
-> `git+https://` command below. Do **not** run `pip install agent-bus-mcp`: that PyPI package
-> (`0.5.1`) is a separate, unrelated project (`alessandrobologna/agent-bus-mcp`).
+> `agent_bus_mcp`. Install it with `pip install agent-bus-server`. Do **not** run
+> `pip install agent-bus-mcp`: that PyPI package is a separate, unrelated project
+> (`alessandrobologna/agent-bus-mcp`).
 >
 > **Upgrading an install made before the rename:** uninstall both names, then install again:
 >
 > ```bash
 > pip uninstall agent-bus-mcp agent-bus-server
-> pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+> pip install agent-bus-server
 > ```
+>
+> If pip finds no `agent-bus-server` release (the first one is not published yet), install
+> from GitHub instead: `pip install "git+https://github.com/ParaProServices/agent-bus-mcp"`.
 >
 > pip treats `agent-bus-server` as a different distribution, so installing it does not remove
 > `agent-bus-mcp`, and both then own the same files. Uninstalling only `agent-bus-mcp` deletes
-> those shared files, and a plain reinstall from the same URL does not restore them. pip warns
+> those shared files, and a plain reinstall does not restore them. pip warns
 > about, and skips, a name that is not installed.
 
 ## Why `agent-bus-mcp`?
@@ -72,9 +75,8 @@ flowchart LR
 
 Requires **Python 3.11+**.
 
-> **Install from GitHub, not PyPI:** `pip install agent-bus-mcp` installs an unrelated
-> third-party package, and `agent-bus-server` is not published yet. Use the `git+https://`
-> URL below.
+> **Install `agent-bus-server`, not `agent-bus-mcp`:** `pip install agent-bus-mcp` installs an
+> unrelated third-party package.
 
 ```bash
 python -m venv .venv
@@ -83,8 +85,12 @@ source .venv/bin/activate
 # Windows PowerShell:
 # .venv\Scripts\Activate.ps1
 
-# Install directly from GitHub
-pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+# Install from PyPI
+pip install agent-bus-server
+# If pip finds no agent-bus-server release yet, or you want the latest unreleased code,
+# install from GitHub. --force-reinstall replaces an installed release with the same
+# version number, which pip would otherwise keep:
+# pip install --force-reinstall "git+https://github.com/ParaProServices/agent-bus-mcp"
 
 # Start the loopback-only local MCP server (127.0.0.1:8765, DNS-rebinding protection ON)
 agent-bus-mcp

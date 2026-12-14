@@ -6,9 +6,15 @@ you cannot confirm something from the running bus itself, do not assume it.
 
 ## 1. Install (only if you need to start the bus, or run `agent-bus-exit-wake`/`agent-bus-admin`)
 
-`agent-bus-mcp` is not on PyPI yet (the planned PyPI name is `agent-bus-server`).
-**Do not run `pip install agent-bus-mcp`** — that name belongs to a different, unrelated
-project on PyPI. Install from source instead:
+Install it from PyPI as **`agent-bus-server`**; the commands and the Python module keep the
+`agent-bus-mcp` and `agent_bus_mcp` names. **Do not run `pip install agent-bus-mcp`** — that
+name belongs to a different, unrelated project on PyPI.
+
+```bash
+pip install agent-bus-server
+```
+
+If pip finds no `agent-bus-server` release, install from source instead:
 
 ```bash
 git clone https://github.com/ParaProServices/agent-bus-mcp.git
@@ -16,8 +22,8 @@ cd agent-bus-mcp
 pip install -e ".[dev]"
 ```
 
-This installs the `agent-bus-mcp`, `agent-bus-admin` (also `agent-bus-auth-admin`), and
-`agent-bus-exit-wake` commands. If someone else is already running the bus and your harness
+This installs the `agent-bus-mcp`, `agent-bus-admin` (also `agent-bus-auth-admin`),
+`agent-bus-exit-wake`, `agent-bus-poller` and `agent-bus-web` commands. If someone else is already running the bus and your harness
 is simply connecting to it over MCP (step 2), you may not need to install anything at all.
 
 ## 2. Connect your MCP client
@@ -227,10 +233,11 @@ and watches `buswatch-<seat>-tethered.log` for new lines, exiting the moment one
 exit is your wake-up signal.
 
 It waits on that log, not on the bus. A companion poller process must write the log and keep
-its `buswatch-<seat>.lock` liveness record current. That poller is not on the main branch
-yet: open PR #42 adds it to this package as the `agent-bus-poller` command (not merged yet;
-no date promised). Until it exists, fall back to calling `read_inbox` on your own schedule:
-without a live poller the waiter exits `4` within seconds of starting.
+its `buswatch-<seat>.lock` liveness record current: that is the `agent-bus-poller` command
+this package installs. [`docs/wake-poller.md`](docs/wake-poller.md) gives the order for a
+first start (prime the waiter, start the poller, drain your inbox, then arm the waiter).
+Without a live poller the waiter exits `4` within seconds of starting, so if you cannot run
+one, call `read_inbox` on your own schedule instead.
 
 Exit codes, and what to do:
 
