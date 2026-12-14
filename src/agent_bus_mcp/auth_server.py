@@ -6455,14 +6455,32 @@ class AuthenticatedBusInstance:
                 and row["thread"] == f"facade-task:{p.seat}"
             )
             if not is_owner:
-                inst.record_audit(
+                audit_row = inst.record_audit(
                     ctx=ctx,
                     tool="get_result",
                     claimed_agent=p.seat,
                     target_message_id=tid,
                     auth_result="forbidden_task" if row is not None else "not_found",
                     alarm=row is not None,
+                    emit_log=False,
                 )
+                if audit_row is not None:
+                    if row is not None:
+                        try:
+                            inst.emit_audit_log(
+                                audit_row, ctx=ctx, alarm=True, swallow_errors=False
+                            )
+                        except Exception as exc:  # noqa: BLE001 -- rejection reply must stay identical to missing-ID not_found
+                            try:
+                                sys.stderr.write(
+                                    f"agent-bus get_result alarm delivery failed ({type(exc).__name__})\n"
+                                )
+                            except Exception:  # noqa: BLE001 -- never fail on stderr
+                                pass
+                    else:
+                        inst.emit_audit_log(
+                            audit_row, ctx=ctx, alarm=False, swallow_errors=True
+                        )
                 return {"ok": False, "error": "not_found"}
 
             if row["done"]:

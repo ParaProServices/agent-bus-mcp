@@ -757,3 +757,150 @@ def test_bus_alert_rate_limiter_thread_safety() -> None:
     assert emit2 is True
     assert count2 == n_threads
     logger.commit_bus_alert(key2, now=160.0)
+
+
+def test_get_result_foreign_and_missing_id_replies_identical_when_auth_alerts_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When auth_alerts rejects inserts (while auth_audit and messages stay
+    writable), get_result must still return byte-identical not_found replies
+    for existing foreign IDs and missing IDs across repeated probes."""
+    monkeypatch.setenv("AGENT_BUS_BROADCAST_INBOXES", "fleet-primary")
+    monkeypatch.setenv("AGENT_BUS_DEFAULT_MACHINE", "fleet-primary")
+    monkeypatch.setenv("AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator,sec-ops")
+
+    floor = time.time() - 5.0
+    tok_ext, rec_ext, _ = auth_server.mint_token(
+        seat="ext-probe",
+        scope="facade",
+        allowed_channels=["partner-updates"],
+        allowed_recipients=["seat-bridge"],
+        allowed_tools=sorted(auth_server.FACADE_SCOPE_TOOLS),
+        issued_at=floor,
+    )
+    reg = _make_registry(tmp_path, [rec_ext])
+    db_path = tmp_path / "bus.db"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db_path,
+        auth_keys_path=reg,
+        log_dir=_private_dir(tmp_path, "logs"),
+        mode="enforce",
+        broadcast_inboxes=["fleet-primary"],
+    )
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
+        with c:
+            cur = c.execute(
+                "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
+                "VALUES(?,?,?,?,?,?)",
+                (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
+            )
+            foreign_id = int(cur.lastrowid)
+            c.execute(
+                "CREATE TRIGGER fail_auth_alerts_get_result "
+                "BEFORE INSERT ON auth_alerts "
+                "BEGIN SELECT RAISE(ABORT, 'auth_alerts fault'); END"
+            )
+
+    missing_id = foreign_id + 9999
+
+    async def _run() -> tuple[list[tuple[int, bool, str]], int, int]:
+        async with inst.mcp.session_manager.run():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:8765",
+            ) as client:
+                r1 = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "publish",
+                        "arguments": {"channel": "partner-updates", "body": "before"},
+                    },
+                    token=tok_ext,
+                    req_id=1,
+                )
+                id1 = int(_parse_tool_result(r1)["message_id"])
+
+                # Probe existing foreign ID and missing ID twice each while auth_alerts fails.
+                raw_replies: list[tuple[int, bool, str]] = []
+                req_id = 2
+                for probe_id in (foreign_id, missing_id, foreign_id, missing_id):
+                    resp = await _rpc_call(
+                        client,
+                        "tools/call",
+                        {
+                            "name": "get_result",
+                            "arguments": {"task_id": probe_id},
+                        },
+                        token=tok_ext,
+                        req_id=req_id,
+                    )
+                    req_id += 1
+                    ctype = resp.headers.get("content-type", "")
+                    if "text/event-stream" in ctype:
+                        payload = None
+                        for line in resp.text.splitlines():
+                            if line.startswith("data: "):
+                                payload = json.loads(line[len("data: ") :])
+                        assert payload is not None, resp.text
+                    else:
+                        payload = resp.json()
+                    assert "error" not in payload, payload
+                    result = payload["result"]
+                    is_error = bool(result.get("isError", False))
+                    text = result["content"][0]["text"]
+                    raw_replies.append((resp.status_code, is_error, text))
+
+                r2 = await _rpc_call(
+                    client,
+                    "tools/call",
+                    {
+                        "name": "publish",
+                        "arguments": {"channel": "partner-updates", "body": "after"},
+                    },
+                    token=tok_ext,
+                    req_id=req_id,
+                )
+                id2 = int(_parse_tool_result(r2)["message_id"])
+                return raw_replies, id1, id2
+
+    try:
+        raw_replies, id1, id2 = asyncio.run(_run())
+    finally:
+        inst.close()
+
+    # Every reply (existing foreign ID and missing ID, first and repeated probe)
+    # must have HTTP 200, isError=False, and byte-identical JSON text.
+    for status_code, is_error, text in raw_replies:
+        assert status_code == 200
+        assert is_error is False, text
+        assert json.loads(text) == {"ok": False, "error": "not_found"}
+    assert len(set(raw_replies)) == 1
+    assert id2 == id1 + 1
+
+    stderr = capsys.readouterr().err
+    assert "agent-bus get_result alarm delivery failed (IntegrityError)" in stderr
+
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
+        assert c.execute("SELECT COUNT(*) FROM auth_alerts").fetchone()[0] == 0
+        assert (
+            c.execute(
+                "SELECT COUNT(*) FROM auth_audit "
+                "WHERE tool='get_result' AND auth_result='forbidden_task' "
+                "AND target_message_id=?",
+                (foreign_id,),
+            ).fetchone()[0]
+            == 2
+        )
+        assert (
+            c.execute(
+                "SELECT COUNT(*) FROM auth_audit "
+                "WHERE tool='get_result' AND auth_result='not_found' "
+                "AND target_message_id=?",
+                (missing_id,),
+            ).fetchone()[0]
+            == 2
+        )
