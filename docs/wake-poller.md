@@ -140,6 +140,14 @@ agent-bus-poller --agent agent-a \
   --token-file /path/to/minted-service-dir/service.token
 ```
 
+`agent-bus-admin mint-service` requires an explicit `--allow-tool` list that includes
+`whoami`, and the key can call only the tools it lists: any other call returns
+`forbidden_tool` and the poll fails. Grant `--allow-tool whoami` and
+`--allow-tool read_inbox_ids`, plus `--allow-tool read_inbox_status` for `--verify-status`
+and `--allow-tool read_broadcast_wake_ids` for `--include-broadcast` or
+`--broadcast-inbox`. The same applies to a seat key minted with `--allow-tool`; a seat
+key minted without it gets the default tool set.
+
 The poller validates the token file using `agent-bus-mcp`'s fail-closed credential loader
 (rejecting symlinks/reparse points, non-regular files, oversized files, and group/other
 readable permissions or ACLs) and never writes token material to logs or stderr.

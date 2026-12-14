@@ -1735,3 +1735,49 @@ def test_d7qh1_scheduled_once_command_polls_broadcasts(
     assert "agent-bus-poller --agent agent-a --once" not in doc
     assert "agent-bus-poller --once" not in doc
     assert doc.count("agent-bus-poller --agent agent-a --include-broadcast --once") == 2
+
+
+def test_d7qh_dash_service_key_needs_the_documented_tool_grants(tmp_path: Path) -> None:
+    """D7qH-: ``mint-service`` always takes an explicit ``--allow-tool`` list (and
+    ``whoami``), so a service key carries only the tools it lists. The documented grant
+    must let the poller run with --verify-status and --include-broadcast, and a key that
+    omits read_broadcast_wake_ids must fail the broadcast poll."""
+    port = _free_port()
+    priv = tmp_path / "priv"
+    auth_admin._ensure_private_directory(priv)
+    registry = priv / "auth_keys.json"
+
+    def _mint(name: str, tools: list[str]) -> Path:
+        out = priv / name
+        argv = ["--registry", str(registry), "mint-service", "--seat", "agent-keyed"]
+        for tool in tools:
+            argv += ["--allow-tool", tool]
+        assert auth_admin.main(argv + ["--expires-in", "1h", "--output-dir", str(out)]) == 0
+        return out / "service.token"
+
+    full = _mint("svc-full", ["whoami", *sorted(poller.ALLOWED_POLLER_TOOLS)])
+    no_bcast = _mint("svc-nobcast", ["whoami", "read_inbox_ids", "read_inbox_status"])
+    inst = server.build_server_instance(
+        db_path=priv / "bus.db",
+        auth_keys_path=registry,
+        mode="enforce",
+        host="127.0.0.1",
+        port=port,
+        log_dir=priv / "logs",
+    )
+    with _LiveBusServer(inst, port) as live:
+
+        def _run(token: Path, run: str) -> int:
+            return poller.main(
+                ["--agent", "agent-keyed", "--bus-dir", str(tmp_path / run), "--bus-url",
+                 live.url, "--token-file", str(token), "--verify-status",
+                 "--include-broadcast", "--once", "--timeout", "3.0"]
+            )
+
+        assert _run(full, "full") == poller.EXIT_OK
+        assert _run(no_bcast, "nobcast") == poller.EXIT_POLL_ERROR
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    for tool in ("whoami", "read_inbox_ids", "read_inbox_status", "read_broadcast_wake_ids"):
+        assert f"--allow-tool {tool}" in doc, tool
+    assert "forbidden_tool" in doc
