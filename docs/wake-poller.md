@@ -85,14 +85,23 @@ rather than poll without a checkpoint and re-emit the same IDs on every run.
 
 `--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
 so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`
-runs with `agent-bus-exit-wake`, point the waiter directly at the log and cursor files with
-`agent-bus-exit-wake --log <bus-dir>/buswatch-agent-a-tethered.log --cursor <bus-dir>/buswake-agent-a.cursor.json`
-instead of `--seat`.
+runs with `agent-bus-exit-wake`, keep the waiter in seat mode and turn off only its lock
+check:
+
+```bash
+agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp
+```
+
+Do not drop `--seat` for the `--log`/`--cursor` form here: without `--seat` the waiter has no ack
+filter, no broadcast filter and no heartbeat, so it wakes on every line, including
+already-acked mail and pull-only broadcasts. `--liveness-every 0` keeps all three and only
+skips the check for a live poller lock, which a `--once` poller never writes.
 
 > **Platform note for daemon mode (`--seat`):** `agent-bus-exit-wake --seat` verifies the
 > daemon liveness lock (`buswatch-<agent>.lock`) using OS process creation times on Linux
-> (`/proc`) and Windows (Win32). On macOS/BSD, run `agent-bus-poller --once` on a timer
-> paired with `agent-bus-exit-wake --log ... --cursor ...`.
+> (`/proc`) and Windows (Win32). On macOS/BSD the daemon cannot write that lock, so run
+> `agent-bus-poller --once` on a timer paired with
+> `agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp`.
 
 ## Keyed (`enforce`) Bus
 

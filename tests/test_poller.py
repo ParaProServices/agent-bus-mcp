@@ -1360,3 +1360,46 @@ def test_dqvbq_first_startup_primes_before_the_poller_so_a_stop_is_not_lost(
     missing = tmp_path / "missing"
     exit_wake.main(_common(missing) + ["--liveness-every", "0", "--max-wait", "0"])
     assert not (missing / "buswake-agent-a.cursor.json").exists()
+
+
+def test_dqr_l_scheduled_waiter_keeps_seat_mode_without_the_lock_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Dqr_L: pair --once runs with ``--seat X --liveness-every 0``, not --log/--cursor.
+
+    Without --seat the waiter skips its ack filter, its broadcast filter and its
+    heartbeat. ``--liveness-every 0`` keeps all three and drops only the lock check,
+    which a --once poller (no lock) would fail.
+    """
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    paired = "agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp"
+    assert doc.count(paired) >= 2  # the --once section and the macOS note
+    assert "instead of `--seat`" not in doc
+    assert "--log ... --cursor ..." not in doc
+    assert "--log <bus-dir>/buswatch-agent-a-tethered.log --cursor" not in doc
+
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+    bus_dir = tmp_path / "once"
+    bus_dir.mkdir()
+    log = bus_dir / "buswatch-agent-a-tethered.log"
+    log.touch()  # what a --once poller leaves: a log, no buswatch-agent-a.lock
+    seat = ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
+            "--no-exit-summary", "--interval", "0.05"]
+    assert not (bus_dir / "buswatch-agent-a.lock").exists()
+
+    # Control: --seat with the lock check on finds no live poller and reports it dead.
+    assert (
+        exit_wake.main(seat + ["--liveness-grace", "0", "--max-wait", "1"])
+        == exit_wake.EXIT_WATCHER_DEAD
+    )
+    # The documented form: --liveness-every 0 waits in seat mode and wakes on a line.
+    paired_argv = seat + ["--liveness-every", "0"]
+    assert exit_wake.main(paired_argv + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [3])])
+    capsys.readouterr()
+    assert exit_wake.main(paired_argv + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
+    assert any(
+        exit_wake.worklist_ids(ln) == ("agent-a", [3])
+        for ln in capsys.readouterr().out.splitlines()
+    )
+    assert (bus_dir / "buswake-agent-a.heartbeat.json").is_file()  # seat-mode heartbeat
