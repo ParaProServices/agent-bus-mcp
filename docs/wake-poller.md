@@ -67,6 +67,11 @@ seeks to its end, which is equally safe while the poller is not yet running. The
 may also wake on directed IDs the drain already read; once the agent has acked all of
 them, the waiter's ack filter skips them.
 
+The first arm also reads a log the poller rotated once since the prime (`.1`). The log
+keeps two generations, so if the poller writes more than twice `--max-log-bytes` (256 KiB
+by default) before the first arm, the second rotation overwrites `.1` and the oldest
+lines are lost whatever the waiter's cursor says. Arm promptly after the drain.
+
 Seat and broadcast inbox names must match the grammar `agent-bus-exit-wake --seat`
 accepts: lowercase letters, digits and hyphens, starting with a letter or digit, 2 to 41
 characters. The poller refuses any other name at startup (exit code 2). The bus itself

@@ -2071,3 +2071,35 @@ def test_hermes_s4_ack_filter_checks_more_than_200_ids(tmp_path: Path) -> None:
             c.execute("UPDATE messages SET acked=0 WHERE id=?", (n,))
             c.commit()
         assert exit_wake.all_already_acked([line], live.url)[0] is False
+
+
+# --------------------------------------------------------------------------------------
+# Round-5 review fold (PR #42)
+
+
+def test_d8z7l_first_arm_survives_one_rotation_and_docs_state_the_two_rotation_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D8Z7L: one rotation between the prime and the first arm is covered by 32468bc
+    (test_hermes_b1_rotation_before_the_first_arm_keeps_the_stop). A second rotation
+    before the arm overwrites ``.1`` on disk (append_log_lines os.replace), so the oldest
+    generation is gone whatever the cursor says; creating the log before the prime would
+    not change that. The docs must state the limit."""
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+    bus_dir = tmp_path / "twice"
+    bus_dir.mkdir()
+    log = bus_dir / "buswatch-agent-a-tethered.log"
+    common = ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
+              "--no-exit-summary", "--interval", "0.05", "--liveness-every", "0"]
+    assert exit_wake.main(common + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    poller.append_log_lines(log, [_stop_line(41)])
+    for mid in (7, 8):  # two more cycles, each rotating: the STOP's generation is destroyed
+        poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [mid])], max_bytes=1)
+    assert _stop_line(41) not in (bus_dir / "buswatch-agent-a-tethered.log.1").read_text("utf-8")
+    capsys.readouterr()
+    assert exit_wake.main(common + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
+    woke = [exit_wake.worklist_ids(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert ("agent-a", [7]) in woke and ("agent-a", [8]) in woke
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "more than twice `--max-log-bytes`" in doc
