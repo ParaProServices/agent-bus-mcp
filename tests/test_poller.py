@@ -1633,3 +1633,15 @@ def test_d6kj6_quickstart_checks_the_prime_saved_its_cursor(
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "ls ~/.agent-bus/buswake-agent-a.cursor.json" in doc
     assert "cursor not saved" in doc
+
+
+def test_d6kkg_quickstart_drains_every_unread_page_before_arming() -> None:
+    """D6kKg: one read_inbox call returns at most ``limit`` messages (default 50, at
+    most 200), newest first, and can stop at its byte budget; reading does not ack.
+    A single call can leave the oldest unread message behind while the waiter has
+    already skipped its line, so the Quickstart must drain until none are returned."""
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "reads its unread mail once" not in doc
+    assert "until it returns no messages" in doc
+    assert "ack each message" in doc
+    assert "default 50, at most 200" in doc

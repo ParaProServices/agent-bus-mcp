@@ -48,8 +48,12 @@ ls ~/.agent-bus/buswake-agent-a.cursor.json
 agent-bus-poller --agent agent-a --include-broadcast --interval 5
 
 # Terminal 3 (or agent background command):
-# 1. Drain: the agent reads its unread mail once, naming its inbox (an unkeyed bus
-#    refuses a read with no agent):  read_inbox(agent="agent-a", unread_only=True)
+# 1. Drain: the agent reads its unread mail, naming its inbox (an unkeyed bus refuses a
+#    read with no agent):  read_inbox(agent="agent-a", unread_only=True)
+#    One call returns at most `limit` messages (default 50, at most 200), newest first,
+#    and can stop short at its byte budget (truncated: true). Reading does not mark a
+#    message read, so ack each message you handle and call again
+#    until it returns no messages. A single call can leave the oldest unread behind.
 # 2. Arm: block until new mail arrives.
 agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp
 ```
