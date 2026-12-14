@@ -146,3 +146,7 @@ does not depend on #42.
   its budget ends. A new session's waiter then waits behind it and takes over when it exits,
   re-checking the unread count before it wakes.
 - Two live sessions configured as the same seat are both woken by the same mail.
+- The idle wake needs Windows or Linux. `agent-bus-exit-wake` checks process liveness
+  through Windows process times or Linux's `/proc`; on macOS and other systems without
+  `/proc` it reads every process as gone, so the waiter exits at once and the wake hook
+  does not arm. The Stop guard does not depend on it and works everywhere.

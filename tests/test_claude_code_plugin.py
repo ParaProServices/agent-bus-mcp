@@ -857,7 +857,18 @@ def _exit_wake_exe() -> str | None:
     return None
 
 
+def _liveness_supported() -> bool:
+    # exit_wake checks process liveness through Windows process times or Linux's /proc;
+    # elsewhere (macOS) every pid reads as gone, so the waiter never arms.
+    from agent_bus_mcp import exit_wake
+
+    return exit_wake._proc_ctime(os.getpid()) is not None
+
+
 @pytest.mark.skipif(_exit_wake_exe() is None, reason="agent-bus-exit-wake not installed here")
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 def test_live_bus_wake_hook_exits_2_through_the_real_waiter(live_bus, tmp_path):
     """The wake hook runs the real agent-bus-exit-wake, which tails the poller's log. A
     worklist line plus an unread message on the bus wakes the session with ids only."""
