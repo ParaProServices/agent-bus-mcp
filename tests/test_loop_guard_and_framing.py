@@ -158,8 +158,24 @@ def test_thread_loop_guard_stops_ping_pong_and_allows_idempotent_retry(
 def test_loop_guard_env_vars_wire_through_resolve_server_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Verify non-breaking defaults first: hop guard on (8), thread-turn guard opt-in (0).
+    monkeypatch.delenv("AGENT_BUS_MAX_HOPS", raising=False)
+    monkeypatch.delenv("AGENT_BUS_MAX_THREAD_TURNS", raising=False)
+    monkeypatch.delenv("AGENT_BUS_LOOP_WINDOW_SECONDS", raising=False)
+    inst_default = server.build_server_instance(
+        db_path=tmp_path / "defaults.db",
+        mode="off",
+        log_dir=tmp_path / "logs-default",
+    )
+    try:
+        assert inst_default.max_hops == auth_server.DEFAULT_MAX_HOPS == 8
+        assert inst_default.max_thread_turns == auth_server.DEFAULT_MAX_THREAD_TURNS == 0
+        assert inst_default.loop_window_seconds == auth_server.DEFAULT_LOOP_WINDOW_SECONDS == 600.0
+    finally:
+        inst_default.close()
+
     monkeypatch.setenv("AGENT_BUS_MAX_HOPS", "0")
-    monkeypatch.setenv("AGENT_BUS_MAX_THREAD_TURNS", "0")
+    monkeypatch.setenv("AGENT_BUS_MAX_THREAD_TURNS", "2")
     monkeypatch.setenv("AGENT_BUS_LOOP_WINDOW_SECONDS", "120")
 
     inst = server.build_server_instance(
@@ -169,14 +185,27 @@ def test_loop_guard_env_vars_wire_through_resolve_server_config(
     )
     try:
         assert inst.max_hops == 0
-        assert inst.max_thread_turns == 0
+        assert inst.max_thread_turns == 2
         assert inst.loop_window_seconds == 120.0
-        # When disabled (0), high hop values succeed.
+        # When hop guard is disabled (0), high hop values succeed.
         ok = inst.tools["send_message"](
             from_agent="a", to_agent="b", subject="s", body="b", hop=50
         )
         assert ok["ok"] is True
         assert ok["hop"] == 50
+        # When thread-turn guard is enabled via env var (2), the 3rd send on the thread is refused.
+        for i in range(2):
+            assert (
+                inst.tools["send_message"](
+                    from_agent="a", to_agent="b", subject=f"m{i}", body="x", thread="t-env"
+                )["ok"]
+                is True
+            )
+        refused = inst.tools["send_message"](
+            from_agent="a", to_agent="b", subject="m2", body="x", thread="t-env"
+        )
+        assert refused["ok"] is False
+        assert refused["error"] == "thread_loop_limit_exceeded"
     finally:
         inst.close()
 

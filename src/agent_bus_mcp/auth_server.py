@@ -133,7 +133,7 @@ def _unread_warn_seconds_from_env() -> int:
 
 
 DEFAULT_MAX_HOPS = 8
-DEFAULT_MAX_THREAD_TURNS = 20
+DEFAULT_MAX_THREAD_TURNS = 0  # opt-in by default; set e.g. 20 (strict) or 60 (busy fleet)
 DEFAULT_LOOP_WINDOW_SECONDS = 600.0
 UNTRUSTED_CONTENT_TRUST_LABEL = "input_not_instructions"
 
