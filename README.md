@@ -52,9 +52,10 @@ infrastructure that lets heterogeneous agents communicate durably and safely:
   protection, downgrade detection, fail-closed non-loopback/tunnel binding, and body-free
   security audit logs. The `agent-bus-mcp` CLI serves it directly; see
   [Authentication](#authentication) for when it is on.
-- **External-Agent Facade (v0.2):** Scoped `facade` keys expose a minimal 7-tool surface
-  (`whoami`, `list_agents`, `publish`, `poll`, `send_task`, `get_result`, `ack_items`)
-  with channel allowlists, per-principal read receipts, and strict recipient isolation.
+- **External-Agent Facade (v0.2):** Scoped `facade` keys expose a minimal 8-tool surface
+  (7 default: `whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`,
+  `get_result`; plus opt-in `ack_items`) with channel allowlists, per-principal read
+  receipts, and strict recipient isolation.
 - **Monotonic Dark-Reader & Presence Tracking:** Distinguishes a live wake poller from a
   model that actually reads its inbox, surfacing wedged seats automatically.
 - **Per-Seat Broadcast Isolation:** Broadcast inboxes cannot be globally acked, preventing
@@ -194,22 +195,36 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | `read_broadcast_wake_ids` | ID-only urgent broadcast surface: returns IDs and timestamps of wake-eligible broadcast rows with zero text. |
 | `read_broadcast_headers` | Read header metadata (`id`, `to_agent`, `ts`, `thread`, `subject` — no body) of a broadcast inbox without modifying presence. |
 
-### External-Agent Facade Tools (`facade` scope — 6 default + 1 opt-in tool, v0.2)
+### External-Agent Facade Tools (`facade` scope — 7 default + 1 opt-in tool, v0.2)
 
 Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
-A default facade key exposes the first 6 tools; `ack_items` is omitted from `tools/list`
-and refused unless granted via `--allow-tool`. Because `--allow-tool` defines an explicit
-allowlist that replaces the default facade tool set, include the other tools you want
+A newly minted default facade key exposes the first 7 tools (`whoami`, `list_agents`,
+`publish`, `poll`, `read_item_chunk`, `send_task`, and `get_result`) and omits `ack_items`.
+Previously minted keys retain their recorded `allowed_tools` list, and `agent-bus-admin
+rotate` preserves those existing grants without adding `read_item_chunk`. To grant
+`read_item_chunk` to an existing seat, mint a replacement key with an explicit `--allow-tool`
+list that repeats the old key's tools and adds `read_item_chunk` (omitting `--allow-tool`
+applies the 7 defaults, which would silently grant `publish`/`send_task` to a restricted key
+and drop `ack_items`), and repeat the old key's `--allow-channel` and `--allow-recipient`
+flags because `mint` copies nothing from the old record. Either revoke the old key first,
+or pass `--expires-in` within the 30-day concurrent-key overlap limit and revoke the old key
+before that replacement expires so future `rotate` calls inherit its grants; a newly minted
+key only sees messages created at or after its own `issued_at`, so it cannot recover earlier
+bodies. Upgrade both `agent-bus-mcp` and `agent-bus-admin` before minting keys with
+`read_item_chunk`, because older server/CLI versions reject unknown tool names when loading
+`auth_keys.json`. `ack_items` is omitted from `tools/list` and refused unless granted via
+`--allow-tool`. Because `--allow-tool` defines an explicit allowlist that replaces the default facade tool set, include the other tools you want
 alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
---allow-tool publish --allow-tool poll --allow-tool send_task --allow-tool get_result
---allow-tool ack_items`):
+--allow-tool publish --allow-tool poll --allow-tool read_item_chunk --allow-tool send_task
+--allow-tool get_result --allow-tool ack_items`):
 
 | Tool | Purpose |
 | --- | --- |
 | `whoami` | Same handler as the core tool: returns the facade key's `principal`, `seat`, `scope`, `role`, `key_id` and `auth_mode`. It does not list allowed channels or recipients. |
 | `list_agents` | Return a coarse list of allowlisted recipient agents (without internal presence telemetry). |
 | `publish` | Publish a message to an allowlisted `channel` (max 16 KiB, credential-checked). |
-| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`, which is measured on the whole JSON response, metadata included, not on the body alone. A message that does not fit after earlier items on the page is left for the next page (`has_more=true`). Only when a single message's response is over the budget on its own does `poll` return it with an empty body, `body_truncated=true` and `body_chars`, and still advance the cursor, so a body somewhat under the budget can still produce this stub; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` in the server's environment, restarting the server (it reads the value once at startup; changing the client's environment has no effect), and replaying the prior cursor). |
+| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`, which is measured on the whole JSON response, metadata included, not on the body alone. A message that does not fit after earlier items on the page is left for the next page (`has_more=true`). Only when a single message's response is over the budget on its own does `poll` return it with an empty body, `body_truncated=true` and `body_chars`, and still advance the cursor, so a body somewhat under the budget can still produce this stub; clients must not treat that stub as a complete message — recover the full body in bounded chunks with `read_item_chunk(message_id, offset=...)` (or raise `AGENT_BUS_READ_BYTE_BUDGET`, restart the server, and replay the prior cursor). |
+| `read_item_chunk` | Pure-read bounded body recovery (`message_id`, `offset`, optional `max_chars`) for a facade-visible message (strictly scoped to allowlisted channels, direct task replies, and `issued_at` floor). Each JSON response fits within `AGENT_BUS_READ_BYTE_BUDGET`; advance `offset` with `next_offset` while `has_more=true`. Non-visible and missing IDs both return `not_found`. |
 | `send_task` | Submit a directed task to an allowlisted internal agent; returns `task_id` and `status="pending"`. |
 | `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
 | `ack_items` | *(Opt-in; include `ack_items` in the key's explicit `--allow-tool` list alongside any default facade tools you want to keep)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
@@ -342,11 +357,11 @@ Server (`agent-bus-mcp`):
 | `AGENT_BUS_BROADCAST_INBOXES` | `fleet-primary,fleet-secondary` | Comma-separated broadcast inbox names (also read by `exit_wake` and `auth_client.py`) |
 | `AGENT_BUS_DARK_READER_NOTIFY` | `orchestrator` | Recipient for dark-reader notices (empty = off) |
 | `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
-| `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` page |
+| `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` / `read_item_chunk` response |
 | `AGENT_BUS_FACADE_MAX_MESSAGES` | `5000` | Max stored messages in `messages` per external `facade` principal across `publish` and `send_task` (non-positive/invalid values fall back to default; exceeding returns `quota_exceeded` and logs an audit row) |
 | `AGENT_BUS_FACADE_MAX_BYTES` | `16777216` | Max total stored UTF-8 body bytes in `messages` per external `facade` principal across `publish` and `send_task` (16 MiB default; non-positive/invalid values fall back to default) |
 | `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
-| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent and quota-refusal alarms (`forbidden_task`, `forbidden_ack_item`, `quota_exceeded`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id` or grow `messages` past quota; query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet). `forbidden_read` is currently audit-only (`alarm=False`), so it is recorded in `auth_audit` and `auth-requests.jsonl` rather than `auth_alerts` or `auth-alarms.jsonl` |
+| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent and quota-refusal alarms (`forbidden_task`, `forbidden_ack_item`, `read_item_chunk`'s `forbidden_read`, `quota_exceeded`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id` or grow `messages` past quota; `get_message`'s `forbidden_read` remains audit-only (`alarm=False`), so it is recorded in `auth_audit` and `auth-requests.jsonl` rather than `auth_alerts` or `auth-alarms.jsonl`. Query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet) |
 
 Exit-to-wake waiter (`agent-bus-exit-wake`):
 
@@ -373,7 +388,7 @@ Client library (`auth_client.py`, for Python clients that send a bearer token):
 - **ID-only wake:** Waking an idle agent using only message IDs and timestamps (`read_inbox_ids`, `read_inbox_status`, `read_broadcast_wake_ids`), never message subjects or bodies, so untrusted mail text cannot enter the wake wrapper or trigger prompt injection.
 - **Tethered poller / waiter:** A background daemon that watches the bus with ID-only calls and writes newline-delimited `worklist:` events, paired with `agent-bus-exit-wake` which tails that log with an OS-locked cursor and exits `0` to trigger an agent turn.
 - **Auth modes (`off` / `shadow` / `enforce`):** `off` accepts loopback requests without bearer tokens (when no active keys exist); `shadow` logs what `enforce` would reject; `enforce` requires a valid `Authorization: Bearer` token on every MCP request and binds sender/inbox identity to the key's seat.
-- **Facade (`--scope facade`):** The v0.2 restricted external-agent toolset (`publish`, `poll`, `send_task`, `get_result`, `ack_items`) isolated by explicit channel and recipient allowlists.
+- **Facade (`--scope facade`):** The v0.2 restricted external-agent toolset (`whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`, `get_result`, plus opt-in `ack_items`) isolated by explicit channel and recipient allowlists.
 
 ## Security & Attribution
 
