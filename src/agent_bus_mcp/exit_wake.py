@@ -1173,7 +1173,7 @@ def _rpc_reply(resp, want_id: int) -> dict:
     return msg
 
 
-def _local_opener(deadline: float | None = None):
+def _local_opener(deadline: float | None = None, pin: dict | None = None):
     """An opener that cannot leave the host: no proxy (ambient HTTP_PROXY is ignored) and no
     redirect (a 3xx raises). The localhost check on the URL covers only the first hop, so
     without this a local server could send the request anywhere .
@@ -1182,7 +1182,12 @@ def _local_opener(deadline: float | None = None):
     is bounded by the time left until it: connect, send, the status line and headers, and
     each body read. A plain ``timeout`` bounds each operation alone, so a server that
     trickled one byte per interval held the call for as long as it liked. Past the deadline
-    the operation raises ``TimeoutError``."""
+    the operation raises ``TimeoutError``.
+
+    ``pin`` (with ``deadline`` only) is a caller-owned dict that remembers, per (host, port),
+    the address that last connected, and tries it first. ``localhost`` resolves to ``::1``
+    first on Windows, and a refused connect there took 2.05 s; one MCP call is three
+    requests, so without the pin that refusal was paid three times inside one budget."""
     import http.client
     import socket
     import urllib.error
@@ -1230,9 +1235,11 @@ def _local_opener(deadline: float | None = None):
         # Each attempt here gets only what remains, and none starts past the deadline.
         host, port = address
         err: OSError | None = None
-        for family, type_, proto, _canon, sockaddr in socket.getaddrinfo(
-            host, port, 0, socket.SOCK_STREAM
-        ):
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        if pin is not None and (host, port) in pin:
+            good = pin[(host, port)]
+            infos = sorted(infos, key=lambda info: info[4] != good)  # stable: rest keep order
+        for family, type_, proto, _canon, sockaddr in infos:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("bus call deadline passed")
@@ -1245,6 +1252,8 @@ def _local_opener(deadline: float | None = None):
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sockaddr)
+                if pin is not None:
+                    pin[(host, port)] = sockaddr
                 return sock
             except OSError as exc:
                 if sock is not None:
