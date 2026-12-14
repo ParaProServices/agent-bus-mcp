@@ -49,7 +49,7 @@ plugin install can serve several sessions that each act as a different seat.
 
 | Environment variable | Plugin option | Default | Purpose |
 | --- | --- | --- | --- |
-| `AGENT_BUS_SEAT` | `seat` | *(none)* | The seat whose inbox the hooks check. With no seat, both hooks do nothing |
+| `AGENT_BUS_SEAT` | `seat` | *(none)* | The seat whose inbox the hooks check. With no seat, both hooks do nothing. The Stop guard takes any seat name the bus takes (`a-z`, `0-9`, `.`, `_`, `-`, up to 64 characters). The idle wake needs the narrower names `agent-bus-exit-wake` takes: 2 to 41 of `a-z`, `0-9` and `-`. For any other seat the wake hook does not arm and says so |
 | `BUSWATCH_TETHER_BUS_URL` | `bus_url` | `http://127.0.0.1:8765/mcp` | The bus's MCP endpoint. Must be `http` on `127.0.0.1`, `::1` or `localhost`; anything else is refused. Prefer `127.0.0.1`: on Windows `localhost` resolves to `::1` first and a refused connect there costs about 2 s |
 | `AGENT_BUS_HOOK_TOKEN_ENV` | `token_env` | *(none)* | The **name** of another environment variable that holds the seat's bearer token. Needed when the bus enforces keys. The token is read only from that variable and is never printed |
 | `AGENT_BUS_HOOK_PYTHON` | | first working `python3`, `python` | Interpreter for the hook script |

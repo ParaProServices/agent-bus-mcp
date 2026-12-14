@@ -39,7 +39,10 @@ from typing import Callable, Mapping, Optional
 
 DEFAULT_BUS_URL = "http://127.0.0.1:8765/mcp"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
-SEAT_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
+# The bus's seat names (auth_server.SEAT_NAME_RE). The Stop guard takes any of them.
+SEAT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+# The narrower names agent-bus-exit-wake takes (exit_wake._SEAT_RE); it exits 2 on others.
+WAITER_SEAT_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 PAGE_LIMIT = 200  # the server's WAKE_PAGE_MAX: read_inbox_ids returns at most this many
 MAX_LISTED_IDS = 20  # ids named in one message; the count is always exact up to PAGE_LIMIT
@@ -510,6 +513,12 @@ def wake(
         return 0, f"agent-bus wake: {exc}; not armed"
     if cfg is None:
         return 0, "agent-bus wake: no seat configured; not armed"
+    if not WAITER_SEAT_RE.fullmatch(cfg.seat):
+        return 0, (
+            "agent-bus wake: agent-bus-exit-wake accepts only seat names of 2 to 41 "
+            "lowercase letters, digits and hyphens; idle wake not armed (the Stop guard "
+            "still applies)"
+        )
     exe = _get(env, "AGENT_BUS_EXIT_WAKE") or shutil.which("agent-bus-exit-wake")
     if not exe:
         return 0, "agent-bus wake: agent-bus-exit-wake not found on PATH; not armed"

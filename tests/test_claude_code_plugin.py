@@ -392,6 +392,24 @@ def test_a_malformed_bus_url_is_a_config_error_in_both_hooks(tmp_path):
     assert rc == 0 and "not armed" in msg and waiter.argvs == []
 
 
+@pytest.mark.parametrize("seat", ["seat_a", "seat.a", "a", "s" * 64])
+def test_every_seat_name_the_bus_accepts_works_in_the_stop_guard(bus_at, seat):
+    # The bus's SEAT_NAME_RE allows ".", "_", one character and up to 64.
+    bus = _Bus(_ids_reply([6], agent=seat))
+    out = bh.stop_guard(STOP, _env(bus_at(bus), AGENT_BUS_SEAT=seat))
+    assert out is not None and out.get("decision") == "block", out
+    assert bus.args[0]["agent"] == seat
+
+
+@pytest.mark.parametrize("seat", ["seat_a", "seat.a", "a", "s" * 42])
+def test_a_seat_the_waiter_cannot_take_is_not_armed_and_says_why(tmp_path, seat):
+    # agent-bus-exit-wake accepts only [a-z0-9][a-z0-9-]{1,40} and exits 2 on anything else.
+    waiter = _Waiter([0])
+    rc, msg = _wake(tmp_path, waiter, _fetch(([1], False)), env={"AGENT_BUS_SEAT": seat})
+    assert rc == 0 and waiter.argvs == []
+    assert "agent-bus-exit-wake" in msg and "not armed" in msg
+
+
 def test_bad_seat_name_is_refused(bus_at):
     bus = _Bus(_ids_reply([7]))
     out = bh.stop_guard(STOP, _env(bus_at(bus), AGENT_BUS_SEAT="Seat A\n"))
