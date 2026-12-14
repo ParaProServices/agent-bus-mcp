@@ -1259,8 +1259,12 @@ def test_dqvb8_slow_directed_read_cannot_starve_broadcasts(tmp_path: Path) -> No
             self.bcast_calls += 1
             fresh = kw["since_id"] < 9
             return {
-                "ok": True, "agent": agent, "ids": [9] if fresh else [],
-                "next_since_id": 9, "scanned": 1 if fresh else 0, "head_id": 9,
+                "ok": True,
+                "agent": agent,
+                "ids": [9] if fresh else [],
+                "next_since_id": 9,
+                "scanned": 1 if fresh else 0,
+                "head_id": 9,
             }
 
     client = _SlowDirected()
@@ -1269,8 +1273,12 @@ def test_dqvb8_slow_directed_read_cannot_starve_broadcasts(tmp_path: Path) -> No
     for _ in range(3):
         with pytest.raises(TimeoutError):
             poller.poll_once(
-                client=client, agent="agent-a", state=state, log_path=log,
-                broadcast_inboxes=("fleet-primary",), timeout_s=0.3,
+                client=client,
+                agent="agent-a",
+                state=state,
+                log_path=log,
+                broadcast_inboxes=("fleet-primary",),
+                timeout_s=0.3,
             )
     assert client.bcast_calls == 3
     assert _logged_ids(log, "fleet-primary") == [9]
@@ -1306,7 +1314,10 @@ def test_dp498_seat_grammar_states_its_true_reason(
 
 def _stop_line(mid: int) -> str:
     return poller.format_worklist_line(
-        "fleet-primary", [mid], delivery="broadcast", judged_clock=None,
+        "fleet-primary",
+        [mid],
+        delivery="broadcast",
+        judged_clock=None,
         include_judged_clock=True,
     )
 
@@ -1330,8 +1341,17 @@ def test_dqvbq_first_startup_primes_before_the_poller_so_a_stop_is_not_lost(
     dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
 
     def _common(bus_dir: Path) -> list[str]:
-        return ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
-                "--no-exit-summary", "--interval", "0.05"]
+        return [
+            "--seat",
+            "agent-a",
+            "--bus-dir",
+            str(bus_dir),
+            "--bus-url",
+            dead_bus,
+            "--no-exit-summary",
+            "--interval",
+            "0.05",
+        ]
 
     # Documented order: mkdir, prime (no poller, no log, no lock), start poller, arm.
     new = tmp_path / "new"
@@ -1372,7 +1392,9 @@ def test_dqr_l_scheduled_waiter_keeps_seat_mode_without_the_lock_check(
     which a --once poller (no lock) would fail.
     """
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
-    paired = "agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp"
+    paired = (
+        "agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp"
+    )
     assert doc.count(paired) >= 2  # the --once section and the macOS note
     assert "instead of `--seat`" not in doc
     assert "--log ... --cursor ..." not in doc
@@ -1383,8 +1405,17 @@ def test_dqr_l_scheduled_waiter_keeps_seat_mode_without_the_lock_check(
     bus_dir.mkdir()
     log = bus_dir / "buswatch-agent-a-tethered.log"
     log.touch()  # what a --once poller leaves: a log, no buswatch-agent-a.lock
-    seat = ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
-            "--no-exit-summary", "--interval", "0.05"]
+    seat = [
+        "--seat",
+        "agent-a",
+        "--bus-dir",
+        str(bus_dir),
+        "--bus-url",
+        dead_bus,
+        "--no-exit-summary",
+        "--interval",
+        "0.05",
+    ]
     assert not (bus_dir / "buswatch-agent-a.lock").exists()
 
     # Control: --seat with the lock check on finds no live poller and reports it dead.
