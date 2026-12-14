@@ -2882,9 +2882,21 @@ class AuthenticatedBusInstance:
         self._protect_db_files()
         c = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA busy_timeout=30000")
-        self._protect_db_files()
+        try:
+            c.execute("PRAGMA busy_timeout=30000")
+            for attempt in range(10):
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if attempt == 9 or ("locked" not in msg and "busy" not in msg):
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            self._protect_db_files()
+        except BaseException:
+            c.close()
+            raise
         try:
             yield c
         except BaseException:

@@ -328,64 +328,67 @@ def test_concurrent_init_db_migration_to_hop_succeeds(tmp_path: Path) -> None:
     import sqlite3
     import threading
 
-    db_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        """
-        CREATE TABLE messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts REAL NOT NULL,
-            from_agent TEXT NOT NULL,
-            to_agent TEXT NOT NULL,
-            subject TEXT NOT NULL DEFAULT '',
-            body TEXT NOT NULL DEFAULT '',
-            thread TEXT,
-            acked INTEGER NOT NULL DEFAULT 0,
-            acked_ts REAL
-        )
-        """
-    )
-    conn.execute(
-        "INSERT INTO messages(ts, from_agent, to_agent, subject, body) "
-        "VALUES(?, 'a', 'b', 'legacy', 'row')",
-        (time.time(),),
-    )
-    conn.commit()
-    conn.close()
-
-    barrier = threading.Barrier(2)
-    errors: list[BaseException] = []
-    instances: list[auth_server.AuthenticatedBusInstance] = []
-    lock = threading.Lock()
-
-    def _open(idx: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            inst = server.build_server_instance(
-                db_path=db_path,
-                mode="off",
-                log_dir=tmp_path / f"logs-{idx}",
+    for trial in range(10):
+        trial_dir = tmp_path / f"trial-{trial}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        db_path = trial_dir / "legacy.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                from_agent TEXT NOT NULL,
+                to_agent TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                thread TEXT,
+                acked INTEGER NOT NULL DEFAULT 0,
+                acked_ts REAL
             )
-            with lock:
-                instances.append(inst)
-        except BaseException as exc:  # pragma: no cover
-            with lock:
-                errors.append(exc)
+            """
+        )
+        conn.execute(
+            "INSERT INTO messages(ts, from_agent, to_agent, subject, body) "
+            "VALUES(?, 'a', 'b', 'legacy', 'row')",
+            (time.time(),),
+        )
+        conn.commit()
+        conn.close()
 
-    threads = [threading.Thread(target=_open, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=15.0)
-    try:
-        assert errors == []
-        assert len(instances) == 2
-        row = instances[0].tools["get_message"](message_id=1, agent="b")
-        assert row["ok"] is True
-        assert row["message"]["hop"] == 0
-    finally:
-        for inst in instances:
-            inst.close()
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+        instances: list[auth_server.AuthenticatedBusInstance] = []
+        lock = threading.Lock()
+
+        def _open(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                inst = server.build_server_instance(
+                    db_path=db_path,
+                    mode="off",
+                    log_dir=trial_dir / f"logs-{idx}",
+                )
+                with lock:
+                    instances.append(inst)
+            except BaseException as exc:  # pragma: no cover
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_open, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        try:
+            assert errors == []
+            assert len(instances) == 2
+            row = instances[0].tools["get_message"](message_id=1, agent="b")
+            assert row["ok"] is True
+            assert row["message"]["hop"] == 0
+        finally:
+            for inst in instances:
+                inst.close()
 
 
 def test_loop_window_zero_non_participant_isolation_and_facade_thread_exemption(
