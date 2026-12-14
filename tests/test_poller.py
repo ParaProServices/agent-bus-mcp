@@ -2152,3 +2152,13 @@ def test_d8z7a_stale_cursor_from_a_removed_log_does_not_skip_the_new_log(
 
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "stale-cursor-reset" in doc
+
+
+def test_d8z7l_sec_docs_state_the_same_host_bearer_exposure() -> None:
+    """D8Z7l (CWE-300): the bus serves plain HTTP on loopback (no TLS in its uvicorn
+    config), and every bus client sends the bearer on its first request. A same-host
+    process that binds the port while the bus is down receives the token. Defended (no
+    TLS on a loopback bus), but the docs must state the exposure and its mitigation."""
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "binds the bus port while the bus is down" in doc
+    assert "agent-bus-admin revoke" in doc

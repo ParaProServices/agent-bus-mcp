@@ -163,6 +163,15 @@ The poller validates the token file using `agent-bus-mcp`'s fail-closed credenti
 (rejecting symlinks/reparse points, non-regular files, oversized files, and group/other
 readable permissions or ACLs) and never writes token material to logs or stderr.
 
+The bus serves plain HTTP on loopback; it has no TLS. Like every bus client, the poller
+sends the bearer token with its first request and cannot authenticate the listener
+first. A process on this host that binds the bus port while the bus is down therefore
+receives the token, and can use it within the key's tool grants until the key expires or
+is revoked. Off-host forwarding is refused (loopback-only connects, no proxy, no
+redirect), but same-host processes are trusted. Prefer a service key with only the grants
+above, and `agent-bus-admin revoke` or `rotate` it if anything else may have held the
+port.
+
 > **Note on `agent-bus-exit-wake` under `enforce` mode:** `agent-bus-exit-wake` currently
 > makes unauthenticated local bus calls for its optional ack-check and exit summary. Under
 > `enforce` mode, pass `--no-exit-summary`; the ack-check fails open and wakes your agent
