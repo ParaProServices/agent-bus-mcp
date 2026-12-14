@@ -1492,3 +1492,25 @@ def test_d6kk7_bearer_request_never_connects_to_a_non_loopback_address(
     assert reply["ids"] == [sent["message_id"]]
     assert "192.0.2.10" not in connects
     assert connects and set(connects) == {"127.0.0.1"}
+
+
+def test_d6kkw_state_dir_creation_failure_is_a_save_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D6kKw: --state below a regular file fails in makedirs; that must return rc 2."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [5], "next_since_id": 5},
+    )
+    blocker = tmp_path / "a-regular-file"
+    blocker.write_text("x", encoding="utf-8")
+    bus_dir = tmp_path / "bus"
+    argv = ["--agent", "agent-a", "--bus-dir", str(bus_dir), "--once"]
+    rc = poller.main(argv + ["--state", str(blocker / "sub" / "state.json")])
+    assert rc == poller.EXIT_USAGE
+    assert _logged_ids(bus_dir / "buswatch-agent-a-tethered.log", "agent-a") == []
+    # A missing parent directory is still created as before.
+    rc_ok = poller.main(argv + ["--state", str(tmp_path / "new-dir" / "state.json")])
+    assert rc_ok == poller.EXIT_OK
+    assert (tmp_path / "new-dir" / "state.json").is_file()

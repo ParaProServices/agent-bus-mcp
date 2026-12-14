@@ -117,10 +117,12 @@ def _utc_stamp(now: float | None = None) -> str:
 def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> bool:
     target = str(path)
     parent = os.path.dirname(target)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     tmp = f"{target}.{os.getpid()}.tmp"
     try:
+        # Inside the try: a parent that cannot be created (say, below a regular file) is a
+        # failed save like any other, not an exception past the caller's check.
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, sort_keys=True)
             f.flush()
