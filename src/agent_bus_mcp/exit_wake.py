@@ -1238,7 +1238,9 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
     first on Windows, and a refused connect there took 2.05 s; one MCP call is three
     requests, so without the pin that refusal was paid three times inside one budget."""
     import http.client
+    import ipaddress
     import socket
+    import threading
     import urllib.error
     import urllib.request
 
@@ -1278,6 +1280,33 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
             arm(self)
             return super().send(*args, **kwargs)
 
+    def resolve_by_deadline(host, port):
+        # getaddrinfo cannot be interrupted, so a stalled resolver would outlast the
+        # deadline. A literal address needs no lookup; a name is resolved on a daemon
+        # thread and abandoned once the deadline passes (Hermes review of #42, S3).
+        try:
+            ipaddress.ip_address(str(host).split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        box: dict = {}
+
+        def run() -> None:
+            try:
+                box["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except OSError as exc:
+                box["err"] = exc
+
+        worker = threading.Thread(target=run, name="bus-resolve", daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise TimeoutError(f"resolving {host!r} outlasted the bus call deadline")
+        if "err" in box:
+            raise box["err"]
+        return box["infos"]
+
     def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
         # socket.create_connection gives EVERY resolved address the same timeout, so a
         # dual-stack localhost with both listeners stalled took about twice the time left.
@@ -1288,7 +1317,7 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
         # too: a request may carry a bearer token in cleartext and must stay on this host.
         infos = [
             info
-            for info in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            for info in resolve_by_deadline(host, port)
             if _is_loopback(info[4][0])
         ]
         if not infos:

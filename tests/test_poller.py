@@ -1978,3 +1978,23 @@ def test_hermes_s2_rotated_log_path_is_in_the_overlap_check(
     for flag in ("--state", "--lock"):
         assert poller.main(base + [flag, str(log) + ".1"]) == poller.EXIT_USAGE, flag
     assert poller.main(base) == poller.EXIT_OK  # control
+
+
+def test_hermes_s3_a_stalled_name_lookup_cannot_outlast_the_call_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hermes should-fix #3: getaddrinfo is synchronous, so a resolver that stalls for
+    ``localhost`` ran past the cycle deadline (the docs say --timeout bounds the cycle)."""
+    real = socket.getaddrinfo
+
+    def _slow(host: Any, *a: Any, **k: Any) -> Any:
+        if host == "localhost":
+            time.sleep(1.5)
+        return real(host, *a, **k)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _slow)
+    client = poller.IdOnlyBusClient(f"http://localhost:{_free_port()}/mcp", timeout=0.4)
+    t0 = time.monotonic()
+    with pytest.raises(OSError):  # TimeoutError and URLError are both OSError
+        client.read_inbox_ids("agent-a", since_id=0, limit=10)
+    assert time.monotonic() - t0 < 1.0
