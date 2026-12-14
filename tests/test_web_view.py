@@ -217,6 +217,23 @@ def test_accepts_loopback_bind_host(host):
     assert web_view.validate_bind_host(host) == host
 
 
+def test_advertised_url_uses_the_bound_numeric_address_not_the_name(bus):
+    httpd = web_view.build_http_server(
+        host="localhost", port=0, db_path=bus.db_path, token="tok-0123456789abcdef"
+    )
+    try:
+        url = web_view.advertised_url(httpd, "tok-0123456789abcdef")
+    finally:
+        httpd.server_close()
+    assert "localhost" not in url
+    bound = str(httpd.server_address[0])
+    assert bound in ("127.0.0.1", "::1"), bound
+    shown = f"[{bound}]" if ":" in bound else bound
+    assert url == f"http://{shown}:{httpd.server_address[1]}/tok-0123456789abcdef/"
+    # The advertised host passes the request Host check.
+    assert web_view.request_refusal("127.0.0.1", [f"{shown}:1"], []) is None
+
+
 def test_main_refuses_non_loopback_host_before_touching_db(tmp_path):
     with pytest.raises(SystemExit):
         web_view.main(["--host", "0.0.0.0", "--db", str(tmp_path / "absent.db")])

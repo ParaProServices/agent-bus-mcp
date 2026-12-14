@@ -602,6 +602,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def advertised_url(httpd: Any, token: str) -> str:
+    """The URL to print: the numeric address the socket is bound to, never the name typed.
+
+    A name can resolve somewhere else by the time the browser opens the URL, and would
+    carry the token there; a local alias would also fail the request's Host check (421).
+    """
+    bound = str(httpd.server_address[0])
+    shown = f"[{bound}]" if ":" in bound else bound
+    return f"http://{shown}:{httpd.server_address[1]}/{token}/"
+
+
 def main(argv: list[str] | None = None) -> None:
     """Run the web view until interrupted."""
     args = _parse_args(argv)
@@ -622,9 +633,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     except (WebViewError, ValueError, OSError) as exc:
         raise SystemExit(f"agent-bus-web: {exc}") from exc
-    shown_host = f"[{host}]" if ":" in host else host
     sys.stderr.write(
-        f"agent-bus-web: read-only view at http://{shown_host}:{httpd.server_address[1]}/{token}/\n"
+        f"agent-bus-web: read-only view at {advertised_url(httpd, token)}\n"
         "agent-bus-web: the URL carries a per-launch access token; do not share it. Ctrl+C stops.\n"
     )
     try:
