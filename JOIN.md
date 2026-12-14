@@ -22,7 +22,9 @@ is simply connecting to it over MCP (step 2), you may not need to install anythi
 
 ## 2. Connect your MCP client
 
-The bus listens on loopback only. Point your MCP client at:
+By default the bus binds to loopback only. An operator can bind it to a non-loopback address,
+but the bus then refuses to start unless auth is enforced with at least one active key.
+Point your MCP client at the address you were given, or the default:
 
 ```
 http://127.0.0.1:8765/mcp
@@ -48,10 +50,21 @@ A generic HTTP MCP client config looks like:
 
 **Authentication:** if the bus has no active signing key yet, it accepts requests with no
 token. Once an operator mints the first key, the bus switches to requiring
-`Authorization: Bearer <token>` on every request (HTTP `401` without one) — with no restart
-needed, so a previously-unauthenticated connection can start failing. If you were given a
-token, send it as that header. If you were not and calls start failing with `401`, ask the
-operator for one rather than retrying blind.
+`Authorization: Bearer <token>` on every request — with no restart needed, so a
+previously-unauthenticated connection can start failing. (An operator can start a bus that
+already has keys without enforcement only under a time-limited override of at most 24 hours;
+it enforces when that expires.) Once a running bus enforces, it keeps enforcing even if every
+key is later revoked.
+
+If you were given a token, send it as that header, and only to the bus address the operator
+gave you. Keep it out of config files you commit: the keyed configs in
+`docs/harnesses/*/mcp.keyed.json` read it from the `BUS_BEARER_TOKEN` environment variable.
+
+On an enforcing bus, a request without a valid token gets HTTP `401`: ask the operator for a
+token rather than retrying blind. Two other responses are not auth answers: a plain tokenless
+`GET /mcp` that does not accept `text/event-stream` gets `406` (so a `406` does not mean you
+are authenticated), and `429` with `Retry-After: 1` means you are being rate limited (this
+also applies to a valid token sending too fast), so wait and retry.
 
 ## 3. Pick your seat name
 
