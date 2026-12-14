@@ -216,7 +216,13 @@ def _rpc_result(body: bytes, content_type: str, want_id: int) -> dict:
     if content_type.startswith("text/event-stream"):
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         for chunk in text.split("\n\n"):
-            data = "".join(ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:"))
+            # Per the SSE spec: an event's data lines are joined with "\n", each with one
+            # leading space removed.
+            data = "\n".join(
+                ln[6:] if ln.startswith("data: ") else ln[5:]
+                for ln in chunk.splitlines()
+                if ln.startswith("data:")
+            )
             if data:
                 msg = json.loads(data)
                 if isinstance(msg, dict) and msg.get("id") == want_id:

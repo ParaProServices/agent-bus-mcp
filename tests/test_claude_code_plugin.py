@@ -48,8 +48,16 @@ SECRET = "agentbus_TESTTOKENVALUE_do_not_print_0123456789"
 class _Bus:
     """What the fake bus answers to ``tools/call``, and what it saw."""
 
-    def __init__(self, reply: Any = None, *, raw: bytes | None = None, status: int = 200):
+    def __init__(
+        self,
+        reply: Any = None,
+        *,
+        raw: bytes | None = None,
+        status: int = 200,
+        ctype: str = "application/json",
+    ):
         self.reply = reply
+        self.ctype = ctype  # of the tools/call reply; initialize is always JSON
         self.raw = raw
         self.status = status
         self.tools: list[str] = []
@@ -97,7 +105,8 @@ def _serve(bus: _Bus):
                         }
                     ).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            ctype = "application/json" if req["method"] == "initialize" else bus.ctype
+            self.send_header("Content-Type", ctype)
             self.send_header("Mcp-Session-Id", "s1")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -307,6 +316,41 @@ def test_a_well_formed_content_list_is_read_when_there_is_no_structured_content(
     bus = _Bus(raw=_result_raw({"content": content, "isError": False}))
     out = bh.stop_guard(STOP, _env(bus_at(bus)))
     assert out["decision"] == "block" and "(ids 3)" in out["reason"]
+
+
+def _sse(*data: str) -> bytes:
+    return ("event: message\n" + "".join(f"data: {d}\n" for d in data) + "\n").encode()
+
+
+def _split_reply(ids: list[int], at: str) -> tuple[str, str]:
+    """A tools/call reply as JSON text, split in two just after its first ``at``."""
+    text = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {"structuredContent": _ids_reply(ids), "isError": False},
+        }
+    )
+    i = text.index(at) + len(at)
+    return text[:i], text[i:]
+
+
+def test_sse_data_lines_are_joined_with_newlines(bus_at):
+    # The SSE spec joins an event's data lines with "\n". Joined with "", the event below
+    # turns the ids [4\n1] (not JSON) into [41], and a stop is blocked on a made-up id.
+    first, rest = _split_reply([41], "[4")
+    assert first.endswith("[4") and rest.startswith("1]")
+    bus = _Bus(raw=_sse(first, rest), ctype="text/event-stream")
+    out = bh.stop_guard(STOP, _env(bus_at(bus)))
+    assert out is not None and "decision" not in out, out
+    assert "not blocking" in out["systemMessage"]
+
+
+def test_a_multi_line_sse_event_is_read(bus_at):
+    first, rest = _split_reply([41], '"isError": false')
+    bus = _Bus(raw=_sse(first, rest), ctype="text/event-stream")
+    out = bh.stop_guard(STOP, _env(bus_at(bus)))
+    assert out["decision"] == "block" and "(ids 41)" in out["reason"]
 
 
 def test_bus_error_reply_allows_without_echoing_the_server_text(bus_at):
