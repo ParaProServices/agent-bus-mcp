@@ -34,6 +34,7 @@ agent-bus-mcp = "agent_bus_mcp.server:main"
 agent-bus-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
+agent-bus-poller = "agent_bus_mcp.poller:main"
 agent-bus-web = "agent_bus_mcp.web_view:main"
 
 [tool.setuptools.packages.find]
