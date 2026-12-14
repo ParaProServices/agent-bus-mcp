@@ -97,13 +97,15 @@ Unkeyed loopback bus (no active keys in `auth_keys.json`):
 claude mcp add --transport http agent-bus http://127.0.0.1:8765/mcp
 ```
 
-Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin` — single
-quotes keep `${BUS_BEARER_TOKEN}` literal so the shell never exposes the token in process
-argv or writes it into Claude config; Claude Code expands the env var at runtime):
+Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin`). The
+single quotes keep `${BUS_BEARER_TOKEN}` literal, so the token is never in process argv or
+in the stored config. `--scope project` writes the server to `.mcp.json`, where Claude Code
+documents `${VAR}` expansion in `headers`; it reads the variable from the environment it
+was started in. The file holds only the reference, never the token:
 
 ```bash
 export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
-claude mcp add --transport http agent-bus http://127.0.0.1:8765/mcp \
+claude mcp add --scope project --transport http agent-bus http://127.0.0.1:8765/mcp \
   --header 'Authorization: Bearer ${BUS_BEARER_TOKEN}'
 ```
 
