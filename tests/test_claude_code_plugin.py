@@ -189,6 +189,47 @@ def test_bus_unreachable_allows_and_says_so():
     assert "not blocking" in out["systemMessage"]
 
 
+def _raw_server(respond) -> http.server.ThreadingHTTPServer:
+    """A server whose every POST is answered by ``respond(handler)`` writing raw bytes."""
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+            self.rfile.read(int(self.headers["Content-Length"]))
+            try:
+                respond(self)
+            except OSError:
+                pass  # the client gave up
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_a_trickling_reply_is_cut_off_at_the_overall_deadline():
+    def trickle(h) -> None:
+        h.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+        h.wfile.write(b"Content-Length: 1000\r\n\r\n")
+        h.wfile.flush()
+        for _ in range(40):  # one byte per 0.2 s: each read is quick, the whole is 8 s
+            h.wfile.write(b" ")
+            h.wfile.flush()
+            time.sleep(0.2)
+
+    srv = _raw_server(trickle)
+    try:
+        cfg = bh.load_config(_env(f"http://127.0.0.1:{srv.server_port}/mcp"))
+        t0 = time.monotonic()
+        with pytest.raises(bh.BusUnavailable):
+            bh.unread_ids(cfg, timeout=1.5)
+        assert time.monotonic() - t0 < 3.5
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 @pytest.mark.parametrize(
     "bus",
     [

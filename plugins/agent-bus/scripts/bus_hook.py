@@ -22,10 +22,12 @@ Standard library only; runs on Windows and POSIX with Python 3.10 or later.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -117,9 +119,90 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
-def _opener():
-    # No proxy (an ambient HTTP_PROXY would carry the token off the host) and no redirect.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+def _opener(deadline: float):
+    """No proxy (an ambient HTTP_PROXY would carry the token off the host), no redirect,
+    and every socket operation bounded by the time left until ``deadline``.
+
+    ``deadline`` is a ``time.monotonic()`` value. A plain ``timeout`` bounds each socket
+    operation alone, so a server that sent one byte per interval held ``resp.read`` for as
+    long as it liked. Here connect, send, the status line, headers and each body read get
+    only what is left; past it they raise ``TimeoutError``. The same pattern as
+    ``agent_bus_mcp.exit_wake._local_opener``.
+    """
+
+    def arm(sock: socket.socket) -> None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("bus call deadline passed")
+        sock.settimeout(left)
+
+    class _DeadlineSocket(socket.socket):
+        # http.client reads through makefile("rb"), whose raw reads call recv_into, and
+        # writes with sendall. Each is re-armed with the time left.
+        def recv_into(self, *args, **kwargs):
+            arm(self)
+            return super().recv_into(*args, **kwargs)
+
+        def recv(self, *args, **kwargs):
+            arm(self)
+            return super().recv(*args, **kwargs)
+
+        def sendall(self, *args, **kwargs):
+            arm(self)
+            return super().sendall(*args, **kwargs)
+
+        def send(self, *args, **kwargs):
+            arm(self)
+            return super().send(*args, **kwargs)
+
+    def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
+        # socket.create_connection gives every resolved address the full timeout, so a
+        # dual-stack localhost could take twice the time left. Each attempt here gets only
+        # what remains, and none starts past the deadline.
+        host, port = address
+        err: Optional[OSError] = None
+        for family, type_, proto, _canon, sockaddr in socket.getaddrinfo(
+            host, port, 0, socket.SOCK_STREAM
+        ):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            sock = None
+            try:
+                sock = socket.socket(family, type_, proto)
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                if sock is not None:
+                    sock.close()
+                err = exc
+        if err is not None:
+            raise err
+        raise OSError("getaddrinfo returned no address")
+
+    class _DeadlineConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            self.timeout = left
+            self._create_connection = connect_by_deadline
+            super().connect()
+            plain = self.sock
+            self.sock = _DeadlineSocket(
+                plain.family, plain.type, plain.proto, fileno=plain.detach()
+            )
+
+    class _DeadlineHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_DeadlineConnection, req)
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect(), _DeadlineHandler()
+    )
 
 
 def _rpc_result(body: bytes, content_type: str, want_id: int) -> dict:
@@ -146,7 +229,7 @@ def _rpc_result(body: bytes, content_type: str, want_id: int) -> dict:
 def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIMEOUT_S) -> dict:
     """One MCP ``tools/call`` over Streamable HTTP, bounded by ``timeout`` overall."""
     deadline = time.monotonic() + timeout
-    opener = _opener()
+    opener = _opener(deadline)
     session: Optional[str] = None
 
     def post(payload: dict) -> Optional[dict]:
