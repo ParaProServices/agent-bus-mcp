@@ -1998,3 +1998,32 @@ def test_hermes_s3_a_stalled_name_lookup_cannot_outlast_the_call_deadline(
     with pytest.raises(OSError):  # TimeoutError and URLError are both OSError
         client.read_inbox_ids("agent-a", since_id=0, limit=10)
     assert time.monotonic() - t0 < 1.0
+
+
+def test_hermes_s4_ack_filter_checks_more_than_200_ids(tmp_path: Path) -> None:
+    """Hermes should-fix #4: a worklist line can carry up to _MAX_PAGES * 200 directed ids,
+    but read_inbox_status refuses more than WAKE_PAGE_MAX (200) per call, so the waiter's
+    ack filter failed and woke the seat even when every id was acked."""
+    port = _free_port()
+    inst = server.build_server_instance(
+        db_path=tmp_path / "bus.db", mode="off", host="127.0.0.1", port=port,
+        log_dir=tmp_path / "logs",
+    )
+    assert exit_wake._STATUS_MAX_IDS == auth_server.WAKE_PAGE_MAX
+    n = auth_server.WAKE_PAGE_MAX + 1
+    with inst._conn() as c:
+        for _ in range(n):
+            c.execute(
+                "INSERT INTO messages(ts, from_agent, to_agent, subject, body, thread, acked) "
+                "VALUES(?, 'peer', 'agent-a', 's', 'b', 't', 1)",
+                (time.time(),),
+            )
+        c.commit()
+    line = poller.format_worklist_line("agent-a", list(range(1, n + 1)))
+    with _LiveBusServer(inst, port) as live:
+        skip, why = exit_wake.all_already_acked([line], live.url)
+        assert skip is True, why
+        with inst._conn() as c:  # control: one unacked id among them still wakes
+            c.execute("UPDATE messages SET acked=0 WHERE id=?", (n,))
+            c.commit()
+        assert exit_wake.all_already_acked([line], live.url)[0] is False

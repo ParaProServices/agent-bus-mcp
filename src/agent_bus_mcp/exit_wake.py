@@ -1482,6 +1482,10 @@ def _acked(reply: object, inbox: str, ids: list[int]) -> bool:
     return seen == set(ids)
 
 
+#: read_inbox_status refuses more ids than this per call (server WAKE_PAGE_MAX).
+_STATUS_MAX_IDS = 200
+
+
 def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
     """(True, note) only if every hit is a worklist line whose every id is acked.
 
@@ -1495,16 +1499,20 @@ def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
         by_inbox.setdefault(parsed[0], set()).update(parsed[1])
     deadline = time.monotonic() + _ACK_CHECK_TIMEOUT_S
     for inbox, ids in sorted(by_inbox.items()):
-        asked = sorted(ids)
-        try:
-            reply = inbox_status(
-                inbox, asked, bus_url, max(0.1, deadline - time.monotonic())
-            )
-        except Exception as exc:  # noqa: BLE001 -- any doubt wakes
-            why = " ".join(str(exc).split())[:120]
-            return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
-        if not _acked(reply, inbox, asked):
-            return False, ""
+        ordered = sorted(ids)
+        # read_inbox_status takes at most _STATUS_MAX_IDS ids per call, and one poller line
+        # can carry several pages of them, so ask in chunks (Hermes review of #42, S4).
+        for i in range(0, len(ordered), _STATUS_MAX_IDS):
+            asked = ordered[i : i + _STATUS_MAX_IDS]
+            try:
+                reply = inbox_status(
+                    inbox, asked, bus_url, max(0.1, deadline - time.monotonic())
+                )
+            except Exception as exc:  # noqa: BLE001 -- any doubt wakes
+                why = " ".join(str(exc).split())[:120]
+                return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
+            if not _acked(reply, inbox, asked):
+                return False, ""
     shown = "; ".join(f"{k}: {sorted(v)}" for k, v in sorted(by_inbox.items()))
     return True, f"skipped worklist ids already acked by the seat ({shown})"
 
