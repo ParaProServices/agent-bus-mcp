@@ -187,6 +187,19 @@ and `--allow-tool read_broadcast_wake_ids` for `--include-broadcast` or
 `--broadcast-inbox`. The same applies to a seat key minted with `--allow-tool`; a seat
 key minted without it gets the default tool set.
 
+A key can claim only its own seat, plus its own machine broadcast inbox. So mint the
+service key with `--seat` equal to `--agent` (`agent-bus-admin mint-service --seat
+agent-a ...` for `--agent agent-a`), and point `--include-broadcast` or
+`--broadcast-inbox` only at the key's machine inbox. `mint-service` has no `--machine`
+option: it records `fleet-primary` when that is one of the bus's broadcast inboxes
+(`AGENT_BUS_BROADCAST_INBOXES` when the key is minted), and otherwise the first of them
+in sorted order. For another machine inbox, mint with
+`agent-bus-admin mint --scope service --machine <inbox>` and the same `--allow-tool`
+list. `--include-broadcast` polls `AGENT_BUS_MACHINE_INBOX` (`fleet-primary` by
+default), so it must name the same inbox. Any other inbox is refused with
+`agent_mismatch`, and the bus writes an alarm row to its `auth_audit` table; that happens on
+every cycle, so the poll fails every time.
+
 The poller validates the token file using `agent-bus-mcp`'s fail-closed credential loader
 (rejecting symlinks/reparse points, non-regular files, oversized files, and group/other
 readable permissions or ACLs) and never writes token material to logs or stderr.

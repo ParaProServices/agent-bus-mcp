@@ -2378,3 +2378,80 @@ def test_s2_poll_failing_backs_off_and_resets_after_a_success(
     assert _streaks("reset", [False] * 5 + [True] + [False] * 5, 11, 1) == [1, 2, 4, 1, 2, 4]
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "threshold, then at 2, 4, 8, 16, 32 and 64 times it" in doc
+
+
+def test_s3_a_key_claims_only_its_own_seat_and_machine_inbox(tmp_path: Path) -> None:
+    """lex-cli-11 S3: in enforce mode a key may claim only its own seat, plus its own
+    machine broadcast inbox for the ID-only tools (auth_server allowed_match); anything
+    else is agent_mismatch with an alarm audit row, on every cycle. The keyed docs must
+    say to mint the service key with --seat equal to --agent."""
+    port = _free_port()
+    priv = tmp_path / "priv"
+    auth_admin._ensure_private_directory(priv)
+    registry = priv / "auth_keys.json"
+
+    def _mint(name: str, seat: str) -> Path:
+        out = priv / name
+        argv = ["--registry", str(registry), "mint-service", "--seat", seat]
+        for tool in ["whoami", *sorted(poller.ALLOWED_POLLER_TOOLS)]:
+            argv += ["--allow-tool", tool]
+        assert auth_admin.main(argv + ["--expires-in", "1h", "--output-dir", str(out)]) == 0
+        return out / "service.token"
+
+    own = _mint("own", "agent-keyed")
+    other = _mint("other", "agent-other")
+    # mint-service has no --machine; the documented remedy for another machine inbox:
+    second = priv / "second"
+    argv = ["--registry", str(registry), "mint", "--scope", "service", "--seat", "agent-keyed"]
+    argv += ["--machine", "fleet-secondary"]
+    for tool in ["whoami", *sorted(poller.ALLOWED_POLLER_TOOLS)]:
+        argv += ["--allow-tool", tool]
+    assert auth_admin.main(argv + ["--expires-in", "1h", "--output-dir", str(second)]) == 0
+    second_token = second / "service.token"
+    inst = server.build_server_instance(
+        db_path=priv / "bus.db",
+        auth_keys_path=registry,
+        mode="enforce",
+        host="127.0.0.1",
+        port=port,
+        log_dir=priv / "logs",
+    )
+    with _LiveBusServer(inst, port) as live:
+
+        def _run(token: Path, run: str, *extra: str) -> int:
+            return poller.main(
+                [
+                    "--agent",
+                    "agent-keyed",
+                    "--bus-dir",
+                    str(tmp_path / run),
+                    "--bus-url",
+                    live.url,
+                    "--token-file",
+                    str(token),
+                    "--once",
+                    "--timeout",
+                    "3.0",
+                    *extra,
+                ]
+            )
+
+        assert _run(own, "own", "--include-broadcast") == poller.EXIT_OK
+        assert _run(other, "other") == poller.EXIT_POLL_ERROR
+        assert _run(own, "foreign", "--broadcast-inbox", "fleet-secondary") == (
+            poller.EXIT_POLL_ERROR
+        )
+        assert _run(second_token, "second", "--broadcast-inbox", "fleet-secondary") == (
+            poller.EXIT_OK
+        )
+        client = poller.IdOnlyBusClient(
+            live.url, timeout=3.0, bearer_token=poller.load_bearer_token(other)
+        )
+        reply = client.read_inbox_ids("agent-keyed", since_id=0, limit=10)
+        assert reply.get("ok") is False
+        assert reply.get("error") == "agent_mismatch"
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "mint the service key with `--seat` equal to `--agent`" in doc
+    assert "--scope service --machine" in doc
+    assert "agent_mismatch" in doc
