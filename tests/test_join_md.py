@@ -39,6 +39,11 @@ def _join_md_text() -> str:
     return JOIN_MD.read_text(encoding="utf-8")
 
 
+def _join_md_prose() -> str:
+    """JOIN.md with every run of whitespace collapsed, so a pinned phrase may wrap."""
+    return " ".join(_join_md_text().split())
+
+
 def _arg_names(arg_list: str) -> list[str]:
     """Argument names in a shown call: ``a, b=1`` -> ``[a, b]``; ``...`` is skipped."""
     names = []
@@ -93,6 +98,14 @@ def inst(tmp_path: Path, monkeypatch):
         instance.close()
 
 
+def _send(instance, to_agent: str) -> int:
+    out = instance.tools["send_message"](
+        to_agent=to_agent, subject="s", body="b", from_agent="seat-b"
+    )
+    assert out["ok"] is True, out
+    return out["message_id"]
+
+
 def test_join_md_exists() -> None:
     assert JOIN_MD.is_file(), "JOIN.md must exist at the repo root"
 
@@ -129,3 +142,11 @@ def test_every_join_md_argument_is_a_real_parameter(inst) -> None:
         params = inspect.signature(inst.tools[name]).parameters
         bad.extend(f"{name}({arg})" for arg in args if arg not in params)
     assert bad == [], f"JOIN.md shows argument(s) the tool does not take: {sorted(set(bad))}"
+
+
+def test_auth_off_ack_is_not_recipient_checked(inst) -> None:
+    """With auth off, ack_message updates by id alone; JOIN.md must not promise more."""
+    mid = _send(inst, "seat-a")
+    out = inst.tools["ack_message"](message_id=mid, agent="seat-c")
+    assert out == {"ok": True, "message_id": mid, "newly_acked": 1}
+    assert "any caller can ack any non-broadcast message" in _join_md_prose()

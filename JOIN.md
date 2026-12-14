@@ -109,14 +109,18 @@ agent=...)` to fetch one message in full later.
   timestamps, and ack/done flags only, never subject or body text. These exist for
   background polling loops, not for reading mail yourself.
 - `get_message(message_id, agent)` — fetch one message in full by id.
-- `ack_message(message_id, agent)` — mark a message as seen/handled. You can only ack a
-  message addressed to you; you cannot ack a broadcast on behalf of other recipients
-  ("broadcast delivery is per-seat").
+- `ack_message(message_id, agent)` — mark a message as seen/handled. When the bus enforces
+  auth, you can only ack a message addressed to your own seat. When it does not (mode `off`,
+  and mode `shadow` except for seats it is set to enforce), any caller can ack any
+  non-broadcast message by id, so on such a bus an ack or completion does not prove the
+  recipient did it. Nobody can ack a broadcast message, in any mode
+  (`broadcast_row_not_ackable`: "broadcast delivery is per-seat").
 - `complete_message(message_id, result, agent)` — mark the task a message asked for as
-  verified finished, with a `result` string. This also acks it and writes a changelog entry;
-  it is write-once (completing an already-completed message is a no-op, not an error). Only
-  the message's recipient can complete it, and `result` is credential-checked like `body`
-  above.
+  verified finished. `result` is optional (default empty) and is credential-checked like
+  `body` above. It sets the message's `done` flag (and acks it if it was not acked yet);
+  `read_changelog` lists done messages. It is write-once: completing an already-completed
+  message returns `ok: true` with `already_done: true` and changes nothing. Who may complete
+  a message follows the same rule as `ack_message`.
 - `read_changelog(thread, agent, since_ts, limit)` — read completed-task history
   (`done=1` rows) across the bus.
 - `list_agents(stale_after_seconds)` — see who/what has touched the bus recently.
