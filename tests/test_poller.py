@@ -258,6 +258,14 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
                 ]
             )
             assert rc == exit_wake.EXIT_WOKE
+            # The waiter wakes on the first line; the two messages may land in separate
+            # cycles, so let the poller write both before stopping it.
+            want = {"agent-worker": mid, "fleet-primary": bid}
+            settle = time.monotonic() + 5.0
+            while time.monotonic() < settle and not all(
+                v in _logged_ids(log_path, k) for k, v in want.items()
+            ):
+                time.sleep(0.05)
         finally:
             stop_event.set()
             t.join(timeout=3.0)
@@ -269,8 +277,21 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
         state_text = state_path.read_text(encoding="utf-8")
         lock_text = lock_path.read_text(encoding="utf-8")
         combined = log_text + state_text + lock_text
-        assert str(mid) in log_text
-        assert str(bid) in log_text
+        # Parse the lines: a bare str(id) also matches the timestamp ("2026-..."), so the
+        # old substring check passed with broadcast emission removed (review #13).
+        rows = [
+            (exit_wake.worklist_ids(ln), ln)
+            for ln in log_text.splitlines()
+            if exit_wake.worklist_ids(ln) is not None
+        ]
+        assert any(
+            parsed == ("agent-worker", [mid]) and '"delivery":"directed"' in ln
+            for parsed, ln in rows
+        )
+        assert any(
+            parsed == ("fleet-primary", [bid]) and '"delivery":"broadcast"' in ln
+            for parsed, ln in rows
+        )
         assert secret_subject not in combined
         assert secret_body not in combined
         assert "SECRET_BROADCAST_BODY_8812" not in combined
