@@ -148,7 +148,11 @@ does not depend on #42.
   does not say), a waiter from the old session keeps the seat's waiter slot until it wakes or
   its budget ends. A new session's waiter then waits behind it and takes over when it exits,
   re-checking the unread count before it wakes.
-- Two live sessions configured as the same seat are both woken by the same mail.
+- Two live sessions configured as the same seat share one waiter slot: one session's waiter
+  wakes on the line, and the other's takes over when it exits (exit 6). Each session wakes
+  only if its own unread check still sees the mail, so if the first session acks it before
+  the second checks, the second keeps waiting. Sharing a seat does not guarantee that both
+  sessions are told.
 - The idle wake needs Windows or Linux. `agent-bus-exit-wake` checks process liveness
   through Windows process times or Linux's `/proc`; on macOS and other systems without
   `/proc` it reads every process as gone, so the waiter exits at once and the wake hook
