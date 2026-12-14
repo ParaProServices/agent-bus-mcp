@@ -77,8 +77,10 @@ The MCP tools Amp sees depend on the minted key's `--scope` (see the top-level R
 `agent-bus-exit-wake` tails a worklist log file; it does not poll the bus itself. Before starting the wake loop, start the companion ID-only poller (`agent-bus-poller`, defined in `pyproject.toml:37` with options in `src/agent_bus_mcp/poller.py:833-861`) pointing at the **same** `--log` path as the waiter (adding `--token-file <new-private-dir>/bus.token` when the bus is keyed):
 
 ```bash
-# Unkeyed loopback bus (omit --token-file); for a keyed bus, add --token-file <new-private-dir>/bus.token
-agent-bus-poller \
+# Unkeyed loopback bus (clear any inherited AGENT_BUS_TOKEN_FILE); for a keyed
+# bus, add --token-file <new-private-dir>/bus.token instead.
+# Set --bus-url to the port of the bus you started in step 1 (8765 default, 6601 isolated).
+env -u AGENT_BUS_TOKEN_FILE agent-bus-poller \
   --seat amp-seat \
   --bus-url http://127.0.0.1:8765/mcp \
   --log /path/to/worklist.log &
@@ -156,11 +158,13 @@ Global ~/.config/amp/settings.json
 
 Running `amp mcp doctor agent-bus` or `amp --execute` requires signing into an Amp account (`amp login` or `AMP_API_KEY`). Without authentication, `amp mcp doctor` enters the interactive `ampcode.com/auth/cli/device` login flow.
 
-To complete the unkeyed live round-trip verification against an isolated `127.0.0.1:6601` bus with a throwaway SQLite DB once signed in, use a **fresh private directory** with no `auth_keys.json` (so it does not inherit an active key registry if you previously ran the keyed test-bus command in `~/.agent-bus-test`):
+To complete the unkeyed live round-trip verification against an isolated `127.0.0.1:6601` bus with a throwaway SQLite DB once signed in, stop any earlier test bus bound to `:6601` (or pick another available port and update `/tmp/amp-test/settings.json` to match), clear `AGENT_BUS_AUTH_KEYS`, and use a **fresh private directory** with no `auth_keys.json` (so it does not inherit an active key registry from `~/.agent-bus-test` or the environment):
 
 ```bash
 mkdir -p -m 700 ~/.agent-bus-amp-unkeyed
-AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=~/.agent-bus-amp-unkeyed/bus-6601-amp.db agent-bus-mcp &
+env -u AGENT_BUS_AUTH_KEYS \
+  AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=~/.agent-bus-amp-unkeyed/bus-6601-amp.db \
+  agent-bus-mcp &
 
 amp --settings-file /tmp/amp-test/settings.json mcp doctor agent-bus
 echo "Call agent-bus send_message (from_agent='amp-seat', to_agent='amp-peer'), then read_inbox for 'amp-peer', then ack_message for the returned message_id." \

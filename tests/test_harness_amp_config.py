@@ -68,6 +68,9 @@ def test_amp_readme_documents_setup_auth_and_facade_tools() -> None:
         # Worklist producer prerequisite and fresh unkeyed round-trip dir
         "agent-bus-poller",
         "--token-file",
+        "env -u AGENT_BUS_TOKEN_FILE",
+        "8765 default, 6601 isolated",
+        "env -u AGENT_BUS_AUTH_KEYS",
         "~/.agent-bus-amp-unkeyed",
     ):
         assert token in text
