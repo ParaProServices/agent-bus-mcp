@@ -1,0 +1,34 @@
+{
+  "description": "agent-bus-mcp: block a stop while directed mail is unread, and wake an idle session when new mail arrives",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" stop",
+            "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" wake --budget 14400",
+            "timeout": 14460,
+            "asyncRewake": true
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/run-hook.sh\" wake --budget 14400",
+            "timeout": 14460,
+            "asyncRewake": true
+          }
+        ]
+      }
+    ]
+  }
+}

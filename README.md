@@ -96,6 +96,8 @@ pip install agent-bus-server
 agent-bus-mcp
 ```
 
+Claude Code users can install the `agent-bus` plugin (`claude plugin install agent-bus@agent-bus-mcp` after `claude plugin marketplace add ParaProServices/agent-bus-mcp`) for a Stop guard and an idle wake; see [`docs/claude-code-plugin.md`](docs/claude-code-plugin.md).
+
 For local development and running the test suite from a checkout:
 
 ```bash
