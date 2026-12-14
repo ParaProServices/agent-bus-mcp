@@ -1,10 +1,10 @@
-"""Exit-to-wake bus waiter for Claude seats: replaces the re-armed tethered-form Monitor.
+# SPDX-License-Identifier: Apache-2.0
+"""Exit-to-wake bus waiter for coding agents: replaces re-armed log-tailing monitors.
 
-THE GAP IT CLOSES. A Claude seat used to watch its tethered watcher's log with a Monitor
-running ``tail -n 0 -F <log> | grep ...`` (the coordination policy, "Tethered form").
-A Monitor expires after about 5 minutes and must be re-armed, which costs the seat a turn
-each time. And because ``tail -n 0`` starts at the END of the file, every line written
-between an expiry and the re-arm was never surfaced. Messages arriving in that window were silently missed.
+THE GAP IT CLOSES. Watching a companion poller's log with ``tail -n 0 -F <log> | grep ...``
+inside a short-lived background monitor expires periodically and costs a turn to re-arm.
+Because ``tail -n 0`` starts at the END of the file, any line written between expiry and
+re-arm is silently missed.
 
 THE DESIGN. The seat runs this script as a background command (``run_in_background``),
 which has no 5-minute expiry and re-invokes the seat when it exits:
@@ -39,10 +39,10 @@ the waiter reads ``buswatch-<seat>.lock`` and checks that the watcher it names i
 the recorded creation time. For a JSON lock record this is the same test as
 the local watcher liveness check, re-implemented stdlib-only because that module imports
 ``mcp`` at load. For a legacy all-digits lock it is WEAKER: the waiter checks only that the
-pid is alive, while ``--tethered-check`` also requires that pid's image to be ``bash``. Every
-runner since ``tethered-1`` writes a record, so a legacy lock means a pre-record watcher. If two consecutive
+pid is alive, while ``--tethered-check`` also requires that pid's image to be ``bash``. Current
+pollers write a JSON lock record, so a legacy all-digits lock means an older watcher. If two consecutive
 reads ``--liveness-grace`` seconds apart both say "not live", it prints ``FAILED: ...`` and
-exits 4. That exit is a wake too: the seat reads its inbox and re-arms.
+exits 4. That exit is a wake too: the agent reads its inbox and re-arms.
 
 Single instance. Two waiters on one cursor both wrote the same ``<cursor>.tmp`` and
 ``os.replace``d it, so one failed (WinError 2 / Errno 13) and the cursor stalled. The waiter now
@@ -57,11 +57,10 @@ orphan may also have consumed a wake nobody read, which is why the handover EXIT
 reads its inbox and relaunches) instead of silently taking over. Each save also writes a
 per-process temp name, so even an unlocked second writer cannot collide on it.
 
-Machine broadcasts (``--seat``, ruling orchestrator ). A broadcast in the
-``fleet-primary`` machine inbox wakes the seat only when its thread is ``migration-lock``,
-``fleet-infra`` or ``fleet-hazards`` (the last added by ruling orchestrator ,
-2026-11-24: low volume, safety-relevant, e.g.  stdlib-shadow hazard), compared as an
-exact name after trimming surrounding whitespace and ignoring case (``Fleet-Infra`` wakes;
+Machine broadcasts (``--seat`` / ``--agent``). A broadcast in the
+``fleet-primary`` broadcast inbox wakes the agent only when its thread is ``migration-lock``,
+``fleet-infra`` or ``fleet-hazards`` (low-volume, safety-relevant operational threads),
+compared as an exact name after trimming surrounding whitespace and ignoring case (``Fleet-Infra`` wakes;
 ``fleet-hazard``, ``fleet-hazards-x``, ``my-fleet-hazards`` and ``fleet`` do not), or its
 subject starts, case-insensitively, with STOP, HALT or OPERATOR not followed by a letter
 (after any ``[seat]`` prefix;
@@ -71,17 +70,20 @@ broadcast wakes. ``--no-broadcast-filter`` turns it off.
 
 Per-seat broadcast delivery. A machine row's ``acked`` flag is set by whichever reader
 acks it first, so it is never this seat's evidence: machine-inbox hits are never ack-checked
-(only seat-inbox hits are), and a broadcast older than 6 h by the bus clock never wakes (rule
-BR-5; it stays readable by the session-start and session-end scan).
+(only seat-inbox hits are), and a broadcast older than 6 h by the bus clock never wakes
+(it stays readable by the session-start and session-end scan).
 
 Exit codes: 0 woke (matching lines printed) | 1 max-wait elapsed, nothing matched |
 2 bad usage | 3 owner pid gone | 4 no live tethered watcher for the seat |
-6 handover: another waiter held this cursor and has now exited. Exit code 5 is reserved/unused. Every code means
-the same thing to the seat: read the inbox, then relaunch.
+6 handover: another waiter held this cursor and has now exited. Exit code 5 is reserved/unused.
+Codes 0, 1 and 6 mean: read the inbox, then relaunch. The others need something else
+first, because relaunching alone repeats them. 2: fix the arguments. 3: relaunch only from
+a live owner, with that owner's ``--owner-pid``. 4: restart the tethered watcher (the poller)
+first, then read the inbox and relaunch; the Stop hook says the same.
 
 Heartbeat and ``--status``. A waiter that exits is a wake, but
-nothing made a waiter that was never RELAUNCHED visible: orchestrator sat deaf for about 3 h
-after a long step it ran between the wake and the relaunch. With ``--seat``, the holder of
+nothing made a waiter that was never RELAUNCHED visible: an agent could sit deaf for hours
+after a long step between a wake and relaunch. With ``--seat`` / ``--agent``, the holder of
 the instance lock writes ``buswake-<seat>.heartbeat.json``: ``state: "armed"`` with its pid
 and creation time at arm, a fresh ``beat_at`` every ``--heartbeat-every`` seconds, and
 ``state: "exited"`` with ``rc`` and ``exited_at`` on every return. A killed waiter cannot
@@ -117,9 +119,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# The tethered-form Monitor's own filter (the coordination policy), so the switch changes
-# how a seat waits, not what wakes it. `pending-overflow` is the writer reporting
-# lines it had to discard, so it wakes the seat to read its inbox; `rotate-deferred` loses
+# Default wake-line pattern shared with companion pollers. `pending-overflow` is the writer reporting
+# lines it had to discard, so it wakes the agent to read its inbox; `rotate-deferred` loses
 # nothing and deliberately does not.
 DEFAULT_PATTERN = (
     r"surfaced:|worklist:|POLL FAILING|REFUSE|ABORT|EXIT|rc=[1-9]|pending-overflow"
@@ -141,6 +142,10 @@ DEFAULT_MAX_WAIT_S = (
 )  # 4 h ceiling, then read_inbox + relaunch
 EXIT_WOKE, EXIT_MAX_WAIT, EXIT_USAGE, EXIT_OWNER_GONE, EXIT_WATCHER_DEAD = 0, 1, 2, 3, 4
 EXIT_HANDOVER = 6
+# Printed to stderr when a wake was delivered but its cursor could not be saved, so the next
+# arm may replay it. The harness wake recipes grep for exactly this text to back off a replay
+# instead of running a second turn (tests/test_wake_recipes.py pins them to it).
+WAKE_NOT_DURABLE_MARKER = "wake not durably consumed"
 DEFAULT_BUS_URL = "http://localhost:8765/mcp"  # default local MCP endpoint
 _BUS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ACK_CHECK_TIMEOUT_S = 3.0
@@ -173,11 +178,16 @@ class Cursor:
     written before this field existed) falls back to the id alone.
 
     ``ino == 0`` is the sentinel for "the log did not exist yet", which no real file carries.
+    On the sentinel, ``prior`` is the identity (``"<id>:<head>"``) of the rotated copy
+    ``.1`` that already existed when the waiter armed, if any: that copy is pre-arm history.
+    Any other ``.1`` found later was rotated out of a log created after the arm, so it is
+    unseen and is read (Hermes review of #42, blocking #1).
     """
 
     ino: int
     offset: int
     head: str | None = None
+    prior: str | None = None
 
 
 def load_cursor(path: str) -> Cursor | None:
@@ -199,7 +209,15 @@ def load_cursor(path: str) -> Cursor | None:
         and re.fullmatch(r"(?:[0-9a-f]{2})*", head)
     ):
         return None
-    return Cursor(ino, off, head)
+    prior = d.get("prior")
+    if prior is not None and not (
+        ino == 0
+        and isinstance(prior, str)
+        and len(prior) <= 24 + 2 * HEAD_BYTES
+        and re.fullmatch(r"[0-9]+:(?:[0-9a-f]{2})*", prior)
+    ):
+        return None
+    return Cursor(ino, off, head, prior)
 
 
 _SAVE_TRIES = 20
@@ -235,6 +253,8 @@ def save_cursor(
             rec: dict[str, object] = {"ino": c.ino, "offset": c.offset}
             if c.head is not None:
                 rec["head"] = c.head
+            if c.prior is not None:
+                rec["prior"] = c.prior
             json.dump(rec, f)
             f.flush()
             os.fsync(f.fileno())
@@ -407,6 +427,9 @@ class _Snap:
     def cursor(self, offset: int) -> Cursor:
         return Cursor(self.ino, offset, self.head())
 
+    def identity(self) -> str:
+        return f"{self.ino}:{self.head()}"
+
 
 def _snap(path: str) -> _Snap | None:
     """The file as one handle saw it, or None if it does not exist.
@@ -435,6 +458,10 @@ def _lines(data: bytes) -> list[str]:
     return data.decode("utf-8", "replace").splitlines()
 
 
+def _wakes(lines: list[str], pat: re.Pattern[str], benign: re.Pattern[str] | None) -> list[str]:
+    return [ln for ln in lines if pat.search(ln) and not (benign and benign.search(ln))]
+
+
 def step(
     log: str,
     cursor: Cursor | None,
@@ -461,7 +488,21 @@ def _step(
 ) -> tuple[list[str], Cursor, str | None]:
     cur = _snap(log)
     if cur is None:
-        return [], cursor or Cursor(0, 0), "log-missing"
+        if cursor is None:
+            # First run before the log exists: remember which .1 (if any) is already
+            # history, so the first arm reads only a .1 rotated out after this point.
+            rot = _snap(log + ".1")
+            cursor = Cursor(0, 0, prior=None if rot is None else rot.identity())
+        elif cursor.ino != 0:
+            rot = _snap(log + ".1")
+            if rot is None or not rot.holds(cursor):
+                # The cursor's file is in neither slot: its log is gone (an earlier
+                # session's cursor, say). Whatever appears at the log path next is new, so
+                # read it from the start, and any .1 too: at-least-once, as in the
+                # double-rotation case below (D8Z7a). A .1 that holds the cursor is a
+                # rotation in progress, whose remainder the next poll reads; keep it.
+                return [], Cursor(0, 0), "log-missing:stale-cursor-reset"
+        return [], cursor, "log-missing"
     if cursor is None:
         return [], cur.cursor(len(cur.data)), "resync:first-run"
     lines: list[str] = []
@@ -470,12 +511,39 @@ def _step(
     if cursor.ino == 0:
  # Armed before the log existed: everything in it is unseen.
         start, note = 0, "log-appeared"
+        rot = _snap(log + ".1")
+        if rot is not None and rot.identity() != cursor.prior:
+            # A log created after the arm was rotated before this poll read it, so .1 is
+            # unseen too. Older generations, if any, were overwritten and are lost.
+            if rot.holds(cur.cursor(len(cur.data))):
+                # Rotated between the two snapshots: both slots show the same generation.
+                return (
+                    _wakes(_lines(rot.data), pat, benign),
+                    rot.cursor(len(rot.data)),
+                    "log-appeared:rotated",
+                )
+            lines += _lines(rot.data)
+            note = "log-appeared:rotated"
     elif cur.holds(cursor):
         if len(cur.data) < cursor.offset:
  # Same file, now shorter: truncated in place. Re-read from the start.
             start, note = 0, "truncated"
     else:
         rot = _snap(log + ".1")
+        if rot is not None and rot.holds(cur.cursor(len(cur.data))):
+            # The writer rotated between the two snapshots, so both slots show the SAME
+            # generation. The cursor's file is in neither slot (a rotation overwrote it in .1), so
+            # its remainder is LOST, as in the double-rotation case below. The generation is wholly
+            # unseen and now closed, so it is drained once, from the copy already read, and the
+            # cursor moves to its end (draining both slots would print it twice). Looking at the
+            # paths again instead could find it overwritten in turn, dropping lines this poll had
+            # already read. The next poll finds it in .1 holding the cursor and drains the new log
+            # from 0.
+            return (
+                _wakes(_lines(rot.data), pat, benign),
+                rot.cursor(len(rot.data)),
+                "resync:double-rotation:cursor-tail-lost",
+            )
         if rot is not None and rot.holds(cursor):
  # A rotated file is closed: a trailing partial line will never complete, so take
  # it too.
@@ -495,11 +563,7 @@ def _step(
             return [], cur.cursor(len(cur.data)), "resync:lost-cursor"
     new, off = _complete(cur.data, start)
     lines += new
-    return (
-        [ln for ln in lines if pat.search(ln) and not (benign and benign.search(ln))],
-        cur.cursor(off),
-        note,
-    )
+    return _wakes(lines, pat, benign), cur.cursor(off), note
 
 
 # ---------------------------------------------------------------- heartbeat (--seat)
@@ -571,8 +635,18 @@ def _age(seconds: float) -> str:
     return f"{s}s"
 
 
+# The last instant ``time.gmtime`` renders on every supported platform: the Windows CRT's
+# ``_gmtime64`` stops at 3000-12-31T23:59:59Z.
+_MAX_RECORD_S = 32535215999.0
+
+
 def _num(v: object) -> bool:
-    return type(v) in (int, float)
+    """A finite JSON number in ``0.._MAX_RECORD_S`` (bool refused). A record number outside
+    that range (NaN, an infinity, ``1e300``, an int beyond the float range, a negative) cannot
+    be a time this waiter wrote, and converting or rendering it raised instead of reading as
+    UNREADABLE."""
+    f = finite_float(v)
+    return f is not None and 0.0 <= f <= _MAX_RECORD_S
 
 
 def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
@@ -616,7 +690,10 @@ def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
     if state == "exited" and _num(rec.get("exited_at")):
         exited = float(rec["exited_at"])
         age = now - exited
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exited))
+        try:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exited))
+        except (OverflowError, OSError, ValueError) as exc:
+            return row("UNREADABLE", f"exited_at unrenderable: {exc}", "unreadable")
  # "as of" (not "not relaunched"): the reading is true only at this instant. A
  # waiter is DISARMED for the seconds between its exit and the seat's relaunch, and
  # a one-shot reader that quoted the old wording reported a live seat as deaf
@@ -647,6 +724,8 @@ def wake_row(bus_dir: str, seat: str, now: float | None = None) -> dict:
             "DEAD", f"pid {pid} was reused (creation time {live} != {ctime})", key
         )
     every = rec.get("heartbeat_every")
+    if type(every) in (int, float) and not _num(every):
+        return row("UNREADABLE", f"{path} has an out-of-range heartbeat_every", "unreadable")
     every = float(every) if _num(every) else HEARTBEAT_EVERY_S
     beat_age = now - float(rec["beat_at"])
     if beat_age > max(_STALE_BEATS * every, _STALE_FLOOR_S):
@@ -705,8 +784,8 @@ def _hook_stop(a: argparse.Namespace) -> int:
     try:
  # Bytes, decoded as UTF-8: under `python -I` on Windows a text read uses cp1252,
  # and last_assistant_message can hold bytes cp1252 cannot decode, which used to
- # drop stop_hook_active . Strict: invalid UTF-8 raises and fails
- # open below, rather than parsing a replaced payload that could block (orch).
+    # drop stop_hook_active. Strict: invalid UTF-8 raises and fails
+    # open below, rather than parsing a replaced payload that could block.
         buf = getattr(sys.stdin, "buffer", None)
         raw = buf.read() if buf is not None else sys.stdin.read()
         if isinstance(raw, bytes):
@@ -748,9 +827,9 @@ def _hook_stop(a: argparse.Namespace) -> int:
             " It exited 4: no live tethered watcher, so a relaunch alone will exit again."
             " Re-arm the tethered watcher first."
         )
- # Once per disarm event AND at most once per cooldown: a relaunch that keeps failing
- # (exit 4 with the watcher dead) writes a NEW event each time, so the key alone would
- # block every stop (Codex P2 on).
+    # Once per disarm event AND at most once per cooldown: a relaunch that keeps failing
+    # (exit 4 with the watcher dead) writes a NEW event each time, so the key alone would
+    # block every stop.
     cooldown = HOOK_COOLDOWN_S if a.hook_cooldown is None else max(0.0, a.hook_cooldown)
     guard = os.path.join(a.bus_dir, f"buswake-{a.seat}.hookblock.json")
     try:
@@ -764,19 +843,19 @@ def _hook_stop(a: argparse.Namespace) -> int:
         seen, last, seen_event = None, None, None
     now = time.time()
     cooled = not _num(last) or now - float(last) >= cooldown
- # orchestrator: a NEW wake -- the waiter exited EXIT_WOKE for a message after the last
- # block -- blocks even inside a stop chain and inside the cooldown. That is the mid-turn pattern:
- # blocked for wake A, relaunched in the continuation, woke for message B, stopped; both old
- # suppressors fired and the seat was deaf for 8h49m. It cannot loop: each block needs a new
- # disarm key, an EXIT_WOKE key needs a relaunched waiter to read a new worklist line (the cursor
- # never replays one), and the same key is never blocked twice. Every other exit (4 above all)
- # can repeat on each relaunch with no message behind it, so it keeps both suppressors.
- # An UNREADABLE payload still never blocks (orch): the exemption overrides a
- # stop_hook_active the hook actually read, never a payload it could not read.
- #  and only for a wake that was DURABLY consumed and is not the event
- # last blocked. A cursor that could not be saved replays the same lines on every
- # relaunch, each with a new key; such a replay keeps both suppressors. A record from a
- # waiter older than this change carries no wake_consumed and so gets no exemption.
+    # A NEW wake -- the waiter exited EXIT_WOKE for a message after the last
+    # block -- blocks even inside a stop chain and inside the cooldown. That handles the mid-turn
+    # pattern: blocked for wake A, relaunched in the continuation, woke for message B, stopped.
+    # It cannot loop: each block needs a new disarm key, an EXIT_WOKE key needs a relaunched
+    # waiter to read a new worklist line (the cursor never replays one), and the same key is
+    # never blocked twice. Every other exit (exit 4 above all) can repeat on each relaunch with
+    # no message behind it, so it keeps both suppressors.
+    # An UNREADABLE payload still never blocks: the exemption overrides a
+    # stop_hook_active the hook actually read, never a payload it could not read,
+    # and only for a wake that was DURABLY consumed and is not the event
+    # last blocked. A cursor that could not be saved replays the same lines on every
+    # relaunch, each with a new key; such a replay keeps both suppressors. A record from a
+    # waiter older than this change carries no wake_consumed and so gets no exemption.
     woke = (
         r["state"] == "DISARMED"
         and r.get("rc") == EXIT_WOKE
@@ -927,7 +1006,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--seat",
-        help="derive --log/--cursor under --bus-dir and enable the liveness check",
+        "--agent",
+        dest="seat",
+        help="agent/seat inbox name: derive --log/--cursor under --bus-dir and enable liveness checks",
     )
     ap.add_argument(
         "--bus-dir", default=os.path.join(os.path.expanduser("~"), ".agent-bus")
@@ -1055,7 +1136,7 @@ def _await_handover(a: argparse.Namespace, lock_path: str) -> int:
                 file=sys.stderr,
             )
             return EXIT_MAX_WAIT
-        time.sleep(a.interval)
+        time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
         acquired, fd = acquire_instance_lock(lock_path)
         if acquired:
             release_instance_lock(fd)
@@ -1121,6 +1202,9 @@ def _rpc_reply(resp, want_id: int) -> dict:
     skipped; a reply with no matching response raises."""
     raw = resp.read(1 << 20).decode("utf-8", "replace")
     if (resp.headers.get("Content-Type") or "").startswith("text/event-stream"):
+        # An event stream ends its lines with CRLF, LF or a lone CR (WHATWG HTML,
+        # "Server-sent events"), so normalise to LF before splitting events on a blank line.
+        raw = raw.replace("\r\n", "\n").replace("\r", "\n")
         for chunk in raw.split("\n\n"):
             data = "".join(
                 ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:")
@@ -1136,10 +1220,38 @@ def _rpc_reply(resp, want_id: int) -> dict:
     return msg
 
 
-def _local_opener():
+def _is_loopback(addr: str) -> bool:
+    """True for an IPv4 127.0.0.0/8 or IPv6 ::1 address string (an IPv6 zone is dropped)."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(addr.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_opener(deadline: float | None = None, pin: dict | None = None):
     """An opener that cannot leave the host: no proxy (ambient HTTP_PROXY is ignored) and no
     redirect (a 3xx raises). The localhost check on the URL covers only the first hop, so
-    without this a local server could send the request anywhere ."""
+    without this a local server could send the request anywhere .
+
+    With ``deadline`` (a ``time.monotonic()`` value), every socket operation of every request
+    is bounded by the time left until it: connect, send, the status line and headers, and
+    each body read. A plain ``timeout`` bounds each operation alone, so a server that
+    trickled one byte per interval held the call for as long as it liked. Past the deadline
+    the operation raises ``TimeoutError``.
+
+    With ``deadline``, only loopback addresses are connected to, whatever the name
+    resolved to; a name that resolves to none raises ``OSError``.
+
+    ``pin`` (with ``deadline`` only) is a caller-owned dict that remembers, per (host, port),
+    the address that last connected, and tries it first. ``localhost`` resolves to ``::1``
+    first on Windows, and a refused connect there took 2.05 s; one MCP call is three
+    requests, so without the pin that refusal was paid three times inside one budget."""
+    import http.client
+    import ipaddress
+    import socket
+    import threading
     import urllib.error
     import urllib.request
 
@@ -1149,7 +1261,120 @@ def _local_opener():
                 req.full_url, code, f"bus redirect refused ({code})", headers, fp
             )
 
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    handlers: list = [urllib.request.ProxyHandler({}), _NoRedirect()]
+    if deadline is None:
+        return urllib.request.build_opener(*handlers)
+
+    def arm(sock: socket.socket) -> None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("bus call deadline passed")
+        sock.settimeout(left)
+
+    class _DeadlineSocket(socket.socket):
+        # http.client reads the status line, headers and body through
+        # ``makefile("rb")``, whose raw reads call ``recv_into``; requests go out by
+        # ``sendall``. Each is re-armed with the time left.
+        def recv_into(self, *args, **kwargs):
+            arm(self)
+            return super().recv_into(*args, **kwargs)
+
+        def recv(self, *args, **kwargs):
+            arm(self)
+            return super().recv(*args, **kwargs)
+
+        def sendall(self, *args, **kwargs):
+            arm(self)
+            return super().sendall(*args, **kwargs)
+
+        def send(self, *args, **kwargs):
+            arm(self)
+            return super().send(*args, **kwargs)
+
+    def resolve_by_deadline(host, port):
+        # getaddrinfo cannot be interrupted, so a stalled resolver would outlast the
+        # deadline. A literal address needs no lookup; a name is resolved on a daemon
+        # thread and abandoned once the deadline passes (Hermes review of #42, S3).
+        try:
+            ipaddress.ip_address(str(host).split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        box: dict = {}
+
+        def run() -> None:
+            try:
+                box["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except OSError as exc:
+                box["err"] = exc
+
+        worker = threading.Thread(target=run, name="bus-resolve", daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise TimeoutError(f"resolving {host!r} outlasted the bus call deadline")
+        if "err" in box:
+            raise box["err"]
+        return box["infos"]
+
+    def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
+        # socket.create_connection gives EVERY resolved address the same timeout, so a
+        # dual-stack localhost with both listeners stalled took about twice the time left.
+        # Each attempt here gets only what remains, and none starts past the deadline.
+        host, port = address
+        err: OSError | None = None
+        # The URL check is by spelling ("localhost"), so check where the name resolved
+        # too: a request may carry a bearer token in cleartext and must stay on this host.
+        infos = [info for info in resolve_by_deadline(host, port) if _is_loopback(info[4][0])]
+        if not infos:
+            raise OSError(f"{host!r} resolved to no loopback address; refusing to connect")
+        if pin is not None and (host, port) in pin:
+            good = pin[(host, port)]
+            infos = sorted(infos, key=lambda info: info[4] != good)  # stable: rest keep order
+        for family, type_, proto, _canon, sockaddr in infos:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            sock = None
+            try:
+                # Inside the try, as in socket.create_connection: a family this host cannot
+                # open (an IPv6 entry with IPv6 disabled) moves on to the next address.
+                sock = socket.socket(family, type_, proto)
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                if pin is not None:
+                    pin[(host, port)] = sockaddr
+                return sock
+            except OSError as exc:
+                if sock is not None:
+                    sock.close()
+                err = exc
+        if err is not None:
+            raise err
+        raise OSError(f"getaddrinfo returned no address for {host!r}")
+
+    class _DeadlineConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("bus call deadline passed")
+            self.timeout = left
+            # http.client sets this per instance to socket.create_connection (3.11 and 3.14).
+            self._create_connection = connect_by_deadline
+            super().connect()
+            plain = self.sock
+            self.sock = _DeadlineSocket(
+                plain.family, plain.type, plain.proto, fileno=plain.detach()
+            )
+
+    class _DeadlineHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_DeadlineConnection, req)
+
+    return urllib.request.build_opener(*handlers, _DeadlineHandler())
 
 
 def inbox_status(agent: str, ids: list[int], bus_url: str, timeout: float) -> object:
@@ -1175,7 +1400,9 @@ def _bus_tool(name: str, arguments: dict, bus_url: str, timeout: float) -> objec
         raise ValueError(f"bus url must be http on localhost, got {bus_url!r}")
     deadline = time.monotonic() + timeout
     session: str | None = None
-    opener = _local_opener()
+    # One absolute deadline over every phase of all three POSTs; past it a read raises and
+    # the ``with`` below closes the response. Callers treat the error as a wake.
+    opener = _local_opener(deadline)
 
     def post(payload: dict) -> dict | None:
         nonlocal session
@@ -1262,6 +1489,10 @@ def _acked(reply: object, inbox: str, ids: list[int]) -> bool:
     return seen == set(ids)
 
 
+#: read_inbox_status refuses more ids than this per call (server WAKE_PAGE_MAX).
+_STATUS_MAX_IDS = 200
+
+
 def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
     """(True, note) only if every hit is a worklist line whose every id is acked.
 
@@ -1275,22 +1506,23 @@ def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
         by_inbox.setdefault(parsed[0], set()).update(parsed[1])
     deadline = time.monotonic() + _ACK_CHECK_TIMEOUT_S
     for inbox, ids in sorted(by_inbox.items()):
-        asked = sorted(ids)
-        try:
-            reply = inbox_status(
-                inbox, asked, bus_url, max(0.1, deadline - time.monotonic())
-            )
-        except Exception as exc:  # noqa: BLE001 -- any doubt wakes
-            why = " ".join(str(exc).split())[:120]
-            return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
-        if not _acked(reply, inbox, asked):
-            return False, ""
+        ordered = sorted(ids)
+        # read_inbox_status takes at most _STATUS_MAX_IDS ids per call, and one poller line
+        # can carry several pages of them, so ask in chunks (Hermes review of #42, S4).
+        for i in range(0, len(ordered), _STATUS_MAX_IDS):
+            asked = ordered[i : i + _STATUS_MAX_IDS]
+            try:
+                reply = inbox_status(inbox, asked, bus_url, max(0.1, deadline - time.monotonic()))
+            except Exception as exc:  # noqa: BLE001 -- any doubt wakes
+                why = " ".join(str(exc).split())[:120]
+                return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
+            if not _acked(reply, inbox, asked):
+                return False, ""
     shown = "; ".join(f"{k}: {sorted(v)}" for k, v in sorted(by_inbox.items()))
     return True, f"skipped worklist ids already acked by the seat ({shown})"
 
 
-#: . The broadcast-only inboxes (the coordination policy section 1); the same set as
-#: the local watcher BROADCAST_INBOXES and bus_client.py BROADCAST_INBOXES.
+#: Broadcast-only inboxes (shared across server, auth_client, and wake waiter).
 def _broadcast_inboxes_from_env() -> frozenset[str]:
     raw = os.environ.get("AGENT_BUS_BROADCAST_INBOXES", "fleet-primary,fleet-secondary")
     names = {part.strip() for part in raw.split(",") if part.strip()}
@@ -1298,10 +1530,9 @@ def _broadcast_inboxes_from_env() -> frozenset[str]:
 
 
 BROADCAST_INBOXES = _broadcast_inboxes_from_env()
-#: rule BR-5. A machine broadcast older than this, by the bus clock, never wakes a seat.
+#: A broadcast older than this, by the bus clock, never wakes an idle agent.
 #: It applies to every thread, migration-lock included; the row stays readable by the
-#: session-start and session-end scan. Mirrors the local watcher BROADCAST_WAKE_MAX_AGE_S and
-#: merge_ready's BUS_STOP_LOOKBACK_S.
+#: session-start and session-end scan.
 BROADCAST_WAKE_MAX_AGE_S = 6 * 3600
 
 
@@ -1364,27 +1595,25 @@ def _server_now(bus_url: str) -> float | None:
     return None
 
 
-# ------------------------------------- machine-broadcast wake allowlist (--seat), #
-# The tethered watcher also polls the machine inbox (--include-machine-inbox,), so every
-# broadcast used to wake every seat, routine claim notices included. Ruling orchestrator
-# (2026-11-24): a machine broadcast wakes a seat only when its thread is in WAKE_THREADS, or its
-# subject starts, case-insensitively and after any "[seat]" prefix, with STOP, HALT or
-# OPERATOR not followed by a letter. Every other broadcast, claims and any unnamed thread included, is pull-only: the
-# seat reads it at session start and end (the coordination policy §3). A directed message
-# always wakes.
+# ------------------------------------- machine-broadcast wake allowlist (--seat / --agent)
+# When the companion poller watches a broadcast inbox, only urgent broadcasts wake an idle
+# agent: threads in WAKE_THREADS, or subjects starting (case-insensitively and after any
+# "[agent]" prefix) with STOP, HALT, or OPERATOR not followed by a letter. Every other
+# broadcast (routine claims or unnamed threads) is pull-only: agents read it at session
+# start and end. Directed messages always wake.
 #
-# The watcher's broadcast worklist row carries ids, ``delivery``, ``inbox`` and, since # round 5, ``judged_clock``: it reads ids, never text (the local watcher,). So the thread and
-# subject are fetched here, with ONE
-# read_broadcast_headers call on the machine inbox: id, to_agent, ts, thread and
-# subject, no body, and no write of any kind, not even presence. Nothing here acks. (Some other reader may ack the row; its shared flag is ignored,
-#, and the row stays readable by every seat's own scan either way.) The subject is
-# used only for the match and is never printed. The waiter keeps waiting only when EVERY hit is
-# a well-formed machine-broadcast worklist line and every one of its ids has a definite,
-# well-formed header row that is pull-only. Anything else, a directed line, a non-worklist
-# line, a malformed line or reply, a failed read, wakes exactly as before.
+# The poller's broadcast worklist row carries ids, ``delivery``, ``inbox``, and
+# ``judged_clock``: it reads ids, never text. So the thread and subject are fetched here
+# with ONE read_broadcast_headers call on the broadcast inbox: id, to_agent, ts, thread and
+# subject, no body, and no write of any kind, not even presence. Nothing here acks. (Some
+# other reader may ack the row; its shared flag is ignored, and the row stays readable by
+# every agent's own scan either way.) The subject is used only for the match and is never
+# printed. The waiter keeps waiting only when EVERY hit is a well-formed broadcast worklist
+# line and every one of its ids has a definite, well-formed header row that is pull-only.
+# Anything else -- a directed line, a non-worklist line, a malformed line or reply, a
+# failed read -- wakes immediately.
 
 MACHINE_INBOX = os.environ.get("AGENT_BUS_MACHINE_INBOX", "fleet-primary")
-# fleet-hazards added by ruling orchestrator, 2026-11-24.
 WAKE_THREADS = frozenset({"migration-lock", "fleet-infra", "fleet-hazards"})
 # The keyword must end the word: a following ASCII letter makes it a longer word
 # (STOPGAP, Halted, Operators, Stopping), which is pull-only . The
@@ -1425,7 +1654,7 @@ def broadcast_judged_clock(line: str) -> object:
 
     Only for a line `broadcast_ids` accepted, so the row is a JSON object. bool is refused
     (type(), not isinstance()), and so are NaN and both infinities, which Python's json reads,
-    and an int beyond the float range (round 6, F3), via `finite_float`."""
+    and an int beyond the float range, via `finite_float`."""
     row = json.loads(_WORKLIST.search(line).group(1))
     if "judged_clock" not in row:
         return _NO_JUDGED_CLOCK
@@ -1437,7 +1666,7 @@ def broadcast_judged_clock(line: str) -> object:
 
 
 def broadcast_wakes(row: dict, now: float | None = None) -> bool:
-    """False only for a well-formed header row that the ruling makes pull-only.
+    """False only for a well-formed header row that the wake allowlist marks pull-only.
 
     With the bus clock ``now``, a row whose ``ts`` is older than
     BROADCAST_WAKE_MAX_AGE_S is pull-only whatever its thread or subject, and a row whose
@@ -1474,7 +1703,7 @@ def broadcast_headers(ids: list[int], bus_url: str, timeout: float) -> object:
 
 
 def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
-    """(True, note) only if every hit is a machine broadcast the ruling makes pull-only.
+    """(True, note) only if every hit is a broadcast that the wake allowlist marks pull-only.
 
     Each id is aged by the clock its line carries (`broadcast_judged_clock`), or by this
     waiter's ping when its line carries none. One id on two lines that disagree is doubt."""
@@ -1496,7 +1725,7 @@ def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
             clocks[i] = judged
         asked.update(ids)
     lo, hi = min(asked), max(asked)
-    if lo < 2 or hi - lo + 1 > _HEADERS_SPAN_MAX:
+    if lo < 1 or hi - lo + 1 > _HEADERS_SPAN_MAX:
         return False, ""
     try:
         reply = broadcast_headers(sorted(asked), bus_url, _ACK_CHECK_TIMEOUT_S)
@@ -1544,18 +1773,18 @@ def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
     notes = []
     if quiet:
         notes.append(
-            f"pull-only machine broadcast(s) not woken: {MACHINE_INBOX} {quiet}; "
-            "read them at session start and end (the coordination policy §3)"
+            f"pull-only broadcast(s) not woken: {MACHINE_INBOX} {quiet}; "
+            "read them at session start and end"
         )
     if stale:
         notes.append(
-            f"stale machine broadcast(s) not woken (older than 6h): {MACHINE_INBOX} "
-            f"{stale}; read them at session start and end (the coordination policy §3)"
+            f"stale broadcast(s) not woken (older than 6h): {MACHINE_INBOX} "
+            f"{stale}; read them at session start and end"
         )
     return True, "; ".join(notes)
 
 
-# ------------------------------------------------ exit summary (--seat), agent-legal
+# ------------------------------------------------ exit summary (--seat / --agent)
 #
 # One exit can print several ``worklist:`` lines, each saying ``count: 1``. A seat that read
 # only the last one left 3 directed messages unread for 31-80 min. And a per-line count is
@@ -1720,17 +1949,16 @@ def _wait(
                 woke.extend(hits)
             saved = cursor is not None and save_cursor(cursor_path, cursor) is True
             if hb is not None:
- # review W1 on the Stop hook exempts a wake from its
- # suppressors only if it was durably consumed AND is not the event it
- # last blocked. A cursor that could not be saved means the next arm
- # replays these same lines, and a replay is not a new wake.
+                # The Stop hook exempts a wake from its suppressors only if it was durably
+                # consumed AND is not the event it last blocked. A cursor that could not be
+                # saved means the next arm replays these same lines, and a replay is not a new wake.
                 hb.rec["wake_event"] = hashlib.sha256(
                     "\n".join(hits).encode("utf-8")
                 ).hexdigest()
                 hb.rec["wake_consumed"] = saved
             if not saved:  # still delivered above: storage trouble never drops a wake
                 print(
-                    "[buswake] wake not durably consumed (cursor not saved); "
+                    f"[buswake] {WAKE_NOT_DURABLE_MARKER} (cursor not saved); "
                     "the next arm may replay it",
                     file=sys.stderr,
                 )
@@ -1761,7 +1989,7 @@ def _wait(
                 file=sys.stderr,
             )
             return EXIT_MAX_WAIT
-        time.sleep(a.interval)
+        time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
 
 
 if __name__ == "__main__":

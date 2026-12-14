@@ -3,8 +3,8 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agent-bus-mcp"
-version = "0.1.0"
+name = "agent-bus-server"
+version = "0.2.0"
 description = "Fail-closed local SQLite MCP coordination bus for multi-LLM agent fleets"
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,18 +14,28 @@ authors = [{ name = "David O'Rourke" }]
 dependencies = [
     "mcp>=1.30.0,<2",
     "pydantic>=2.0.0",
+    "uvicorn>=0.30.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ParaProServices/agent-bus-mcp"
+Repository = "https://github.com/ParaProServices/agent-bus-mcp"
+Issues = "https://github.com/ParaProServices/agent-bus-mcp/issues"
 
 [project.optional-dependencies]
 dev = [
+    "httpx>=0.27.0",
     "pytest>=8.0.0",
     "ruff>=0.6.0",
 ]
 
 [project.scripts]
 agent-bus-mcp = "agent_bus_mcp.server:main"
+agent-bus-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
+agent-bus-poller = "agent_bus_mcp.poller:main"
+agent-bus-web = "agent_bus_mcp.web_view:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

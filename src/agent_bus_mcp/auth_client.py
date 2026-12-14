@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Stdlib-only client-side sender authentication & identity binding.
 
 Implements the staged-auth design §4.1 (R4 + R4-1..R4-4/R4-6 folds + Stage-0 security review):
@@ -31,11 +32,13 @@ Implements the staged-auth design §4.1 (R4 + R4-1..R4-4/R4-6 folds + Stage-0 se
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -69,10 +72,12 @@ DEFAULT_AUTH_ROOT_POSIX = Path("/etc/agent-bus-auth")
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 _SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
 _SE_DACL_PRESENT = 0x0004
 _SE_DACL_PROTECTED = 0x1000
 _ACL_SIZE_INFORMATION_CLASS = 2
+_OWNER_RIGHTS_SID = "S-1-3-4"
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _ACCESS_ALLOWED_COMPOUND_ACE_TYPE = 4
 _ACCESS_ALLOWED_OBJECT_ACE_TYPE = 5
@@ -358,6 +363,14 @@ class _SID_AND_ATTRIBUTES(ctypes.Structure):
     ]
 
 
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", ctypes.c_uint32),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int),
+    ]
+
+
 _WIN_DLLS: tuple[Any, Any] | None = None
 
 
@@ -373,10 +386,28 @@ def _get_win_dlls() -> tuple[Any, Any]:
     kernel32.GetFileAttributesW.restype = ctypes.c_uint32
     kernel32.GetCurrentProcess.argtypes = []
     kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
+
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
 
     advapi32.GetNamedSecurityInfoW.argtypes = [
         ctypes.c_wchar_p,
@@ -426,9 +457,195 @@ def _get_win_dlls() -> tuple[Any, Any]:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     advapi32.GetTokenInformation.restype = ctypes.c_int
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
 
     _WIN_DLLS = (kernel32, advapi32)
     return _WIN_DLLS
+
+
+def current_user_sid_string() -> str:
+    """Return the Windows SID string (e.g. ``S-1-5-21-...``) of the current process user."""
+    kernel32, advapi32 = _get_win_dlls()
+    _buf, user_sid = _current_process_user_sid_buffer()
+    p_str = ctypes.c_wchar_p()
+    if not advapi32.ConvertSidToStringSidW(user_sid, ctypes.byref(p_str)):
+        raise BusAuthConfigError(
+            "token_acl_unreadable",
+            f"ConvertSidToStringSidW failed (winerr={ctypes.get_last_error()})",
+        )
+    try:
+        sid_text = p_str.value or ""
+        if not sid_text.startswith("S-"):
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                "ConvertSidToStringSidW returned an invalid SID string",
+            )
+        return sid_text
+    finally:
+        if p_str.value is not None:
+            kernel32.LocalFree(ctypes.cast(p_str, ctypes.c_void_p))
+
+
+def _windows_icacls_exe() -> str:
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = Path(sys_root) / "System32" / "icacls.exe"
+    return str(candidate) if candidate.is_file() else "icacls.exe"
+
+
+def protect_windows_path(path: Path, *, is_dir: bool = False) -> None:
+    """Apply SE_DACL_PROTECTED + strict allowlist (current user, SYSTEM, Administrators)."""
+    if os.name != "nt":
+        return
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    user_sid = current_user_sid_string()
+    inherit = "(OI)(CI)" if is_dir else ""
+    grants = [
+        f"*{user_sid}:{inherit}F",
+        f"*S-1-5-18:{inherit}F",
+        f"*S-1-5-32-544:{inherit}F",
+    ]
+    # /grant:r replaces only the ACEs of the SIDs it names, so an explicit ACE for any other
+    # SID survives and _verify_windows_dacl rejects it. CPython's Windows mkdir(mode=0o700)
+    # (3.11.10+, 3.12.4+, 3.13+) writes an explicit OWNER RIGHTS (S-1-3-4) ACE; remove it.
+    # Removing an ACE only narrows access.
+    proc = subprocess.run(
+        [
+            _windows_icacls_exe(),
+            str(anchored),
+            "/inheritance:r",
+            "/remove:g",
+            f"*{_OWNER_RIGHTS_SID}",
+            "/grant:r",
+            *grants,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise PermissionError(
+            f"failed to set protected Windows DACL on {anchored} (rc={proc.returncode})"
+        )
+    _verify_windows_dacl(anchored)
+
+
+def create_private_empty_file_windows(path: Path) -> bool:
+    """Atomically create a new empty file with SE_DACL_PROTECTED on Windows.
+
+    Uses ``CreateFileW(..., CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT)`` with an
+    explicit ``SECURITY_ATTRIBUTES`` SDDL granting Full Control only to SYSTEM,
+    Administrators, and the current user SID (zero inherited-ACL window).
+    Returns ``True`` if created, ``False`` if the path already exists.
+    """
+    if os.name != "nt":
+        return False
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored.parent)
+    kernel32, advapi32 = _get_win_dlls()
+    user_sid = current_user_sid_string()
+    sddl = f"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})"
+    sd = ctypes.c_void_p()
+    # SDDL_REVISION_1 = 1
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(sd), None
+    ):
+        err = ctypes.get_last_error()
+        raise PermissionError(
+            f"failed to construct protected Windows security descriptor for {anchored} (err={err})"
+        )
+    try:
+        sa = _SECURITY_ATTRIBUTES(
+            nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
+            lpSecurityDescriptor=sd.value,
+            bInheritHandle=0,
+        )
+        generic_write = 0x40000000
+        create_new = 1
+        file_attribute_normal = 0x80
+        file_flag_open_reparse_point = 0x00200000
+        invalid_handle_value = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(
+            str(anchored),
+            generic_write,
+            0,
+            ctypes.byref(sa),
+            create_new,
+            file_attribute_normal | file_flag_open_reparse_point,
+            None,
+        )
+        if handle == invalid_handle_value:
+            err = ctypes.get_last_error()
+            if err == 80:  # ERROR_FILE_EXISTS
+                return False
+            raise PermissionError(
+                f"failed to atomically create private Windows file {anchored} (err={err})"
+            )
+        kernel32.CloseHandle(handle)
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+    _verify_windows_dacl(anchored)
+    return True
+
+
+def verify_windows_owner(path: Path) -> None:
+    """Verify the Windows object owner SID is current user, SYSTEM, or Administrators."""
+    if os.name != "nt":
+        return
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    kernel32, advapi32 = _get_win_dlls()
+    _user_buf, current_user_sid = _current_process_user_sid_buffer()
+    p_owner = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+    err = advapi32.GetNamedSecurityInfoW(
+        str(anchored),
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION,
+        ctypes.byref(p_owner),
+        None,
+        None,
+        None,
+        ctypes.byref(p_sd),
+    )
+    if err != 0:
+        raise BusAuthConfigError(
+            "token_acl_unreadable",
+            f"GetNamedSecurityInfoW(owner) failed for {anchored} (winerr={err})",
+        )
+    try:
+        if not p_owner.value:
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                f"{anchored} has no owner SID",
+            )
+        owner_ok = (
+            bool(advapi32.EqualSid(p_owner, current_user_sid))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_LOCAL_SYSTEM_SID))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_BUILTIN_ADMINISTRATORS_SID))
+        )
+        if not owner_ok:
+            raise BusAuthConfigError(
+                "token_owner_mismatch",
+                f"{anchored} is owned by a non-allowlisted Windows SID",
+            )
+    finally:
+        if p_sd.value:
+            kernel32.LocalFree(p_sd)
+
+
+def verify_windows_protected_path(path: Path, *, check_parent: bool = True) -> None:
+    """Verify non-reparse + protected strict Windows DACL on path (and optionally parent)."""
+    anchored = _anchor_token_path(Path(path))
+    _check_no_reparse_ancestors(anchored)
+    _verify_windows_dacl(anchored)
+    if check_parent:
+        _verify_parent_dir_acl(anchored.parent)
 
 
 def _current_process_user_sid_buffer() -> tuple[Any, ctypes.c_void_p]:
@@ -528,13 +745,14 @@ def _verify_windows_dacl(path: Path) -> None:
     kernel32, advapi32 = _get_win_dlls()
     _user_buf, current_user_sid = _current_process_user_sid_buffer()
 
+    p_owner = ctypes.c_void_p()
     p_dacl = ctypes.c_void_p()
     p_sd = ctypes.c_void_p()
     err = advapi32.GetNamedSecurityInfoW(
         str(path),
         _SE_FILE_OBJECT,
-        _DACL_SECURITY_INFORMATION,
-        None,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+        ctypes.byref(p_owner),
         None,
         ctypes.byref(p_dacl),
         None,
@@ -546,6 +764,21 @@ def _verify_windows_dacl(path: Path) -> None:
             f"GetNamedSecurityInfoW failed for {path} (winerr={err})",
         )
     try:
+        if not p_owner.value:
+            raise BusAuthConfigError(
+                "token_acl_unreadable",
+                f"{path} has no owner SID",
+            )
+        owner_ok = (
+            bool(advapi32.EqualSid(p_owner, current_user_sid))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_LOCAL_SYSTEM_SID))
+            or bool(advapi32.IsWellKnownSid(p_owner, _WIN_BUILTIN_ADMINISTRATORS_SID))
+        )
+        if not owner_ok:
+            raise BusAuthConfigError(
+                "token_owner_mismatch",
+                f"{path} is owned by a non-allowlisted Windows SID",
+            )
         control = ctypes.c_uint16(0)
         revision = ctypes.c_uint32(0)
         if not advapi32.GetSecurityDescriptorControl(
@@ -686,7 +919,11 @@ def _read_protected_text(
         _verify_parent_dir_acl(anchored.parent)
 
     if os.name != "nt":
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             fd = os.open(str(anchored), flags)
         except FileNotFoundError as exc:
@@ -696,7 +933,7 @@ def _read_protected_text(
         except OSError as exc:
             raise BusAuthConfigError(
                 "token_reparse_or_symlink"
-                if getattr(exc, "errno", None) == 40
+                if getattr(exc, "errno", None) == getattr(errno, "ELOOP", 40)
                 else "token_unreadable",
                 f"cannot safely open {anchored}: {exc}",
             ) from exc
@@ -789,25 +1026,52 @@ def _default_token_path(
 
 
 def _check_path_segment_consistency(
-    token_path: Path, *, resolved_seat: str, principal_kind: str
+    token_path: Path,
+    *,
+    resolved_seat: str,
+    principal_kind: str,
+    auth_root: Path | None = None,
 ) -> None:
-    """Derived consistency check (NG-2): if path contains seats/<x> or services/<x>, <x> must match."""
-    parts = list(token_path.parts)
+    """Derived consistency check (NG-2): enforce exact <bucket>/<seat>/<file> inside auth_root."""
+    root = (
+        Path(auth_root)
+        if auth_root is not None
+        else (DEFAULT_AUTH_ROOT_WIN if os.name == "nt" else DEFAULT_AUTH_ROOT_POSIX)
+    )
+    anchored_root = _anchor_token_path(root)
+    anchored_tok = _anchor_token_path(Path(token_path))
+    if os.name == "nt":
+        tok_parts = list(anchored_tok.parts)
+        root_parts = list(anchored_root.parts)
+        if len(tok_parts) < len(root_parts) or [
+            p.lower() for p in tok_parts[: len(root_parts)]
+        ] != [p.lower() for p in root_parts]:
+            return
+        rel_parts = tok_parts[len(root_parts) :]
+    else:
+        try:
+            rel_parts = list(anchored_tok.relative_to(anchored_root).parts)
+        except ValueError:
+            return
+
     bucket = "services" if principal_kind == "service" else "seats"
-    for i, seg in enumerate(parts):
-        if seg.lower() in ("seats", "services") and i + 1 < len(parts):
-            path_bucket = seg.lower()
-            path_seat = parts[i + 1]
-            if path_bucket != bucket:
-                raise BusAuthConfigError(
-                    "token_path_mismatch",
-                    f"token path bucket {path_bucket!r} disagrees with principal_kind {principal_kind!r}",
-                )
-            if path_seat != resolved_seat:
-                raise BusAuthConfigError(
-                    "token_path_mismatch",
-                    f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
-                )
+    if len(rel_parts) != 3:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path under auth root {anchored_root} must match <bucket>/<seat>/<file>; got {anchored_tok}",
+        )
+    path_bucket = rel_parts[0].lower()
+    path_seat = rel_parts[1]
+    if path_bucket != bucket:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path bucket {path_bucket!r} disagrees with principal_kind {principal_kind!r}",
+        )
+    if path_seat != resolved_seat:
+        raise BusAuthConfigError(
+            "token_path_mismatch",
+            f"token path seat {path_seat!r} disagrees with resolved seat {resolved_seat!r}",
+        )
 
 
 def _expected_sidecar_role(expected_role: str) -> str:
@@ -893,10 +1157,14 @@ def load_auth_credentials(
         )
 
     token_path = _anchor_token_path(raw_token_path, cwd=cwd)
+    anchored_root = _anchor_token_path(root, cwd=cwd)
 
- # Path consistency runs before existence check so cross-seat paths fail clearly.
+    # Path consistency runs before existence check so cross-seat paths fail clearly.
     _check_path_segment_consistency(
-        token_path, resolved_seat=resolved_seat, principal_kind=principal_kind
+        token_path,
+        resolved_seat=resolved_seat,
+        principal_kind=principal_kind,
+        auth_root=anchored_root,
     )
 
  # R4-3: set-but-missing AGENT_BUS_TOKEN_FILE ALWAYS fails closed.
@@ -1031,15 +1299,20 @@ def verify_whoami_response(
             "whoami_kid_mismatch",
             f"server whoami key_id {resp.get('key_id')!r} != local key_id {expected_key_id!r}",
         )
-    if expected_role is not None and resp.get("role") != expected_role:
+    role = resp.get("role")
+    if expected_role is not None and (
+        not isinstance(role, str) or role != expected_role
+    ):
         raise BusAuthConfigError(
             "whoami_role_mismatch",
-            f"server whoami role {resp.get('role')!r} != expected role {expected_role!r}",
+            f"server whoami role {role!r} != expected role {expected_role!r}",
         )
-    if expected_roles is not None and resp.get("role") not in expected_roles:
+    if expected_roles is not None and (
+        not isinstance(role, str) or role not in expected_roles
+    ):
         raise BusAuthConfigError(
             "whoami_role_mismatch",
-            f"server whoami role {resp.get('role')!r} not in {sorted(expected_roles)}",
+            f"server whoami role {role!r} not in {sorted(expected_roles)}",
         )
 
 
@@ -1080,13 +1353,50 @@ class ReloadableAuthSession:
 
     def _digest_file(self, path: Path, *, max_bytes: int, strip: bool) -> str:
         _check_no_reparse_ancestors(path)
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read(max_bytes + 1)
-        except OSError as exc:
-            raise BusAuthConfigError(
-                "token_unreadable", f"cannot read {path} during reload check: {exc}"
-            ) from exc
+        if os.name != "nt":
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                fd = os.open(str(path), flags)
+            except OSError as exc:
+                raise BusAuthConfigError(
+                    "token_reparse_or_symlink"
+                    if getattr(exc, "errno", None) == getattr(errno, "ELOOP", 40)
+                    else "token_unreadable",
+                    f"cannot read {path} during reload check: {exc}",
+                ) from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise BusAuthConfigError(
+                        "token_not_regular_file", f"{path} is not a regular file"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                while total <= max_bytes:
+                    chunk = os.read(fd, max_bytes + 1 - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                raw = b"".join(chunks)
+            except OSError as exc:
+                raise BusAuthConfigError(
+                    "token_unreadable", f"cannot read {path} during reload check: {exc}"
+                ) from exc
+            finally:
+                os.close(fd)
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read(max_bytes + 1)
+            except OSError as exc:
+                raise BusAuthConfigError(
+                    "token_unreadable", f"cannot read {path} during reload check: {exc}"
+                ) from exc
         if len(raw) > max_bytes:
             raise BusAuthConfigError(
                 "token_size_invalid", f"{path} exceeds {max_bytes} bytes"
@@ -1103,7 +1413,11 @@ class ReloadableAuthSession:
 
     def ensure_ready(self) -> LoadedCredentials:
         """Load or reload credentials and verify ``whoami()`` before any mutation."""
-        need_load = self._creds is None
+        need_load = (
+            self._creds is None
+            or self._creds.legacy_shadow
+            or self._creds.token_path is None
+        )
         if (
             not need_load
             and self._creds is not None
