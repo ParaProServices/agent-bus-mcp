@@ -299,9 +299,14 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
     if isinstance(out, dict) and "ok" not in out and isinstance(out.get("result"), dict):
         out = out["result"]
     if not isinstance(out, dict):
+        content = result.get("content")
+        first = content[0] if isinstance(content, list) and content else None
+        text = first.get("text") if isinstance(first, dict) else None
+        if not isinstance(text, str):
+            raise BusReplyError("the tool result is not an object")
         try:
-            out = json.loads((result.get("content") or [{}])[0].get("text", ""))
-        except (AttributeError, IndexError, TypeError, ValueError):
+            out = json.loads(text)
+        except ValueError:
             raise BusReplyError("the tool result is not an object") from None
     if not isinstance(out, dict):
         raise BusReplyError("the tool result is not an object")
