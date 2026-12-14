@@ -3,22 +3,28 @@
 """Companion ID-only wake poller for ``agent-bus-mcp``.
 
 Polls a local ``agent-bus-mcp`` server over MCP Streamable HTTP using **ID-only**
-tools (``read_inbox_ids``, ``read_inbox_status``, ``read_broadcast_wake_ids``, and
-``ping``) and appends newline-delimited ``worklist:`` events to the log file that
+tools (``read_inbox_ids``, ``read_inbox_status``, and ``read_broadcast_wake_ids``)
+and appends newline-delimited ``worklist:`` events to the log file that
 ``agent-bus-exit-wake`` tails.
 
 Security and prompt-injection properties:
 - **Zero message text:** never calls ``read_inbox``, ``get_message``, or any tool
   that returns subjects, bodies, or sender names. Enforced by an explicit tool
   allowlist inside :class:`IdOnlyBusClient`.
+- **Zero presence mutation:** never calls ``ping`` during normal polling, so polling
+  under a seat bearer token never refreshes ``presence.last_seen``.
 - **Localhost-only, no proxy, no redirect:** reuses ``exit_wake._local_opener`` so
-  ambient ``HTTP_PROXY`` settings and 3xx redirects are refused, and every socket
-  phase is bounded by a single absolute deadline.
-- **Liveness lock compatible with ``agent-bus-exit-wake --seat``:** atomically
-  writes ``buswatch-<agent>.lock`` with ``seat``, ``watcher_pid``, and
+  ambient ``HTTP_PROXY`` settings and 3xx redirects are refused, and every poll cycle
+  is bounded by a single absolute deadline.
+- **Fail-closed token loading:** delegates bearer token reads to
+  ``auth_client._read_protected_text`` (non-symlink/non-reparse, regular file, size
+  cap, owner-only permissions/DACL).
+- **Liveness lock compatible with ``agent-bus-exit-wake --seat``:** in daemon mode,
+  atomically writes ``buswatch-<agent>.lock`` with ``seat``, ``watcher_pid``, and
   ``watcher_ctime`` in the exact units ``exit_wake.watcher_live()`` checks.
-- **Log rotation compatible with ``exit_wake.step()``:** rotates the worklist log
-  via ``os.replace(log, log + ".1")`` once it reaches ``--max-log-bytes``.
+- **Log rotation compatible with ``exit_wake.step()``:** rotates the worklist log at
+  most once per poll cycle via ``os.replace(log, log + ".1")`` once it reaches
+  ``--max-log-bytes``.
 """
 
 from __future__ import annotations
@@ -27,21 +33,20 @@ import argparse
 import datetime
 import json
 import os
-import re
 import signal
 import sys
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_bus_mcp import exit_wake
+from agent_bus_mcp import auth_client, auth_server, exit_wake
 
 ALLOWED_POLLER_TOOLS: frozenset[str] = frozenset(
     {
-        "ping",
         "read_inbox_ids",
         "read_inbox_status",
         "read_broadcast_wake_ids",
@@ -55,7 +60,7 @@ DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
 _PAGE_LIMIT = 200
 _MAX_PAGES = 10
-_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+_AGENT_RE = auth_server.SEAT_NAME_RE
 _BUS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 EXIT_OK = 0
@@ -63,6 +68,27 @@ EXIT_POLL_ERROR = 1
 EXIT_USAGE = 2
 EXIT_OWNER_GONE = 3
 EXIT_ALREADY_RUNNING = 5
+
+
+def _valid_agent_name(name: str) -> bool:
+    return bool(_AGENT_RE.fullmatch(name)) and ".." not in name
+
+
+def _owner_alive(pid: int) -> bool:
+    """Cross-platform check whether *pid* still exists (Windows, Linux, macOS/BSD)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32" or os.path.isdir("/proc"):
+        return exit_wake._pid_alive(pid, None)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _utc_stamp(now: float | None = None) -> str:
@@ -97,9 +123,10 @@ def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> bool:
 def load_bearer_token(token_file: str | Path | None) -> str | None:
     """Load a bearer token from *token_file* (or ``AGENT_BUS_TOKEN_FILE``).
 
-    Returns ``None`` when neither is configured. Fails closed (raises ``ValueError``
-    or ``OSError``) when a path is explicitly configured but missing, unreadable,
-    or empty. Never includes the token text in exception messages.
+    Returns ``None`` when neither is configured. Fails closed via
+    :func:`agent_bus_mcp.auth_client._read_protected_text` (rejects symlinks/reparse
+    ancestors, non-regular files, oversized files, and broad permissions/DACLs).
+    Never includes token text in exception messages.
     """
     raw_path = (
         str(token_file).strip()
@@ -109,9 +136,27 @@ def load_bearer_token(token_file: str | Path | None) -> str | None:
     if not raw_path:
         return None
     path = Path(raw_path)
-    if path.is_symlink():
-        raise PermissionError(f"refusing symlink token file: {path}")
-    token = path.read_text(encoding="utf-8").strip()
+    try:
+        raw_text = auth_client._read_protected_text(
+            path,
+            max_bytes=auth_client.MAX_TOKEN_FILE_BYTES,
+            check_acl=True,
+            check_parent_acl=True,
+        )
+    except auth_client.BusAuthConfigError as exc:
+        if exc.code == "token_file_missing":
+            raise FileNotFoundError(f"token file not found: {path}") from exc
+        if exc.code in {
+            "token_reparse_or_symlink",
+            "token_not_regular_file",
+            "token_mode_too_broad",
+            "token_parent_mode_too_broad",
+            "token_acl_too_broad",
+            "token_acl_unreadable",
+        }:
+            raise PermissionError(f"unsafe token file ({exc.code}): {path}") from exc
+        raise ValueError(f"invalid token file ({exc.code}): {path}") from exc
+    token = raw_text.strip()
     if not token or any(ch.isspace() for ch in token):
         raise ValueError(f"token file {path} is empty or contains whitespace")
     return token
@@ -202,20 +247,30 @@ class IdOnlyBusClient:
             deadline,
         )
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
         """Call one allowlisted ID-only MCP tool and return its decoded JSON dict."""
         if name not in ALLOWED_POLLER_TOOLS:
             raise ValueError(
                 f"tool {name!r} is forbidden in ID-only poller "
                 f"(allowed: {sorted(ALLOWED_POLLER_TOOLS)})"
             )
-        deadline = time.monotonic() + self.timeout
-        opener = exit_wake._local_opener(deadline)
+        effective_deadline = (
+            float(deadline) if deadline is not None else (time.monotonic() + self.timeout)
+        )
+        if effective_deadline - time.monotonic() <= 0:
+            raise TimeoutError("bus poll deadline passed")
+        opener = exit_wake._local_opener(effective_deadline)
         last_exc: Exception | None = None
         # Retry once with a fresh session if a server restart invalidated Mcp-Session-Id.
         for attempt in range(2):
             try:
-                self._ensure_session(opener, deadline)
+                self._ensure_session(opener, effective_deadline)
                 result = self._post(
                     opener,
                     {
@@ -224,13 +279,13 @@ class IdOnlyBusClient:
                         "method": "tools/call",
                         "params": {"name": name, "arguments": arguments},
                     },
-                    deadline,
+                    effective_deadline,
                 )
                 break
             except Exception as exc:
                 last_exc = exc
                 self._session_id = None
-                if attempt == 1 or (deadline - time.monotonic()) <= 0.05:
+                if attempt == 1 or (effective_deadline - time.monotonic()) <= 0.05:
                     raise
         else:  # pragma: no cover
             assert last_exc is not None
@@ -254,35 +309,45 @@ class IdOnlyBusClient:
         return out
 
     def read_inbox_ids(
-        self, agent: str, *, since_id: int = -1, limit: int = _PAGE_LIMIT
+        self,
+        agent: str,
+        *,
+        since_id: int = -1,
+        limit: int = _PAGE_LIMIT,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         return self.call_tool(
             "read_inbox_ids",
             {"agent": agent, "since_id": int(since_id), "limit": int(limit)},
+            deadline=deadline,
         )
 
-    def read_inbox_status(self, agent: str, ids: list[int]) -> dict[str, Any]:
+    def read_inbox_status(
+        self,
+        agent: str,
+        ids: list[int],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
         return self.call_tool(
             "read_inbox_status",
             {"agent": agent, "ids": [int(i) for i in ids]},
+            deadline=deadline,
         )
 
     def read_broadcast_wake_ids(
-        self, agent: str, *, since_id: int = -1, limit: int = _PAGE_LIMIT
+        self,
+        agent: str,
+        *,
+        since_id: int = -1,
+        limit: int = _PAGE_LIMIT,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         return self.call_tool(
             "read_broadcast_wake_ids",
             {"agent": agent, "since_id": int(since_id), "limit": int(limit)},
+            deadline=deadline,
         )
-
-    def server_clock(self) -> float | None:
-        try:
-            reply = self.call_tool("ping", {})
-        except Exception:  # noqa: BLE001 -- clock is advisory; None means do not age
-            return None
-        if not isinstance(reply, dict) or reply.get("ok") is not True:
-            return None
-        return exit_wake.finite_float(reply.get("ts"))
 
 
 @dataclass
@@ -291,6 +356,7 @@ class PollerState:
 
     directed_since_id: int = 0
     broadcast_since_ids: dict[str, int] = field(default_factory=dict)
+    dirty: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def load(cls, path: str | Path) -> PollerState:
@@ -363,13 +429,15 @@ def format_status_line(
     return f"{_utc_stamp(now)} [pid {proc_id}] {tag}: {clean}"
 
 
-def append_log_line(
+def append_log_lines(
     log_path: str | Path,
-    line: str,
+    lines: list[str],
     *,
     max_bytes: int = DEFAULT_MAX_LOG_BYTES,
 ) -> None:
-    """Append one complete line to *log_path*, rotating to ``.1`` when full."""
+    """Append a batch of complete lines to *log_path*, rotating at most once."""
+    if not lines:
+        return
     target = str(log_path)
     parent = os.path.dirname(target)
     if parent:
@@ -385,11 +453,21 @@ def append_log_line(
             except OSError:
                 # Another reader briefly held the file; keep appending rather than drop a wake.
                 pass
-    payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
+    payload = "".join(line.rstrip("\r\n") + "\n" for line in lines).encode("utf-8")
     with open(target, "ab") as f:
         f.write(payload)
         f.flush()
         os.fsync(f.fileno())
+
+
+def append_log_line(
+    log_path: str | Path,
+    line: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+) -> None:
+    """Append one complete line to *log_path*, rotating to ``.1`` when full."""
+    append_log_lines(log_path, [line], max_bytes=max_bytes)
 
 
 def write_watcher_lock(lock_path: str | Path, agent: str, *, pid: int | None = None) -> bool:
@@ -411,13 +489,20 @@ def write_watcher_lock(lock_path: str | Path, agent: str, *, pid: int | None = N
 
 
 def _filter_unacked_ids(
-    client: IdOnlyBusClient, agent: str, ids: list[int]
+    client: IdOnlyBusClient,
+    agent: str,
+    ids: list[int],
+    *,
+    deadline: float | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> list[int]:
     """Double-check IDs via ``read_inbox_status`` and keep only un-acked ones."""
     unacked: list[int] = []
     for start in range(0, len(ids), _PAGE_LIMIT):
+        if stop_check is not None and stop_check():
+            return sorted(set(unacked))
         chunk = ids[start : start + _PAGE_LIMIT]
-        reply = client.read_inbox_status(agent, chunk)
+        reply = client.read_inbox_status(agent, chunk, deadline=deadline)
         if not isinstance(reply, dict) or reply.get("ok") is not True:
             raise ValueError("read_inbox_status not ok")
         rows = reply.get("rows")
@@ -443,89 +528,162 @@ def poll_once(
     broadcast_inboxes: tuple[str, ...] = (),
     verify_status: bool = False,
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    timeout_s: float | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Execute one ID-only poll cycle. Returns the list of ``worklist:`` lines written."""
-    written: list[str] = []
-    state_changed = False
+    cycle_timeout = client.timeout if timeout_s is None else max(0.2, float(timeout_s))
+    cycle_deadline = time.monotonic() + cycle_timeout
+    pending_lines: list[str] = []
+    errors: list[tuple[str, Exception]] = []
+    new_directed_cursor = state.directed_since_id
+    new_broadcast_cursors: dict[str, int] = {}
+
+    def _stopped() -> bool:
+        return stop_check is not None and stop_check()
 
     # 1. Directed inbox (read_inbox_ids, optional read_inbox_status confirmation)
-    directed_ids: list[int] = []
-    cursor = state.directed_since_id
-    for _ in range(_MAX_PAGES):
-        reply = client.read_inbox_ids(agent, since_id=cursor, limit=_PAGE_LIMIT)
-        if not isinstance(reply, dict) or reply.get("ok") is not True:
-            raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
-        if reply.get("agent") != agent:
-            raise ValueError("read_inbox_ids answered for a different inbox")
-        page_ids = reply.get("ids")
-        if not isinstance(page_ids, list) or not all(
-            type(i) is int and i > 0 for i in page_ids
-        ):
-            raise ValueError("read_inbox_ids returned malformed ids")
-        directed_ids.extend(page_ids)
-        nxt = reply.get("next_since_id")
-        if type(nxt) is int and nxt > cursor:
-            cursor = nxt
-        if len(page_ids) < _PAGE_LIMIT:
-            break
-
-    if directed_ids:
-        emit_ids = (
-            _filter_unacked_ids(client, agent, sorted(set(directed_ids)))
-            if verify_status
-            else sorted(set(directed_ids))
-        )
-        if emit_ids:
-            line = format_worklist_line(agent, emit_ids, delivery="directed")
-            append_log_line(log_path, line, max_bytes=max_log_bytes)
-            written.append(line)
-        if cursor > state.directed_since_id:
-            state.directed_since_id = cursor
-            state_changed = True
-
-    # 2. Optional urgent broadcast inboxes (read_broadcast_wake_ids — zero text)
-    for b_inbox in broadcast_inboxes:
-        b_cursor = state.broadcast_since_ids.get(b_inbox, 0)
-        b_ids: list[int] = []
+    try:
+        directed_ids: list[int] = []
+        cursor = state.directed_since_id
         for _ in range(_MAX_PAGES):
-            reply = client.read_broadcast_wake_ids(
-                b_inbox, since_id=b_cursor, limit=_PAGE_LIMIT
+            if _stopped():
+                break
+            reply = client.read_inbox_ids(
+                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=cycle_deadline
             )
             if not isinstance(reply, dict) or reply.get("ok") is not True:
-                raise ValueError(
-                    f"read_broadcast_wake_ids failed for {b_inbox!r}: {reply.get('error')!r}"
-                )
-            if reply.get("agent") != b_inbox:
-                raise ValueError("read_broadcast_wake_ids answered for a different inbox")
+                raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
+            if reply.get("agent") != agent:
+                raise ValueError("read_inbox_ids answered for a different inbox")
             page_ids = reply.get("ids")
             if not isinstance(page_ids, list) or not all(
                 type(i) is int and i > 0 for i in page_ids
             ):
-                raise ValueError("read_broadcast_wake_ids returned malformed ids")
-            b_ids.extend(page_ids)
+                raise ValueError("read_inbox_ids returned malformed ids")
+            directed_ids.extend(page_ids)
+            prev_cursor = cursor
             nxt = reply.get("next_since_id")
-            if type(nxt) is int and nxt > b_cursor:
-                b_cursor = nxt
-            if len(page_ids) < _PAGE_LIMIT:
+            if type(nxt) is int and nxt > cursor:
+                cursor = nxt
+            if len(page_ids) < _PAGE_LIMIT or cursor == prev_cursor:
                 break
-        if b_ids:
-            clock = client.server_clock()
-            line = format_worklist_line(
-                b_inbox,
-                sorted(set(b_ids)),
-                delivery="broadcast",
-                judged_clock=clock,
-                include_judged_clock=True,
+
+        if directed_ids and not _stopped():
+            emit_ids = (
+                _filter_unacked_ids(
+                    client,
+                    agent,
+                    sorted(set(directed_ids)),
+                    deadline=cycle_deadline,
+                    stop_check=stop_check,
+                )
+                if verify_status
+                else sorted(set(directed_ids))
             )
-            append_log_line(log_path, line, max_bytes=max_log_bytes)
-            written.append(line)
-        if b_cursor > state.broadcast_since_ids.get(b_inbox, 0):
-            state.broadcast_since_ids[b_inbox] = b_cursor
+            if emit_ids:
+                pending_lines.append(
+                    format_worklist_line(agent, emit_ids, delivery="directed")
+                )
+        if not _stopped() and cursor > new_directed_cursor:
+            new_directed_cursor = cursor
+    except Exception as exc:  # noqa: BLE001 -- isolate directed error from broadcasts
+        errors.append((agent, exc))
+
+    # 2. Optional urgent broadcast inboxes (read_broadcast_wake_ids — zero text, zero ping)
+    for b_inbox in broadcast_inboxes:
+        if _stopped():
+            break
+        try:
+            b_cursor = state.broadcast_since_ids.get(b_inbox, 0)
+            b_ids: list[int] = []
+            for _ in range(_MAX_PAGES):
+                if _stopped():
+                    break
+                reply = client.read_broadcast_wake_ids(
+                    b_inbox,
+                    since_id=b_cursor,
+                    limit=_PAGE_LIMIT,
+                    deadline=cycle_deadline,
+                )
+                if not isinstance(reply, dict) or reply.get("ok") is not True:
+                    raise ValueError(
+                        f"read_broadcast_wake_ids failed for {b_inbox!r}: "
+                        f"{reply.get('error')!r}"
+                    )
+                if reply.get("agent") != b_inbox:
+                    raise ValueError(
+                        "read_broadcast_wake_ids answered for a different inbox"
+                    )
+                page_ids = reply.get("ids")
+                if not isinstance(page_ids, list) or not all(
+                    type(i) is int and i > 0 for i in page_ids
+                ):
+                    raise ValueError("read_broadcast_wake_ids returned malformed ids")
+                b_ids.extend(page_ids)
+                prev_b_cursor = b_cursor
+                nxt = reply.get("next_since_id")
+                if type(nxt) is int and nxt > b_cursor:
+                    b_cursor = nxt
+                scanned = reply.get("scanned")
+                head_id = reply.get("head_id")
+                if type(scanned) is int:
+                    if (
+                        scanned < _PAGE_LIMIT
+                        or (type(head_id) is int and b_cursor >= head_id)
+                        or b_cursor == prev_b_cursor
+                    ):
+                        break
+                elif len(page_ids) < _PAGE_LIMIT or b_cursor == prev_b_cursor:
+                    break
+
+            if b_ids and not _stopped():
+                # read_broadcast_wake_ids already evaluated wake eligibility and stop
+                # freshness against the server clock; judged_clock=None tells exit_wake
+                # not to re-age this row and avoids an authenticated ping (presence write).
+                pending_lines.append(
+                    format_worklist_line(
+                        b_inbox,
+                        sorted(set(b_ids)),
+                        delivery="broadcast",
+                        judged_clock=None,
+                        include_judged_clock=True,
+                    )
+                )
+            if not _stopped() and b_cursor > state.broadcast_since_ids.get(b_inbox, 0):
+                new_broadcast_cursors[b_inbox] = b_cursor
+        except Exception as exc:  # noqa: BLE001 -- isolate per-inbox broadcast error
+            errors.append((b_inbox, exc))
+
+    # Emit the entire cycle's worklist lines in a single write (at most one rotation).
+    if pending_lines:
+        append_log_lines(log_path, pending_lines, max_bytes=max_log_bytes)
+
+    state_changed = False
+    if new_directed_cursor > state.directed_since_id:
+        state.directed_since_id = new_directed_cursor
+        state_changed = True
+    for b_inbox, cur_val in new_broadcast_cursors.items():
+        if cur_val > state.broadcast_since_ids.get(b_inbox, 0):
+            state.broadcast_since_ids[b_inbox] = cur_val
             state_changed = True
 
-    if state_changed and state_path is not None:
-        state.save(state_path)
-    return written
+    if state_changed:
+        state.dirty = True
+
+    if state.dirty and state_path is not None:
+        if state.save(state_path):
+            state.dirty = False
+        else:
+            errors.append(("state", OSError(f"failed to save poller state {state_path}")))
+
+    if errors:
+        if len(errors) == 1:
+            raise errors[0][1]
+        summary = "; ".join(f"{name}: {type(e).__name__}" for name, e in errors)
+        raise RuntimeError(f"poll_once encountered {len(errors)} errors ({summary})")
+
+    return pending_lines
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -541,7 +699,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--seat",
         dest="agent",
         required=True,
-        help="Agent/seat inbox name to poll (lowercase letters, digits, hyphens).",
+        help="Agent/seat inbox name to poll (canonical bus seat name).",
     )
     ap.add_argument(
         "--bus-dir",
@@ -610,7 +768,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--once",
         action="store_true",
-        help="Run a single poll cycle and exit.",
+        help="Run a single poll cycle and exit (does not write a daemon liveness lock).",
     )
     ap.add_argument(
         "--max-polls",
@@ -628,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_USAGE
 
-    if not _AGENT_RE.fullmatch(args.agent):
+    if not _valid_agent_name(args.agent):
         print(f"[buspoller] invalid agent name: {args.agent!r}", file=sys.stderr)
         return EXIT_USAGE
     if args.interval < 0 or args.timeout <= 0:
@@ -655,11 +813,14 @@ def main(argv: list[str] | None = None) -> int:
             broadcast_list.append(default_machine)
     broadcast_inboxes = tuple(dict.fromkeys(b.strip() for b in broadcast_list if b.strip()))
 
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     instance_lock_path = str(lock_path) + ".instance"
     acquired, instance_fd = exit_wake.acquire_instance_lock(instance_lock_path)
-    if not acquired:
+    if not acquired or instance_fd is None:
+        if instance_fd is not None:
+            exit_wake.release_instance_lock(instance_fd)
         print(
-            f"[buspoller] another poller already holds {instance_lock_path}",
+            f"[buspoller] failed to acquire instance lock {instance_lock_path}",
             file=sys.stderr,
         )
         return EXIT_ALREADY_RUNNING
@@ -683,18 +844,27 @@ def main(argv: list[str] | None = None) -> int:
         bearer_token=token,
     )
     state = PollerState.load(state_path)
-    write_watcher_lock(lock_path, args.agent)
-    # Ensure the log file exists immediately so a newly armed exit-wake waiter sees it.
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    if not log_path.exists():
-        log_path.touch()
 
     consecutive_failures = 0
     polls = 0
     rc = EXIT_OK
     try:
+        # Only daemon runs advertise a watcher liveness lock; --once must not leave behind
+        # a dead buswatch-<agent>.lock or clobber a separate daemon's lock.
+        if not args.once:
+            if not write_watcher_lock(lock_path, args.agent):
+                print(
+                    f"[buspoller] failed to write watcher liveness lock {lock_path}",
+                    file=sys.stderr,
+                )
+                return EXIT_POLL_ERROR
+        # Ensure the log file exists immediately so a newly armed exit-wake waiter sees it.
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if not log_path.exists():
+            log_path.touch()
+
         while not stop_requested:
-            if args.owner_pid is not None and not exit_wake._pid_alive(args.owner_pid):
+            if args.owner_pid is not None and not _owner_alive(args.owner_pid):
                 rc = EXIT_OWNER_GONE
                 break
             polls += 1
@@ -708,6 +878,8 @@ def main(argv: list[str] | None = None) -> int:
                     broadcast_inboxes=broadcast_inboxes,
                     verify_status=args.verify_status,
                     max_log_bytes=args.max_log_bytes,
+                    timeout_s=args.timeout,
+                    stop_check=lambda: stop_requested,
                 )
                 consecutive_failures = 0
             except Exception as exc:  # noqa: BLE001 -- poll loop reports and retries
@@ -728,20 +900,26 @@ def main(argv: list[str] | None = None) -> int:
                         or consecutive_failures % args.fail_threshold == 0
                     )
                 ):
-                    append_log_line(
-                        log_path,
-                        format_status_line(
-                            "POLL FAILING",
-                            f"agent={args.agent} error={err_name} streak={consecutive_failures}",
-                        ),
-                        max_bytes=args.max_log_bytes,
-                    )
+                    try:
+                        append_log_line(
+                            log_path,
+                            format_status_line(
+                                "POLL FAILING",
+                                f"agent={args.agent} error={err_name} streak={consecutive_failures}",
+                            ),
+                            max_bytes=args.max_log_bytes,
+                        )
+                    except OSError as log_exc:
+                        print(
+                            f"[buspoller] failed to write POLL FAILING line: {log_exc}",
+                            file=sys.stderr,
+                        )
             if args.once or (args.max_polls is not None and polls >= args.max_polls):
                 break
             # Sleep in short slices so SIGINT/SIGTERM and --owner-pid exits respond promptly.
             wake_at = time.monotonic() + args.interval
             while not stop_requested and time.monotonic() < wake_at:
-                if args.owner_pid is not None and not exit_wake._pid_alive(args.owner_pid):
+                if args.owner_pid is not None and not _owner_alive(args.owner_pid):
                     rc = EXIT_OWNER_GONE
                     stop_requested = True
                     break

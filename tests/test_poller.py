@@ -57,15 +57,21 @@ class _LiveBusServer:
         self._server = uvicorn.Server(cfg)
         self._thread = threading.Thread(target=self._server.run, daemon=True)
         self._thread.start()
-        _wait_for_port(self.port)
+        try:
+            _wait_for_port(self.port)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        if self._server is not None:
-            self._server.should_exit = True
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-        self.instance.close()
+        try:
+            if self._server is not None:
+                self._server.should_exit = True
+            if self._thread is not None:
+                self._thread.join(timeout=5.0)
+        finally:
+            self.instance.close()
 
 
 def test_poller_client_refuses_non_localhost_and_body_tools() -> None:
@@ -134,17 +140,30 @@ def test_load_bearer_token_fails_closed(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.delenv("AGENT_BUS_TOKEN_FILE", raising=False)
     assert poller.load_bearer_token(None) is None
 
-    missing = tmp_path / "missing.token"
+    priv = tmp_path / "priv"
+    auth_admin._ensure_private_directory(priv)
+
+    missing = priv / "missing.token"
     with pytest.raises(FileNotFoundError):
         poller.load_bearer_token(missing)
 
-    empty = tmp_path / "empty.token"
-    empty.write_text("   \n", encoding="utf-8")
+    empty = priv / "empty.token"
+    auth_admin._write_private_file(empty, "   \n")
     with pytest.raises(ValueError, match="empty"):
         poller.load_bearer_token(empty)
 
-    good = tmp_path / "bus.token"
-    good.write_text("agentbus_test1.abcdefghijklmnopqrstuvwxyz1234\n", encoding="utf-8")
+    oversized = priv / "huge.token"
+    auth_admin._write_private_file(oversized, "x" * 10000)
+    with pytest.raises(ValueError, match="token_size_invalid"):
+        poller.load_bearer_token(oversized)
+
+    subdir = priv / "adir"
+    auth_admin._ensure_private_directory(subdir)
+    with pytest.raises(PermissionError):
+        poller.load_bearer_token(subdir)
+
+    good = priv / "bus.token"
+    auth_admin._write_private_file(good, "agentbus_test1.abcdefghijklmnopqrstuvwxyz1234\n")
     assert poller.load_bearer_token(good) == "agentbus_test1.abcdefghijklmnopqrstuvwxyz1234"
 
 
@@ -371,3 +390,212 @@ def test_poller_cli_emits_poll_failing_after_threshold(
     log_text = (bus_dir / "buswatch-agent-down-tethered.log").read_text(encoding="utf-8")
     assert "POLL FAILING:" in log_text
     assert "ConnectionRefusedError" in log_text
+
+
+def test_broadcast_pagination_scans_past_200_routine_rows(tmp_path: Path) -> None:
+    """Broadcast pagination must follow `scanned` / `head_id`, not `len(page_ids)`."""
+
+    class _PagedClient(poller.IdOnlyBusClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8765/mcp")
+            self.calls: list[int] = []
+
+        def read_inbox_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            return {"ok": True, "agent": agent, "ids": [], "next_since_id": max(since_id, 0)}
+
+        def read_broadcast_wake_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            self.calls.append(since_id)
+            if since_id == 0:
+                # Page 1: 200 routine broadcasts scanned, 0 wake IDs matched, head_id=205.
+                return {
+                    "ok": True,
+                    "agent": agent,
+                    "ids": [],
+                    "ts": {},
+                    "next_since_id": 200,
+                    "scanned": 200,
+                    "head_id": 205,
+                }
+            # Page 2: 5 rows scanned, urgent broadcast 205 matched.
+            return {
+                "ok": True,
+                "agent": agent,
+                "ids": [205],
+                "ts": {"205": time.time()},
+                "next_since_id": 205,
+                "scanned": 5,
+                "head_id": 205,
+            }
+
+    client = _PagedClient()
+    state = poller.PollerState()
+    log_path = tmp_path / "bcast.log"
+    state_path = tmp_path / "bcast.state.json"
+
+    lines = poller.poll_once(
+        client=client,
+        agent="agent-a",
+        state=state,
+        log_path=log_path,
+        state_path=state_path,
+        broadcast_inboxes=("fleet-primary",),
+    )
+    assert client.calls == [0, 200]
+    assert len(lines) == 1
+    assert exit_wake.broadcast_ids(lines[0]) == [205]
+    assert exit_wake.broadcast_judged_clock(lines[0]) is None
+    assert state.broadcast_since_ids["fleet-primary"] == 205
+
+
+def test_broadcast_inbox_error_does_not_block_later_inboxes(tmp_path: Path) -> None:
+    class _PartialFailClient(poller.IdOnlyBusClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8765/mcp")
+
+        def read_inbox_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            return {"ok": True, "agent": agent, "ids": [], "next_since_id": max(since_id, 0)}
+
+        def read_broadcast_wake_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            if agent == "bad-inbox":
+                return {"ok": False, "error": "agent must be a broadcast inbox"}
+            return {
+                "ok": True,
+                "agent": agent,
+                "ids": [77],
+                "ts": {"77": time.time()},
+                "next_since_id": 77,
+                "scanned": 1,
+                "head_id": 77,
+            }
+
+    state = poller.PollerState()
+    log_path = tmp_path / "partial.log"
+    state_path = tmp_path / "partial.state.json"
+
+    with pytest.raises(ValueError, match="bad-inbox"):
+        poller.poll_once(
+            client=_PartialFailClient(),
+            agent="agent-a",
+            state=state,
+            log_path=log_path,
+            state_path=state_path,
+            broadcast_inboxes=("bad-inbox", "fleet-primary"),
+        )
+    # Second broadcast inbox still delivered and persisted its cursor despite first failing.
+    assert '"message_ids":[77]' in log_path.read_text(encoding="utf-8")
+    assert poller.PollerState.load(state_path).broadcast_since_ids == {"fleet-primary": 77}
+
+
+def test_cycle_writes_batched_with_single_rotation(tmp_path: Path) -> None:
+    class _DualClient(poller.IdOnlyBusClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8765/mcp")
+
+        def read_inbox_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            return {"ok": True, "agent": agent, "ids": [10], "next_since_id": 10}
+
+        def read_broadcast_wake_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "agent": agent,
+                "ids": [20],
+                "ts": {"20": time.time()},
+                "next_since_id": 20,
+                "scanned": 1,
+                "head_id": 20,
+            }
+
+    log_path = tmp_path / "batch.log"
+    log_path.write_text("old-line\n", encoding="utf-8")
+    state = poller.PollerState()
+    lines = poller.poll_once(
+        client=_DualClient(),
+        agent="agent-a",
+        state=state,
+        log_path=log_path,
+        broadcast_inboxes=("fleet-primary",),
+        max_log_bytes=1,
+    )
+    assert len(lines) == 2
+    # Both lines from the cycle must remain in the active log after the single rotation.
+    active = log_path.read_text(encoding="utf-8")
+    assert '"message_ids":[10]' in active
+    assert '"message_ids":[20]' in active
+    assert (tmp_path / "batch.log.1").read_text(encoding="utf-8") == "old-line\n"
+
+
+def test_state_save_failure_retries_on_next_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _OneMsgClient(poller.IdOnlyBusClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8765/mcp")
+            self.sent = False
+
+        def read_inbox_ids(
+            self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+        ) -> dict[str, Any]:
+            if not self.sent:
+                self.sent = True
+                return {"ok": True, "agent": agent, "ids": [5], "next_since_id": 5}
+            return {"ok": True, "agent": agent, "ids": [], "next_since_id": since_id}
+
+    client = _OneMsgClient()
+    state = poller.PollerState()
+    log_path = tmp_path / "retry.log"
+    state_path = tmp_path / "retry.state.json"
+
+    # First poll: state.save fails -> poll_once raises and marks state dirty.
+    monkeypatch.setattr(poller.PollerState, "save", lambda self, p: False)
+    with pytest.raises(OSError, match="failed to save"):
+        poller.poll_once(
+            client=client,
+            agent="agent-a",
+            state=state,
+            log_path=log_path,
+            state_path=state_path,
+        )
+    assert state.dirty is True
+    assert not state_path.exists()
+
+    # Next poll: save works again and persists cursor even though 0 new IDs arrived.
+    monkeypatch.undo()
+    poller.poll_once(
+        client=client,
+        agent="agent-a",
+        state=state,
+        log_path=log_path,
+        state_path=state_path,
+    )
+    assert state.dirty is False
+    assert poller.PollerState.load(state_path).directed_since_id == 5
+
+
+def test_once_mode_skips_watcher_lock_and_accepts_canonical_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **_kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    for valid_name in ("a", "agent_worker", "worker.1"):
+        bus_dir = tmp_path / f"run-{valid_name}"
+        rc = poller.main(["--agent", valid_name, "--bus-dir", str(bus_dir), "--once"])
+        assert rc == poller.EXIT_OK
+        assert not (bus_dir / f"buswatch-{valid_name}.lock").exists()
+
+    assert poller.main(["--agent", "bad..name", "--bus-dir", str(tmp_path), "--once"]) == poller.EXIT_USAGE
+    assert "ping" not in poller.ALLOWED_POLLER_TOOLS

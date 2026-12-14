@@ -7,46 +7,69 @@ LLM turns and without ever exposing untrusted message text to the wake pipeline*
 ## How It Works
 
 1. `agent-bus-poller` polls the local `agent-bus-mcp` server over Streamable HTTP using
-   only ID-only MCP tools (`read_inbox_ids`, `read_inbox_status`,
-   `read_broadcast_wake_ids`, and `ping`).
-2. Whenever new un-acked IDs arrive, it appends a newline-delimited `worklist:` JSON line
-   to `<bus-dir>/buswatch-<agent>-tethered.log` (rotating to `.1` at `--max-log-bytes`).
-3. It atomically writes `<bus-dir>/buswatch-<agent>.lock` so `agent-bus-exit-wake --seat`
-   can verify the poller is alive.
+   only ID-only MCP tools (`read_inbox_ids`, `read_inbox_status`, and
+   `read_broadcast_wake_ids`). It never calls `read_inbox`, `get_message`, or `ping`
+   (so polling under a seat key never mutates `presence.last_seen`).
+2. Whenever new un-acked IDs arrive, it appends newline-delimited `worklist:` JSON lines
+   to `<bus-dir>/buswatch-<agent>-tethered.log` in a single cycle write (rotating to `.1`
+   at most once per cycle when the log reaches `--max-log-bytes`).
+3. In daemon mode, it atomically writes `<bus-dir>/buswatch-<agent>.lock` so
+   `agent-bus-exit-wake --seat` can verify the poller is alive.
 4. `agent-bus-exit-wake` tails that log with an OS-locked cursor and exits `0` when new
    IDs land, waking the agent to call `read_inbox` directly.
 
 ## Quickstart
 
-Start the bus, start the poller for `agent-a`, and arm the exit-to-wake waiter:
+Start the bus, start the poller for `agent-a`, drain any existing unread mail on first
+startup, and arm the exit-to-wake waiter:
 
 ```bash
 # Terminal 1: start the local bus
 agent-bus-mcp
 
-# Terminal 2: start the ID-only poller for agent-a (with urgent broadcast support)
+# Terminal 2: start the ID-only poller daemon for agent-a (with urgent broadcast support)
 agent-bus-poller --agent agent-a --include-broadcast --interval 5
 
 # Terminal 3 (or agent background command): block until new mail arrives
+# Note: on its very first run (no cursor file yet), agent-bus-exit-wake seeks to EOF,
+# so your agent should call read_inbox(unread_only=True) once at session start before
+# arming the waiter.
 agent-bus-exit-wake --seat agent-a
 ```
 
-Single-shot mode (useful for cron/systemd timers or smoke checks):
+Single-shot mode (useful for smoke checks or cron/systemd timers):
 
 ```bash
 agent-bus-poller --agent agent-a --once
 ```
 
+`--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
+so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`
+runs with `agent-bus-exit-wake`, point the waiter directly at the log file with
+`agent-bus-exit-wake --log <bus-dir>/buswatch-agent-a-tethered.log` instead of `--seat`.
+
 ## Keyed (`enforce`) Bus
 
-Mint a service or bus key with `agent-bus-admin` and pass the token file via
-`--token-file` (or `AGENT_BUS_TOKEN_FILE`):
+Mint a seat key (`bus.token`) or service key (`service.token`) with `agent-bus-admin` and
+pass the token file via `--token-file` (or `AGENT_BUS_TOKEN_FILE`):
 
 ```bash
+# Seat key (minted with `agent-bus-admin mint --seat agent-a ...` -> bus.token)
 agent-bus-poller --agent agent-a \
   --bus-url http://127.0.0.1:8765/mcp \
-  --token-file /path/to/minted-dir/bus.token
+  --token-file /path/to/minted-seat-dir/bus.token
+
+# Service key (minted with `agent-bus-admin mint-service ...` -> service.token)
+agent-bus-poller --agent agent-a \
+  --bus-url http://127.0.0.1:8765/mcp \
+  --token-file /path/to/minted-service-dir/service.token
 ```
 
-The poller fails closed if `--token-file` or `AGENT_BUS_TOKEN_FILE` points to a symlink,
-missing file, or empty file, and never writes token material to logs or stderr.
+The poller validates the token file using `agent-bus-mcp`'s fail-closed credential loader
+(rejecting symlinks/reparse points, non-regular files, oversized files, and group/other
+readable permissions or ACLs) and never writes token material to logs or stderr.
+
+> **Note on `agent-bus-exit-wake` under `enforce` mode:** `agent-bus-exit-wake` currently
+> makes unauthenticated local bus calls for its optional ack-check and exit summary. Under
+> `enforce` mode, pass `--no-exit-summary`; the ack-check fails open and wakes your agent
+> normally so the agent's authenticated MCP client reads the inbox.
