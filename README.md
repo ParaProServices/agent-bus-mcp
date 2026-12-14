@@ -101,9 +101,14 @@ Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin`).
 single quotes keep `${BUS_BEARER_TOKEN}` literal, so the token is never in process argv or
 in the stored config. `--scope project` writes the server to `.mcp.json`, where Claude Code
 documents `${VAR}` expansion in `headers`; it reads the variable from the environment it
-was started in. The file holds only the reference, never the token:
+was started in. The file holds only the reference, never the token. If you ran the unkeyed
+command above first, remove that entry: it is in local scope (the default), local scope
+outranks project scope, and Claude Code uses the whole entry from the highest-precedence
+scope without merging fields, so the keyed entry would be ignored and every call would get
+401:
 
 ```bash
+claude mcp remove agent-bus --scope local   # only if you added the unkeyed entry
 export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
 claude mcp add --scope project --transport http agent-bus http://127.0.0.1:8765/mcp \
   --header 'Authorization: Bearer ${BUS_BEARER_TOKEN}'
@@ -152,7 +157,7 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 
 | Tool | Purpose |
 | --- | --- |
-| `whoami` | Return the caller's authenticated principal, scope, roles, and auth mode (or unauthenticated status). |
+| `whoami` | Return the caller's `principal`, `seat`, `scope`, `role` (the key's client class), `key_id` and `auth_mode`; an unauthenticated caller gets `unauthenticated` and the `auth_mode`. |
 | `ping` | Health check, server clock (`ts`), and agent presence heartbeat (optionally sets `status="blocked-on-operator"`). |
 | `send_message` | Deliver a message to a seat, broadcast inbox, or allowlisted `channel:<name>`, with optional `thread`, `idempotency_key`, and `notify_on_complete`. Refuses credential shapes before write. |
 | `read_inbox` | Read messages addressed to an agent (supports `unread_only`, `headers_only`, `thread`, `since_id`, `peek`, and byte-budget pagination). |
@@ -178,7 +183,7 @@ alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
 
 | Tool | Purpose |
 | --- | --- |
-| `whoami` | Return the caller's facade principal identity and allowed channels/recipients. |
+| `whoami` | Same handler as the core tool: returns the facade key's `principal`, `seat`, `scope`, `role`, `key_id` and `auth_mode`. It does not list allowed channels or recipients. |
 | `list_agents` | Return a coarse list of allowlisted recipient agents (without internal presence telemetry). |
 | `publish` | Publish a message to an allowlisted `channel` (max 16 KiB, credential-checked). |
 | `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`, which is measured on the whole JSON response, metadata included, not on the body alone. A message that does not fit after earlier items on the page is left for the next page (`has_more=true`). Only when a single message's response is over the budget on its own does `poll` return it with an empty body, `body_truncated=true` and `body_chars`, and still advance the cursor, so a body somewhat under the budget can still produce this stub; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` in the server's environment, restarting the server (it reads the value once at startup; changing the client's environment has no effect), and replaying the prior cursor). |
