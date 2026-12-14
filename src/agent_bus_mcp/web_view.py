@@ -8,10 +8,12 @@ would attach, plus recent message *headers*. It never shows message bodies or
 
 How it stays read-only and local:
 
-- The database is opened with a ``file:...?mode=ro`` URI plus ``PRAGMA query_only``.
-  A WAL database whose ``-wal``/``-shm`` sidecars are absent is refused, because a
-  read-only SQLite connection would create them with inherited permissions — the window
-  :meth:`AuthenticatedBusInstance._precreate_private_db_files` exists to close.
+- The database is opened with a ``file:...?mode=ro`` URI plus ``PRAGMA query_only``,
+  after its header is checked to be SQLite's. On Windows a WAL database whose
+  ``-wal``/``-shm`` sidecars are absent is refused, because a read-only SQLite connection
+  would create them with the folder's inherited ACL — the window
+  :meth:`AuthenticatedBusInstance._precreate_private_db_files` exists to close. On POSIX,
+  SQLite creates them with the database file's own mode, so no refusal is needed.
 - The bind host must resolve to loopback only (the server's own
   :func:`agent_bus_mcp.server._is_loopback_bind_host`); there is no override.
 - Every request passes the server's undeclared-tunnel tripwire (loopback peer, one
@@ -146,7 +148,8 @@ def open_readonly(db_path: Path | str) -> sqlite3.Connection:
     # ``os.name == "nt"`` anchor) so its sidecars persist while it runs. On POSIX, SQLite
     # creates the sidecars with the database file's own mode, and SQLite deletes them on
     # every last close, so this refusal would fire whenever the server is idle.
-    if os.name == "nt" and _is_wal_database(path) and not (have_wal and have_shm):
+    is_wal = _is_wal_database(path)  # every platform: also refuses a non-SQLite file
+    if os.name == "nt" and is_wal and not (have_wal and have_shm):
         raise WebViewError(
             "the bus database is in WAL mode but its -wal/-shm files are absent, so a "
             "read-only open would create them with inherited permissions; start "
@@ -382,7 +385,7 @@ def render_page(
             f"<td><code>{esc(m['to_agent'], _NAME_MAX_CHARS)}</code></td>"
             f"<td>{esc(m['thread'], _NAME_MAX_CHARS)}</td>"
             f"<td>{esc(m['subject'], _SUBJECT_MAX_CHARS)}</td>"
-            f"<td>{html.escape(flags.strip()) or 'unread'}</td>"
+            f"<td>{html.escape(flags.strip()) or 'unacked'}</td>"
             f"<td>{esc(m['client_class'], 20)}</td>"
             f"<td class=n>{int(m['body_chars'] or 0)}</td></tr>"
         )
@@ -459,6 +462,18 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def _send_unavailable(self, refresh_seconds: int) -> None:
+        # Fixed text only: the reason goes to the terminal, never to the page.
+        self._send(
+            503,
+            "<!DOCTYPE html><html><head><meta charset=utf-8>"
+            f'<meta http-equiv="refresh" content="{int(refresh_seconds)}">'
+            "<title>agent-bus-web</title></head><body>"
+            "<p>bus database unavailable; see the agent-bus-web terminal</p>"
+            "</body></html>\n",
+            "text/html; charset=utf-8",
+        )
+
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         self.close_connection = True
         self._send(code, f"{code}\n")
@@ -489,11 +504,11 @@ class _Handler(BaseHTTPRequestHandler):
                 conn.close()
         except WebViewError as exc:
             sys.stderr.write(f"agent-bus-web: {exc}\n")
-            self._send(503, "bus database unavailable; see the agent-bus-web terminal\n")
+            self._send_unavailable(srv.refresh_seconds)
             return
         except sqlite3.Error as exc:
             sys.stderr.write(f"agent-bus-web: database read failed ({type(exc).__name__})\n")
-            self._send(503, "bus database unavailable; see the agent-bus-web terminal\n")
+            self._send_unavailable(srv.refresh_seconds)
             return
         self._send(
             200,

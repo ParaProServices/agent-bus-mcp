@@ -162,17 +162,41 @@ def test_posix_idle_wal_database_opens_and_sidecars_take_the_database_mode(tmp_p
     inst.close()
     db = tmp_path / "bus.db"
     os.chmod(db, 0o600)
+    assert not (tmp_path / "bus.db-wal").exists()  # idle: SQLite removed them on last close
     conn = web_view.open_readonly(db)
     try:
         assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] > 0
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("CREATE TABLE web_view_write_probe(x)")
+        # Checked while the read-only connection is open, so the files must exist here.
+        for name in ("bus.db-wal", "bus.db-shm"):
+            side = tmp_path / name
+            assert side.exists(), name
+            assert stat.S_IMODE(side.stat().st_mode) == 0o600, name
     finally:
         conn.close()
-    for name in ("bus.db-wal", "bus.db-shm"):
-        side = tmp_path / name
-        if side.exists():
-            assert stat.S_IMODE(side.stat().st_mode) == 0o600, name
+
+
+def test_non_sqlite_file_is_refused_on_every_platform(tmp_path):
+    junk = tmp_path / "bus.db"
+    junk.write_bytes(b"this is not a database" * 10)
+    with pytest.raises(web_view.WebViewError, match="not a SQLite database"):
+        web_view.open_readonly(junk)
+
+
+def test_unavailable_page_is_503_html_that_refreshes_and_hides_the_reason(tmp_path):
+    junk = tmp_path / "bus.db"
+    junk.write_bytes(b"this is not a database" * 10)
+    srv = _Served(junk)
+    try:
+        status, headers, body = srv.request("GET", f"/{srv.token}/")
+    finally:
+        srv.close()
+    assert status == 503
+    assert headers["Content-Type"].startswith("text/html")
+    assert '<meta http-equiv="refresh"' in body
+    assert "not a SQLite database" not in body
+    assert str(junk) not in body
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "8.8.8.8", "example.invalid", ""])
