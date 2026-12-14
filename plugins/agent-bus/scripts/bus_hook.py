@@ -286,7 +286,8 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
             raise BusReplyError("the reply ended before its Content-Length, or is over 1 MiB")
         try:
             return _rpc_result(body, ctype, payload["id"])
-        except (UnicodeError, ValueError) as exc:
+        # RecursionError: json gives up on nesting past the interpreter's limit.
+        except (UnicodeError, ValueError, RecursionError) as exc:
             if isinstance(exc, BusReplyError):
                 raise
             raise BusReplyError("the reply is not valid JSON") from None
@@ -326,7 +327,7 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
             raise BusReplyError("the tool result is not an object")
         try:
             out = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise BusReplyError("the tool result is not an object") from None
     if not isinstance(out, dict):
         raise BusReplyError("the tool result is not an object")
