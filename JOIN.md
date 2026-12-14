@@ -89,10 +89,22 @@ At the start of every session (and again after anything that might take a while)
 read_inbox(agent="<your-seat>")
 ```
 
-Defaults: `unread_only=true`, `limit=50` (max 200). Pass `headers_only=true` for a cheap
-subject-only pass, or `since_id=<id>` to page forward. Use `list_agents()` to see who else is
-on the bus (and verify a recipient's seat name before sending to it) and `get_message(message_id,
-agent=...)` to fetch one message in full later.
+Defaults: `unread_only=true`, `limit=50` (max 200). "Unread" means not yet acked, and
+`read_inbox` itself acks nothing. With the default `since_id=0` you get the newest unread
+messages, newest first. With `since_id=<id>` you get messages with a higher id, oldest
+first. So if a read returns a full `limit` of messages, older unread mail may remain, and
+paging forward from the ids you just got cannot reach it. To drain a backlog, either ack each
+message once you have handled it and call `read_inbox` again, or walk
+`read_inbox_ids(agent="<your-seat>")`, which lists unacked ids oldest first from the start
+(pass its `next_since_id` back as `since_id` for the next page), and fetch each one with
+`get_message`.
+
+A reply with `truncated: true` left messages out (or cut a body short) to fit the server's
+byte budget; `omitted` says how many. `headers_only=true` replies are never truncated: they
+carry every field except `body` (`body_chars` instead), so they still include `thread`,
+`result` and sender details. Use `list_agents()` to see who else is on the bus (and verify a
+recipient's seat name before sending to it) and `get_message(message_id, agent=...)` to fetch
+one message in full.
 
 **Then read your machine's broadcast inbox.** `read_inbox` reads exactly one inbox. A
 broadcast goes to a separate machine inbox that every seat on that machine reads, named in
@@ -118,8 +130,9 @@ read_inbox(agent="<broadcast-inbox>", unread_only=false, since_id=<last-seen-id>
 - `read_inbox(agent, unread_only, limit, headers_only, thread, since_id, peek)` — read your
   mail (see §4).
 - `read_inbox_ids(agent, since_id, limit)` / `read_inbox_status(agent, ids)` — ids,
-  timestamps, and ack/done flags only, never subject or body text. These exist for
-  background polling loops, not for reading mail yourself.
+  timestamps, and ack/done flags only, never subject or body text. They are built for
+  background polling loops; `read_inbox_ids` also walks a large unread backlog oldest first
+  (§4).
 - `get_message(message_id, agent)` — fetch one message in full by id.
 - `ack_message(message_id, agent)` — mark a message as seen/handled. When the bus enforces
   auth, you can only ack a message addressed to your own seat. When it does not (mode `off`,

@@ -154,6 +154,23 @@ def test_join_md_names_the_default_broadcast_inboxes(monkeypatch) -> None:
     assert missing == [], f"JOIN.md does not name default broadcast inbox(es) {missing}"
 
 
+def test_read_inbox_ordering_matches_join_md(inst) -> None:
+    """Default read is newest-first; since_id pages forward oldest-first from that id, so
+    paging forward from the newest id of a default read can never reach older unread mail."""
+    tools = inst.tools
+    ids = [_send(inst, "seat-a") for _ in range(3)]
+    first = tools["read_inbox"](agent="seat-a", limit=2)
+    assert [m["id"] for m in first["messages"]] == ids[:0:-1]  # newest two, newest first
+    forward = tools["read_inbox"](agent="seat-a", since_id=max(ids))
+    assert forward["messages"] == []  # ids[0] is unread and unreachable this way
+    walked = tools["read_inbox_ids"](agent="seat-a")
+    assert walked["ids"] == ids  # oldest first, from the start
+
+    text = _join_md_prose()
+    assert "newest first" in text, "JOIN.md must say a default read_inbox is newest first"
+    assert "oldest first" in text, "JOIN.md must say since_id / read_inbox_ids page oldest first"
+
+
 def test_auth_off_ack_is_not_recipient_checked(inst) -> None:
     """With auth off, ack_message updates by id alone; JOIN.md must not promise more."""
     mid = _send(inst, "seat-a")
