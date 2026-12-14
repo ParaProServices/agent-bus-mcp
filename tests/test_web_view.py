@@ -95,6 +95,37 @@ def test_readonly_connection_cannot_write(bus):
         assert rw.execute("SELECT COUNT(*) FROM presence WHERE agent='intruder'").fetchone() == (0,)
 
 
+def test_readonly_holds_even_with_query_only_switched_off(bus):
+    """mode=ro is a layer of its own, not only PRAGMA query_only."""
+    bus.tools["ping"](agent="agent-a")
+    conn = web_view.open_readonly(bus.db_path)
+    try:
+        conn.execute("PRAGMA query_only=OFF")
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("INSERT INTO presence(agent,last_seen) VALUES('intruder', 1)")
+    finally:
+        conn.close()
+
+
+def test_snapshot_never_reads_body_or_result_columns(bus):
+    sent = bus.tools["send_message"](
+        from_agent="agent-a", to_agent="agent-b", subject="subj", body=BODY_CANARY
+    )
+    bus.tools["complete_message"](
+        message_id=sent["message_id"], agent="agent-b", result=RESULT_CANARY
+    )
+    conn = web_view.open_readonly(bus.db_path)
+    try:
+        snap = web_view.collect_snapshot(conn)
+    finally:
+        conn.close()
+    assert snap["recent"]
+    for row in snap["recent"]:
+        assert {"body", "result"}.isdisjoint(row)
+        assert BODY_CANARY not in repr(row)
+        assert RESULT_CANARY not in repr(row)
+
+
 def test_missing_database_is_refused_and_not_created(tmp_path):
     missing = tmp_path / "nope.db"
     with pytest.raises(web_view.WebViewError):
