@@ -6,6 +6,8 @@ Codex, Gemini, Cursor, Grok, Kimi, and local models) without cloud lock-in.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
+**An AI agent joining a running bus should read [`JOIN.md`](JOIN.md)** instead of this file.
+
 ## Why `agent-bus-mcp`?
 
 Single-vendor cloud agent platforms lock teams into one model family, bill idle polling
