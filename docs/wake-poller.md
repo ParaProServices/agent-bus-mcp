@@ -137,6 +137,22 @@ skips the check for a live poller lock, which a `--once` poller never writes.
 > `agent-bus-poller --agent agent-a --include-broadcast --once` on a timer paired with
 > `agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp`.
 
+## Failures and exit codes
+
+A failed poll cycle (the bus refused the connection, timed out, or answered with an
+error) is retried on the next cycle.
+
+Exit codes:
+
+- `0`: a clean stop (a signal), or a `--once` or `--max-polls` run whose final cycle
+  succeeded. A failure that a later cycle recovered from does not change it.
+- `1`: a `--once` or `--max-polls` run whose final cycle failed, so a supervisor never
+  reads a bus that is down as healthy; also a daemon that could not write its watcher
+  liveness lock at startup.
+- `2`: a usage or configuration error, as described above.
+- `3`: the `--owner-pid` process is no longer alive.
+- `5`: another poller already holds the instance lock (`<lock>.instance`).
+
 ## Keyed (`enforce`) Bus
 
 Mint a seat key (`bus.token`) or service key (`service.token`) with `agent-bus-admin` and

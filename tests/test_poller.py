@@ -452,7 +452,8 @@ def test_poller_cli_emits_poll_failing_after_threshold(
             "2",
         ]
     )
-    assert rc == poller.EXIT_OK
+    # Both cycles failed, so the bounded run reports it (lex-cli-11 S1).
+    assert rc == poller.EXIT_POLL_ERROR
     log_text = (bus_dir / "buswatch-agent-down-tethered.log").read_text(encoding="utf-8")
     assert "POLL FAILING:" in log_text
     assert "ConnectionRefusedError" in log_text
@@ -1192,7 +1193,8 @@ def test_n5_poll_failing_lines_rotate_the_log(
             "30",
         ]
     )
-    assert rc == poller.EXIT_OK
+    # Every cycle timed out, so the bounded run reports it (lex-cli-11 S1).
+    assert rc == poller.EXIT_POLL_ERROR
     log = bus_dir / "buswatch-agent-a-tethered.log"
     assert (bus_dir / "buswatch-agent-a-tethered.log.1").is_file()
     assert log.stat().st_size < 400
@@ -2281,3 +2283,56 @@ def test_review46_exit_code_docstring_matches_what_a_relaunch_can_fix() -> None:
     assert "3: relaunch only from a live owner" in doc
     assert "4: restart the tethered watcher (the poller) first" in doc
     assert "a relaunch alone will exit again" in inspect.getsource(exit_wake._hook_stop)
+
+
+# --------------------------------------------------------------------------------------
+# Round-6 review fold (PR #42)
+
+
+def _scripted_inbox(monkeypatch: pytest.MonkeyPatch, outcomes: list[bool]) -> None:
+    """read_inbox_ids succeeds or raises per cycle, in order; the last outcome repeats."""
+    calls = {"n": 0}
+
+    def _read(self: Any, agent: str, **kw: Any) -> dict[str, Any]:
+        ok = outcomes[min(calls["n"], len(outcomes) - 1)]
+        calls["n"] += 1
+        if not ok:
+            raise ConnectionRefusedError("bus down")
+        return {"ok": True, "agent": agent, "ids": [], "next_since_id": 0}
+
+    monkeypatch.setattr(poller.IdOnlyBusClient, "read_inbox_ids", _read)
+
+
+@pytest.mark.usefixtures("_ctime_or_stub")
+def test_s1_bounded_run_whose_final_cycle_failed_exits_poll_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lex-cli-11 S1: ``--max-polls`` exited 0 even when every cycle failed, so a supervisor
+    read a dead bus as healthy. A bounded run now reports its final cycle: it exits
+    EXIT_POLL_ERROR when that cycle failed, and 0 when it succeeded (a transient failure
+    that recovered is not the bus's current state)."""
+
+    def _run(name: str, outcomes: list[bool]) -> int:
+        _scripted_inbox(monkeypatch, outcomes)
+        return poller.main(
+            [
+                "--agent",
+                "agent-a",
+                "--bus-dir",
+                str(tmp_path / name),
+                "--interval",
+                "0",
+                "--max-polls",
+                "3",
+            ]
+        )
+
+    assert _run("all-failed", [False]) == poller.EXIT_POLL_ERROR
+    assert _run("last-failed", [True, True, False]) == poller.EXIT_POLL_ERROR
+    assert _run("recovered", [False, False, True]) == poller.EXIT_OK
+    assert _run("healthy", [True]) == poller.EXIT_OK
+    _scripted_inbox(monkeypatch, [False])  # --once is unchanged
+    once = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "once"), "--once"]
+    assert poller.main(once) == poller.EXIT_POLL_ERROR
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "`1`: a `--once` or `--max-polls` run whose final cycle failed" in doc

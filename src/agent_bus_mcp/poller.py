@@ -882,7 +882,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max-polls",
         type=int,
         default=None,
-        help="Stop cleanly after this many poll cycles (useful for testing/supervisors).",
+        help=(
+            "Stop after this many poll cycles (useful for testing/supervisors); "
+            "exits 1 if the final cycle failed."
+        ),
     )
     return ap.parse_args(argv)
 
@@ -1082,6 +1085,11 @@ def main(argv: list[str] | None = None) -> int:
                             file=sys.stderr,
                         )
             if args.once or (args.max_polls is not None and polls >= args.max_polls):
+                # A bounded run reports the state it ends in: a supervisor that runs
+                # --max-polls must not read a bus that failed the last cycle as healthy.
+                # A failure that a later cycle recovered from is not reported (S1).
+                if consecutive_failures and rc == EXIT_OK:
+                    rc = EXIT_POLL_ERROR
                 break
             # Sleep in short slices so SIGINT/SIGTERM and --owner-pid exits respond promptly.
             wake_at = time.monotonic() + args.interval
