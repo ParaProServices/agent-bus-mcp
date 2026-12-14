@@ -168,7 +168,11 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 
 Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
 A default facade key exposes the first 6 tools; `ack_items` is omitted from `tools/list`
-and refused unless explicitly granted with `--allow-tool ack_items`:
+and refused unless granted via `--allow-tool`. Because `--allow-tool` defines an explicit
+allowlist that replaces the default facade tool set, include the other tools you want
+alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
+--allow-tool publish --allow-tool poll --allow-tool send_task --allow-tool get_result
+--allow-tool ack_items`):
 
 | Tool | Purpose |
 | --- | --- |
@@ -178,7 +182,7 @@ and refused unless explicitly granted with `--allow-tool ack_items`:
 | `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`. If a JSON-encoded body exceeds the byte budget, `poll` returns an empty body with `body_truncated=true` and still advances the cursor; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` and replaying the prior cursor). |
 | `send_task` | Submit a directed task to an allowlisted internal agent; returns `task_id` and `status="pending"`. |
 | `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
-| `ack_items` | *(Opt-in; requires `--allow-tool ack_items`)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
+| `ack_items` | *(Opt-in; include `ack_items` in the key's explicit `--allow-tool` list alongside any default facade tools you want to keep)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
 
 ## Authentication
 
