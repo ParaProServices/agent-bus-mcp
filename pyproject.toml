@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bus-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fail-closed local SQLite MCP coordination bus for multi-LLM agent fleets"
 readme = "README.md"
 license = "Apache-2.0"
@@ -16,6 +16,11 @@ dependencies = [
     "pydantic>=2.0.0",
     "uvicorn>=0.30.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ParaProServices/agent-bus-mcp"
+Repository = "https://github.com/ParaProServices/agent-bus-mcp"
+Issues = "https://github.com/ParaProServices/agent-bus-mcp/issues"
 
 [project.optional-dependencies]
 dev = [

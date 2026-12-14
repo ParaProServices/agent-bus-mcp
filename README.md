@@ -10,20 +10,23 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 > **PyPI name notice:** This project's distribution name is **`agent-bus-server`**; the
 > command it installs is still `agent-bus-mcp`, and the Python module is still
-> `agent_bus_mcp`. `agent-bus-server` is not on PyPI yet, so install from GitHub with the
-> `git+https://` command below. Do **not** run `pip install agent-bus-mcp`: that PyPI package
-> (`0.5.1`) is a separate, unrelated project (`alessandrobologna/agent-bus-mcp`).
+> `agent_bus_mcp`. Install it with `pip install agent-bus-server`. Do **not** run
+> `pip install agent-bus-mcp`: that PyPI package is a separate, unrelated project
+> (`alessandrobologna/agent-bus-mcp`).
 >
 > **Upgrading an install made before the rename:** uninstall both names, then install again:
 >
 > ```bash
 > pip uninstall agent-bus-mcp agent-bus-server
-> pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+> pip install agent-bus-server
 > ```
+>
+> If pip finds no `agent-bus-server` release (the first one is not published yet), install
+> from GitHub instead: `pip install "git+https://github.com/ParaProServices/agent-bus-mcp"`.
 >
 > pip treats `agent-bus-server` as a different distribution, so installing it does not remove
 > `agent-bus-mcp`, and both then own the same files. Uninstalling only `agent-bus-mcp` deletes
-> those shared files, and a plain reinstall from the same URL does not restore them. pip warns
+> those shared files, and a plain reinstall does not restore them. pip warns
 > about, and skips, a name that is not installed.
 
 ## Why `agent-bus-mcp`?
@@ -73,9 +76,8 @@ flowchart LR
 
 Requires **Python 3.11+**.
 
-> **Install from GitHub, not PyPI:** `pip install agent-bus-mcp` installs an unrelated
-> third-party package, and `agent-bus-server` is not published yet. Use the `git+https://`
-> URL below.
+> **Install `agent-bus-server`, not `agent-bus-mcp`:** `pip install agent-bus-mcp` installs an
+> unrelated third-party package.
 
 ```bash
 python -m venv .venv
@@ -84,8 +86,12 @@ source .venv/bin/activate
 # Windows PowerShell:
 # .venv\Scripts\Activate.ps1
 
-# Install directly from GitHub
-pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+# Install from PyPI
+pip install agent-bus-server
+# If pip finds no agent-bus-server release yet, or you want the latest unreleased code,
+# install from GitHub. --force-reinstall replaces an installed release with the same
+# version number, which pip would otherwise keep:
+# pip install --force-reinstall "git+https://github.com/ParaProServices/agent-bus-mcp"
 
 # Start the loopback-only local MCP server (127.0.0.1:8765, DNS-rebinding protection ON)
 agent-bus-mcp
@@ -348,8 +354,10 @@ Server (`agent-bus-mcp`):
 | `AGENT_BUS_DARK_READER_NOTIFY` | `orchestrator` | Recipient for dark-reader notices (empty = off) |
 | `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
 | `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` / `read_item_chunk` response |
+| `AGENT_BUS_FACADE_MAX_MESSAGES` | `5000` | Max stored messages in `messages` per external `facade` principal across `publish` and `send_task` (non-positive/invalid values fall back to default; exceeding returns `quota_exceeded` and logs an audit row) |
+| `AGENT_BUS_FACADE_MAX_BYTES` | `16777216` | Max total stored UTF-8 body bytes in `messages` per external `facade` principal across `publish` and `send_task` (16 MiB default; non-positive/invalid values fall back to default) |
 | `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
-| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent alarms (`forbidden_task`, `forbidden_ack_item`, and `read_item_chunk`'s `forbidden_read`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id`; `get_message`'s `forbidden_read` remains audit-only (`alarm=False`). Query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet) |
+| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent and quota-refusal alarms (`forbidden_task`, `forbidden_ack_item`, `read_item_chunk`'s `forbidden_read`, `quota_exceeded`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id` or grow `messages` past quota; `get_message`'s `forbidden_read` remains audit-only (`alarm=False`), so it is recorded in `auth_audit` and `auth-requests.jsonl` rather than `auth_alerts` or `auth-alarms.jsonl`. Query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet) |
 
 Exit-to-wake waiter (`agent-bus-exit-wake`):
 

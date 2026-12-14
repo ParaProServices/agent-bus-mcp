@@ -135,7 +135,45 @@ def _unread_warn_seconds_from_env() -> int:
 DEFAULT_MAX_HOPS = 8
 DEFAULT_MAX_THREAD_TURNS = 0  # opt-in by default; set e.g. 20 (strict) or 60 (busy fleet)
 DEFAULT_LOOP_WINDOW_SECONDS = 600.0
+DEFAULT_FACADE_MAX_STORED_MESSAGES = 5_000
+DEFAULT_FACADE_MAX_STORED_BYTES = 16 * 1024 * 1024  # 16 MiB per facade principal
 UNTRUSTED_CONTENT_TRUST_LABEL = "input_not_instructions"
+
+
+def _validate_positive_quota(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _facade_max_stored_messages_from_env() -> int:
+    try:
+        value = int(
+            os.environ.get(
+                "AGENT_BUS_FACADE_MAX_MESSAGES",
+                str(DEFAULT_FACADE_MAX_STORED_MESSAGES),
+            )
+        )
+    except ValueError:
+        return DEFAULT_FACADE_MAX_STORED_MESSAGES
+    if value <= 0:
+        return DEFAULT_FACADE_MAX_STORED_MESSAGES
+    return value
+
+
+def _facade_max_stored_bytes_from_env() -> int:
+    try:
+        value = int(
+            os.environ.get(
+                "AGENT_BUS_FACADE_MAX_BYTES",
+                str(DEFAULT_FACADE_MAX_STORED_BYTES),
+            )
+        )
+    except ValueError:
+        return DEFAULT_FACADE_MAX_STORED_BYTES
+    if value <= 0:
+        return DEFAULT_FACADE_MAX_STORED_BYTES
+    return value
 
 
 def _max_hops_from_env() -> int:
@@ -197,13 +235,15 @@ FACADE_SEAT_RE = re.compile(r"^ext-[a-z0-9][a-z0-9._-]{0,59}$")
 CHANNEL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _DISALLOWED_NAME_CATEGORIES = frozenset({"Cf", "Cc", "Mn", "Me", "Mc"})
 
-# Existence-dependent security alarms whose external wire responses hide
-# whether a foreign message/task ID exists. Writing these alerts into the
-# shared ``messages`` table would advance SQLite's ``messages`` AUTOINCREMENT
-# sequence and expose an existence oracle to subsequent facade writes
-# (Issue #41). Route them to the dedicated ``auth_alerts`` table instead.
+# Security alarms that must not append to the shared ``messages`` table:
+# - Existence-dependent alarms (``forbidden_task``, ``forbidden_ack_item``,
+#   ``forbidden_read``): writing into ``messages`` would advance SQLite's
+#   AUTOINCREMENT sequence and expose an existence oracle (Issue #41).
+# - ``quota_exceeded`` (Issue #38): writing into ``messages`` on quota refusal
+#   would let a quota-exhausted external principal continue growing ``messages``.
+# Route them to the dedicated ``auth_alerts`` table instead.
 _SEQUENCE_ISOLATED_ALERT_RESULTS: frozenset[str] = frozenset(
-    {"forbidden_task", "forbidden_ack_item", "forbidden_read"}
+    {"forbidden_task", "forbidden_ack_item", "forbidden_read", "quota_exceeded"}
 )
 
 # NG-3: five service principals with zero legitimate unauthenticated senders
@@ -2709,6 +2749,8 @@ class AuthenticatedBusInstance:
         max_hops: int | None = None,
         max_thread_turns: int | None = None,
         loop_window_seconds: float | None = None,
+        facade_max_stored_messages: int | None = None,
+        facade_max_stored_bytes: int | None = None,
         anon_reject_rate_per_sec: float = 60.0,
         anon_reject_burst: float = 120.0,
         per_key_rate_per_sec: float = 30.0,
@@ -2784,6 +2826,18 @@ class AuthenticatedBusInstance:
             self.loop_window_seconds = (
                 lw if (lw >= 0.0 and lw < float("inf")) else DEFAULT_LOOP_WINDOW_SECONDS
             )
+        self.facade_max_stored_messages = (
+            _validate_positive_quota(
+                "facade_max_stored_messages", facade_max_stored_messages
+            )
+            if facade_max_stored_messages is not None
+            else DEFAULT_FACADE_MAX_STORED_MESSAGES
+        )
+        self.facade_max_stored_bytes = (
+            _validate_positive_quota("facade_max_stored_bytes", facade_max_stored_bytes)
+            if facade_max_stored_bytes is not None
+            else DEFAULT_FACADE_MAX_STORED_BYTES
+        )
         self.audit_logger = _SanitizedAuditLogger(
             log_dir, alarm_window_seconds=alarm_window_seconds
         )
@@ -3049,6 +3103,12 @@ class AuthenticatedBusInstance:
         self._precreate_private_db_files()
         self._protect_db_files()
         with self._conn() as c:
+            enc_row = c.execute("PRAGMA encoding").fetchone()
+            self._db_is_utf8 = (
+                isinstance(enc_row[0], str) and enc_row[0].upper() == "UTF-8"
+                if enc_row is not None
+                else True
+            )
             c.execute("BEGIN IMMEDIATE")
             c.execute(
                 """
@@ -3162,6 +3222,11 @@ class AuthenticatedBusInstance:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_idempotency "
                 "ON messages(from_agent, idempotency_key) "
                 "WHERE idempotency_key IS NOT NULL"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_msg_auth_principal "
+                "ON messages(authenticated_from_principal) "
+                "WHERE authenticated_from_principal IS NOT NULL"
             )
             c.execute(
                 """
@@ -3680,6 +3745,46 @@ class AuthenticatedBusInstance:
             )
             params = [p.seat, task_thread, p.issued_at]
         return clause, params
+
+    def _facade_would_exceed_quota(
+        self, conn: sqlite3.Connection, principal_id: str, incoming_bytes: int
+    ) -> bool:
+        """Return True if adding one message of *incoming_bytes* exceeds per-principal quota.
+
+        Checks the covering ``idx_msg_auth_principal`` count first so a principal already
+        at or above ``facade_max_stored_messages`` is refused without scanning bodies.
+        On legacy non-UTF-8 SQLite databases, streams rows with early exit instead of
+        materializing all bodies in memory.
+        """
+        count_row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE authenticated_from_principal=?",
+            (principal_id,),
+        ).fetchone()
+        stored_messages = int(count_row[0]) if count_row is not None else 0
+        if stored_messages + 1 > self.facade_max_stored_messages:
+            return True
+        if incoming_bytes > self.facade_max_stored_bytes:
+            return True
+        if getattr(self, "_db_is_utf8", True):
+            bytes_row = conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) "
+                "FROM messages WHERE authenticated_from_principal=?",
+                (principal_id,),
+            ).fetchone()
+            stored_bytes = int(bytes_row[0]) if bytes_row is not None else 0
+            return stored_bytes + incoming_bytes > self.facade_max_stored_bytes
+        # Legacy non-UTF-8 SQLite database (e.g. UTF-16): stream exact UTF-8 byte sum with early exit.
+        running_bytes = incoming_bytes
+        cur = conn.execute(
+            "SELECT body FROM messages WHERE authenticated_from_principal=?",
+            (principal_id,),
+        )
+        for (body_val,) in cur:
+            if isinstance(body_val, str):
+                running_bytes += len(body_val.encode("utf-8"))
+                if running_bytes > self.facade_max_stored_bytes:
+                    return True
+        return False
 
     def _authorize_tool_and_seat(
         self,
@@ -6133,8 +6238,10 @@ class AuthenticatedBusInstance:
                 or not _is_valid_utf8_str(body)
                 or len(body) == 0
                 or len(body) > _FACADE_MAX_BODY_BYTES
-                or len(body.encode("utf-8")) > _FACADE_MAX_BODY_BYTES
             ):
+                return {"ok": False, "error": "invalid_body"}
+            payload_bytes = len(body.encode("utf-8"))
+            if payload_bytes > _FACADE_MAX_BODY_BYTES:
                 return {"ok": False, "error": "invalid_body"}
 
             cred_kind = credential_shape(body)
@@ -6154,44 +6261,83 @@ class AuthenticatedBusInstance:
 
             now = time.time()
             target_channel = f"channel:{channel}"
+            quota_exceeded = False
+            quota_audit_row: dict[str, Any] | None = None
+            pub_audit_row: dict[str, Any] | None = None
+            mid: int | None = None
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
-                cur = c.execute(
-                    """
-                    INSERT INTO messages(
-                        ts, from_agent, to_agent, subject, body, thread,
-                        authenticated_from_principal, auth_key_id,
-                        client_instance_id, correlation_id, auth_mode,
-                        client_class
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        now,
-                        p.seat,
-                        target_channel,
-                        "",
-                        body,
-                        target_channel,
-                        p.principal_id,
-                        p.key_id,
-                        ctx.effective_client_instance_id,
-                        ctx.correlation_id,
-                        ctx.auth_mode,
-                        p.client_class,
-                    ),
-                )
-                mid = int(cur.lastrowid) if cur.lastrowid is not None else None
-                pub_audit_row = inst.record_audit(
-                    ctx=ctx,
-                    tool="publish",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="ok",
-                    alarm=False,
-                    conn=c,
-                    emit_log=False,
-                )
-                c.execute("COMMIT")
+                if inst._facade_would_exceed_quota(c, p.principal_id, payload_bytes):
+                    quota_audit_row = inst.record_audit(
+                        ctx=ctx,
+                        tool="publish",
+                        claimed_agent=p.seat,
+                        target_message_id=None,
+                        auth_result="quota_exceeded",
+                        alarm=True,
+                        conn=c,
+                        emit_log=False,
+                    )
+                    c.execute("COMMIT")
+                    quota_exceeded = True
+                else:
+                    cur = c.execute(
+                        """
+                        INSERT INTO messages(
+                            ts, from_agent, to_agent, subject, body, thread,
+                            authenticated_from_principal, auth_key_id,
+                            client_instance_id, correlation_id, auth_mode,
+                            client_class
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            now,
+                            p.seat,
+                            target_channel,
+                            "",
+                            body,
+                            target_channel,
+                            p.principal_id,
+                            p.key_id,
+                            ctx.effective_client_instance_id,
+                            ctx.correlation_id,
+                            ctx.auth_mode,
+                            p.client_class,
+                        ),
+                    )
+                    mid = int(cur.lastrowid) if cur.lastrowid is not None else None
+                    pub_audit_row = inst.record_audit(
+                        ctx=ctx,
+                        tool="publish",
+                        claimed_agent=p.seat,
+                        target_message_id=mid,
+                        auth_result="ok",
+                        alarm=False,
+                        conn=c,
+                        emit_log=False,
+                    )
+                    c.execute("COMMIT")
+
+            if quota_exceeded:
+                if quota_audit_row is not None:
+                    try:
+                        inst.emit_audit_log(
+                            quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- audit committed; preserve structured refusal
+                        try:
+                            sys.stderr.write(
+                                f"agent-bus facade quota alarm emission failed "
+                                f"({type(exc).__name__})\n"
+                            )
+                        except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                            pass
+                return {
+                    "ok": False,
+                    "error": "quota_exceeded",
+                    "max_messages": inst.facade_max_stored_messages,
+                    "max_bytes": inst.facade_max_stored_bytes,
+                }
 
             if pub_audit_row is not None:
                 inst.emit_audit_log(
@@ -6563,8 +6709,10 @@ class AuthenticatedBusInstance:
                 or not _is_valid_utf8_str(task)
                 or len(task) == 0
                 or len(task) > _FACADE_MAX_BODY_BYTES
-                or len(task.encode("utf-8")) > _FACADE_MAX_BODY_BYTES
             ):
+                return {"ok": False, "error": "invalid_task"}
+            payload_bytes = len(task.encode("utf-8"))
+            if payload_bytes > _FACADE_MAX_BODY_BYTES:
                 return {"ok": False, "error": "invalid_task"}
 
             cred_kind = credential_shape(task)
@@ -6584,44 +6732,83 @@ class AuthenticatedBusInstance:
 
             now = time.time()
             task_thread = f"facade-task:{p.seat}"
+            quota_exceeded = False
+            quota_audit_row: dict[str, Any] | None = None
+            task_audit_row: dict[str, Any] | None = None
+            task_id: int | None = None
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
-                cur = c.execute(
-                    """
-                    INSERT INTO messages(
-                        ts, from_agent, to_agent, subject, body, thread,
-                        authenticated_from_principal, auth_key_id,
-                        client_instance_id, correlation_id, auth_mode,
-                        client_class
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        now,
-                        p.seat,
-                        to_agent,
-                        "",
-                        task,
-                        task_thread,
-                        p.principal_id,
-                        p.key_id,
-                        ctx.effective_client_instance_id,
-                        ctx.correlation_id,
-                        ctx.auth_mode,
-                        p.client_class,
-                    ),
-                )
-                task_id = int(cur.lastrowid) if cur.lastrowid is not None else None
-                task_audit_row = inst.record_audit(
-                    ctx=ctx,
-                    tool="send_task",
-                    claimed_agent=p.seat,
-                    target_message_id=task_id,
-                    auth_result="ok",
-                    alarm=False,
-                    conn=c,
-                    emit_log=False,
-                )
-                c.execute("COMMIT")
+                if inst._facade_would_exceed_quota(c, p.principal_id, payload_bytes):
+                    quota_audit_row = inst.record_audit(
+                        ctx=ctx,
+                        tool="send_task",
+                        claimed_agent=p.seat,
+                        target_message_id=None,
+                        auth_result="quota_exceeded",
+                        alarm=True,
+                        conn=c,
+                        emit_log=False,
+                    )
+                    c.execute("COMMIT")
+                    quota_exceeded = True
+                else:
+                    cur = c.execute(
+                        """
+                        INSERT INTO messages(
+                            ts, from_agent, to_agent, subject, body, thread,
+                            authenticated_from_principal, auth_key_id,
+                            client_instance_id, correlation_id, auth_mode,
+                            client_class
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            now,
+                            p.seat,
+                            to_agent,
+                            "",
+                            task,
+                            task_thread,
+                            p.principal_id,
+                            p.key_id,
+                            ctx.effective_client_instance_id,
+                            ctx.correlation_id,
+                            ctx.auth_mode,
+                            p.client_class,
+                        ),
+                    )
+                    task_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+                    task_audit_row = inst.record_audit(
+                        ctx=ctx,
+                        tool="send_task",
+                        claimed_agent=p.seat,
+                        target_message_id=task_id,
+                        auth_result="ok",
+                        alarm=False,
+                        conn=c,
+                        emit_log=False,
+                    )
+                    c.execute("COMMIT")
+
+            if quota_exceeded:
+                if quota_audit_row is not None:
+                    try:
+                        inst.emit_audit_log(
+                            quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- audit committed; preserve structured refusal
+                        try:
+                            sys.stderr.write(
+                                f"agent-bus facade quota alarm emission failed "
+                                f"({type(exc).__name__})\n"
+                            )
+                        except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                            pass
+                return {
+                    "ok": False,
+                    "error": "quota_exceeded",
+                    "max_messages": inst.facade_max_stored_messages,
+                    "max_bytes": inst.facade_max_stored_bytes,
+                }
 
             if task_audit_row is not None:
                 inst.emit_audit_log(
