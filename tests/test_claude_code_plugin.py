@@ -880,11 +880,15 @@ def test_live_bus_wake_hook_exits_2_through_the_real_waiter(live_bus, tmp_path):
             stderr=subprocess.PIPE,
             env=env,
         )
+    # ARMED is published before the waiter's first poll, which saves a cursor at the end of
+    # the log; a line written between the two is behind that cursor and never wakes it.
+    # So wait for the cursor file as well.
+    cursor = bus_dir / "buswake-seat-a.cursor.json"
     try:
         deadline = time.time() + 30
-        while exit_wake.wake_status(str(bus_dir), "seat-a")[0] != "ARMED":
+        while exit_wake.wake_status(str(bus_dir), "seat-a")[0] != "ARMED" or not cursor.exists():
             assert hook.poll() is None, hook.stderr.read()
-            assert time.time() < deadline, "waiter never armed"
+            assert time.time() < deadline, "waiter never armed and polled"
             time.sleep(0.2)
         mid = _send_marked(live_bus)
         row = {"count": 1, "delivery": "directed", "inbox": "seat-a", "message_ids": [mid]}
