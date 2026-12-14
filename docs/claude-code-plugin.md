@@ -105,7 +105,10 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
    If the bus does not answer that check, the hook asks again with a growing pause (1 s,
    doubling to 30 s) instead of waiting again: the waiter has already moved its cursor past
    the line that woke it, so a new waiter would not see that mail. If the bus still has not
-   answered when the budget ends, the hook ends without a wake;
+   answered when the budget ends, the hook ends without a wake: it wakes the session only
+   on unread mail the bus has confirmed. That mail then stays unread, with no wake, until
+   the session's next stop (where the Stop guard reports it) or a new session starts, and
+   an idle session has no next stop until you send it something;
 4. when the waiter reports no live poller (exit 4), retries every 30 s;
 5. ends quietly after a 4-hour budget (the hook's timeout is set a minute above it), or when
    the waiter exits for any other reason.
