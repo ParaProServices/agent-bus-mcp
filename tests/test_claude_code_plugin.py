@@ -994,11 +994,15 @@ def _call(port: int, token: str, name: str, arguments: dict) -> dict:
 
 @pytest.fixture
 def live_bus(tmp_path):
-    """A real agent-bus-mcp server in enforce mode with keys for seat-a and seat-b."""
+    """A real agent-bus-mcp server in enforce mode with keys for seat-a and seat-b, plus a
+    second seat-a key limited to read_inbox_ids (the key the docs recommend for the hook)."""
     from agent_bus_mcp import auth_client, auth_server
 
     tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a", scope="bus")
     tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b", scope="bus")
+    tok_ids, rec_ids, _ = auth_server.mint_token(
+        seat="seat-a", scope="bus", allowed_tools=["read_inbox_ids"]
+    )
     reg_dir = tmp_path / "reg"
     reg_dir.mkdir()
     if os.name == "nt":
@@ -1006,7 +1010,7 @@ def live_bus(tmp_path):
     else:
         os.chmod(reg_dir, 0o700)
     reg = reg_dir / "auth_keys.json"
-    auth_server.write_auth_keys_file(reg, [rec_a, rec_b])
+    auth_server.write_auth_keys_file(reg, [rec_a, rec_b, rec_ids])
     port = _closed_port()
     # The server reads its posture from AGENT_BUS_* variables (tunnel mode, public host,
     # auth mode, ...). Drop every one a developer's shell may carry, and keep the rest of
@@ -1039,7 +1043,13 @@ def live_bus(tmp_path):
             AGENT_BUS_HOOK_TOKEN_ENV="LIVE_TEST_TOKEN",
             LIVE_TEST_TOKEN=tok_a,
         )
-        yield {"port": port, "tok_a": tok_a, "tok_b": tok_b, "hook_env": hook_env}
+        yield {
+            "port": port,
+            "tok_a": tok_a,
+            "tok_b": tok_b,
+            "tok_ids": tok_ids,
+            "hook_env": hook_env,
+        }
     finally:
         proc.terminate()
         try:
@@ -1067,7 +1077,14 @@ def _send_marked(live) -> int:
 
 def _no_leak(text: bytes, live) -> None:
     s = text.decode("utf-8", "replace")
-    for leak in ("SUBJECT-MARKER", "BODY-MARKER", "seat-b", live["tok_a"], live["tok_b"]):
+    for leak in (
+        "SUBJECT-MARKER",
+        "BODY-MARKER",
+        "seat-b",
+        live["tok_a"],
+        live["tok_b"],
+        live["tok_ids"],
+    ):
         assert leak not in s
 
 
@@ -1096,6 +1113,40 @@ def test_live_bus_stop_guard_blocks_on_ids_only_then_allows_after_ack(live_bus):
     assert acked.get("ok") is True, acked
     p2 = run_stop()
     assert p2.returncode == 0 and p2.stdout.strip() == b"", (p2.stdout, p2.stderr)
+
+
+def test_live_bus_the_hook_works_with_a_key_that_may_only_read_ids(live_bus):
+    """A bus key minted with only read_inbox_ids allowed is enough for the hook, and a
+    process that takes it from the hook's environment cannot read subjects or send."""
+    mid = _send_marked(live_bus)
+    env = dict(live_bus["hook_env"], LIVE_TEST_TOKEN=live_bus["tok_ids"])
+    p = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), "stop"],
+        input=STOP,
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["decision"] == "block" and str(mid) in out["reason"], out
+    _no_leak(p.stdout + p.stderr, live_bus)
+
+    tok = live_bus["tok_ids"]
+    port = live_bus["port"]
+    refused = [
+        _call(port, tok, "read_inbox", {"agent": "seat-a"}),
+        _call(port, tok, "get_message", {"message_id": mid, "agent": "seat-a"}),
+        _call(
+            port,
+            tok,
+            "send_message",
+            {"to_agent": "seat-b", "from_agent": "seat-a", "subject": "s", "body": "b"},
+        ),
+    ]
+    for r in refused:
+        assert r["ok"] is False and r["error"] == "forbidden_tool", r
+        assert "SUBJECT-MARKER" not in json.dumps(r) and "BODY-MARKER" not in json.dumps(r)
 
 
 def _exit_wake_exe() -> str | None:

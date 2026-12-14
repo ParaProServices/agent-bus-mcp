@@ -66,6 +66,39 @@ export SEAT_A_TOKEN="$(cat /path/to/private-dir/bus.token)"
 claude
 ```
 
+### The token and the hook's own key
+
+The hooks send the token as an `Authorization: Bearer` header over plain HTTP to the
+loopback bus; that is how the bus serves clients on its own host (see `SECURITY.md` for the
+off-host setup). The token does not leave the host, but on the host it is exposed to any
+process that can read the environment of Claude Code and its hooks, and to any process that
+listens on the bus's port while the bus is not running, since the hooks would connect to it
+and send the header.
+
+So that a token taken from the hooks can do as little as possible, give the hooks their own
+bus key for the seat that may call only `read_inbox_ids`, instead of the seat's full key:
+
+```bash
+agent-bus-admin --registry <auth_keys.json> mint --seat seat-a \
+  --allow-tool read_inbox_ids --expires-in 30d --output-dir <new-private-dir>
+export AGENT_BUS_HOOK_TOKEN_ENV=SEAT_A_HOOK_TOKEN
+export SEAT_A_HOOK_TOKEN="$(cat <new-private-dir>/bus.token)"
+```
+
+In `enforce` mode (the default once the bus has keys) the bus answers every other tool
+called with that key with `forbidden_tool`, so it cannot read subjects or bodies, ack or
+send. In `shadow` mode the bus only logs such a call. Three limits come from
+`agent-bus-admin`:
+
+- It has to be a `bus` key. A `service` key, the bus's other tool-limited kind, cannot be
+  used: a seat name belongs to one scope, so `mint-service --seat seat-a` is refused while
+  `seat-a` has a bus key.
+- A seat may have at most two live keys, overlapping by at most 30 days. The hook key
+  therefore needs an expiry of 30 days or less, unless the main key ends sooner; mint a
+  new one before it runs out.
+- While the hook key is live it is the seat's second key, so `rotate` for the seat's main
+  key is refused until one of the two is revoked.
+
 ## What the Stop guard does
 
 The guard is a synchronous `Stop` hook. When Claude finishes responding it calls
