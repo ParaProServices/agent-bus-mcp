@@ -159,6 +159,15 @@ FACADE_SEAT_RE = re.compile(r"^ext-[a-z0-9][a-z0-9._-]{0,59}$")
 CHANNEL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _DISALLOWED_NAME_CATEGORIES = frozenset({"Cf", "Cc", "Mn", "Me", "Mc"})
 
+# Existence-dependent security alarms whose external wire responses hide
+# whether a foreign message/task ID exists. Writing these alerts into the
+# shared ``messages`` table would advance SQLite's ``messages`` AUTOINCREMENT
+# sequence and expose an existence oracle to subsequent facade writes
+# (Issue #41). Route them to the dedicated ``auth_alerts`` table instead.
+_SEQUENCE_ISOLATED_ALERT_RESULTS: frozenset[str] = frozenset(
+    {"forbidden_task", "forbidden_ack_item", "forbidden_read"}
+)
+
 # NG-3: five service principals with zero legitimate unauthenticated senders
 # today + server-internal alarm principal. Reserved unconditionally from
 # Stage 1 (`mode=off`). `agent-bus-idle-watchdog` is reserved dynamically the instant
@@ -1730,6 +1739,8 @@ class _SanitizedAuditLogger:
  # NEVER on claimed_sha_prefix, so random non-canonical strings cannot evade rate limiting.
         self._last_bus_alert: dict[tuple[str, str | None, str | None], float] = {}
         self._repeat_counts: dict[tuple[str, str | None, str | None], int] = {}
+        self._in_flight_bus_alerts: set[tuple[str, str | None, str | None]] = set()
+        self._alert_lock = threading.Lock()
         self._req_logger: logging.Logger | None = None
         self._alarm_logger: logging.Logger | None = None
         self._logger_handlers: list[tuple[logging.Logger, logging.Handler]] = []
@@ -1793,22 +1804,75 @@ class _SanitizedAuditLogger:
                 self._alarm_logger.critical(json.dumps(record, sort_keys=True))
 
     def _evict_if_full(self, now: float) -> None:
+        # Caller must hold self._alert_lock.
         if len(self._last_bus_alert) < self._MAX_ALERT_KEYS:
             return
         expired = [
             k
             for k, ts in self._last_bus_alert.items()
             if (now - ts) >= self._alarm_window
+            and k not in self._in_flight_bus_alerts
         ]
         for k in expired:
             self._last_bus_alert.pop(k, None)
             self._repeat_counts.pop(k, None)
         if len(self._last_bus_alert) >= self._MAX_ALERT_KEYS:
-            oldest = sorted(self._last_bus_alert.items(), key=lambda kv: kv[1])
+            oldest = sorted(
+                (
+                    kv
+                    for kv in self._last_bus_alert.items()
+                    if kv[0] not in self._in_flight_bus_alerts
+                ),
+                key=lambda kv: kv[1],
+            )
             drop_n = max(1, len(self._last_bus_alert) - self._MAX_ALERT_KEYS + 1)
             for k, _ in oldest[:drop_n]:
                 self._last_bus_alert.pop(k, None)
                 self._repeat_counts.pop(k, None)
+
+    def reserve_bus_alert(
+        self,
+        *,
+        auth_result: str,
+        authenticated_principal: str | None,
+        claimed_canonical: str | None,
+        now: float,
+    ) -> tuple[bool, int, tuple[str, str | None, str | None]]:
+        """Atomically decide whether to attempt a bus alert and reserve the slot.
+
+        The caller must follow a ``True`` result with either
+        :meth:`commit_bus_alert` (after the DB write commits) or
+        :meth:`release_bus_alert` (if delivery fails), so failed writes do not
+        burn the rate-limit window or lose accumulated repeat counts.
+        """
+        key = (auth_result, authenticated_principal, claimed_canonical)
+        with self._alert_lock:
+            if key not in self._last_bus_alert:
+                self._evict_if_full(now)
+            count = self._repeat_counts.get(key, 0) + 1
+            self._repeat_counts[key] = count
+            if key in self._in_flight_bus_alerts:
+                return False, count, key
+            last = self._last_bus_alert.get(key)
+            if last is None or (now - last) >= self._alarm_window:
+                self._repeat_counts[key] = 0
+                self._in_flight_bus_alerts.add(key)
+                return True, count, key
+            return False, count, key
+
+    def commit_bus_alert(
+        self, key: tuple[str, str | None, str | None], *, now: float
+    ) -> None:
+        with self._alert_lock:
+            self._in_flight_bus_alerts.discard(key)
+            self._last_bus_alert[key] = now
+
+    def release_bus_alert(
+        self, key: tuple[str, str | None, str | None], *, restore_count: int
+    ) -> None:
+        with self._alert_lock:
+            self._in_flight_bus_alerts.discard(key)
+            self._repeat_counts[key] = self._repeat_counts.get(key, 0) + restore_count
 
     def should_emit_bus_alert(
         self,
@@ -1818,17 +1882,15 @@ class _SanitizedAuditLogger:
         claimed_canonical: str | None,
         now: float,
     ) -> tuple[bool, int]:
-        key = (auth_result, authenticated_principal, claimed_canonical)
-        if key not in self._last_bus_alert:
-            self._evict_if_full(now)
-        count = self._repeat_counts.get(key, 0) + 1
-        self._repeat_counts[key] = count
-        last = self._last_bus_alert.get(key)
-        if last is None or (now - last) >= self._alarm_window:
-            self._last_bus_alert[key] = now
-            self._repeat_counts[key] = 0
-            return True, count
-        return False, count
+        emit, count, key = self.reserve_bus_alert(
+            auth_result=auth_result,
+            authenticated_principal=authenticated_principal,
+            claimed_canonical=claimed_canonical,
+            now=now,
+        )
+        if emit:
+            self.commit_bus_alert(key, now=now)
+        return emit, count
 
 
 class _TokenBucket:
@@ -3052,6 +3114,35 @@ class AuthenticatedBusInstance:
             c.execute(
                 "CREATE INDEX IF NOT EXISTS idx_auth_audit_result ON auth_audit(auth_result)"
             )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auth_alerts (
+                    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts                          REAL NOT NULL,
+                    recipient                   TEXT NOT NULL,
+                    subject                     TEXT NOT NULL,
+                    body                        TEXT NOT NULL,
+                    auth_result                 TEXT NOT NULL,
+                    authenticated_principal     TEXT,
+                    auth_key_id                 TEXT,
+                    claimed_agent_canonical     TEXT,
+                    claimed_agent_sha256_prefix TEXT,
+                    target_message_id           INTEGER,
+                    repeat_count                INTEGER NOT NULL DEFAULT 1,
+                    correlation_id              TEXT NOT NULL,
+                    auth_mode                   TEXT NOT NULL,
+                    acknowledged                INTEGER NOT NULL DEFAULT 0,
+                    acked_ts                    REAL
+                )
+                """
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_auth_alerts_recip_ack "
+                "ON auth_alerts(recipient, acknowledged)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_auth_alerts_ts ON auth_alerts(ts)"
+            )
             c.execute("COMMIT")
             if os.name == "nt" and self._wal_anchor_conn is None:
                 # Hold an idle WAL anchor connection for the instance lifetime on Windows so
@@ -3099,6 +3190,20 @@ class AuthenticatedBusInstance:
         digest = hashlib.sha256(claimed_agent.encode("utf-8")).hexdigest()[:12]
         return "<non-canonical>", digest
 
+    @staticmethod
+    def _security_alert_recipients() -> tuple[str, ...]:
+        raw = os.environ.get("AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator")
+        seen: dict[str, None] = {}
+        for part in raw.split(","):
+            recip = part.strip()
+            if (
+                recip
+                and not recip.startswith("channel:")
+                and not FACADE_SEAT_RE.fullmatch(recip)
+            ):
+                seen[recip] = None
+        return tuple(seen)
+
     def emit_audit_log(
         self,
         log_row: dict[str, Any],
@@ -3114,6 +3219,11 @@ class AuthenticatedBusInstance:
         ``alarm`` is False, logging faults are reported to stderr instead of
         turning a committed write into an error. Rejection and ``alarm=True``
         paths always propagate emission failures.
+
+        Existence-dependent alarms (``_SEQUENCE_ISOLATED_ALERT_RESULTS``) are
+        persisted to the dedicated ``auth_alerts`` table rather than ``messages``
+        so they never consume IDs from the shared ``messages`` AUTOINCREMENT
+        sequence (Issue #41).
         """
         try:
             self.audit_logger.log_request(log_row)
@@ -3126,13 +3236,18 @@ class AuthenticatedBusInstance:
             auth_kid = log_row.get("auth_key_id")
             claimed_canon = log_row.get("claimed_agent_canonical")
             claimed_sha = log_row.get("claimed_agent_sha256_prefix")
-            emit, repeat_count = self.audit_logger.should_emit_bus_alert(
+            target_message_id = log_row.get("target_message_id")
+            recipients = self._security_alert_recipients()
+            if not recipients:
+                return
+            emit, repeat_count, alert_key = self.audit_logger.reserve_bus_alert(
                 auth_result=auth_result,
                 authenticated_principal=auth_principal,
                 claimed_canonical=claimed_canon,
                 now=now,
             )
             if emit:
+                subject = f"[security-alert] {auth_result}"
                 alert_body = json.dumps(
                     {
                         "auth_result": auth_result,
@@ -3145,40 +3260,68 @@ class AuthenticatedBusInstance:
                     },
                     sort_keys=True,
                 )
-                with self._conn() as c:
-                    c.execute("BEGIN IMMEDIATE")
-                    for recip in tuple(
-                        r.strip()
-                        for r in os.environ.get(
-                            "AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator"
-                        ).split(",")
-                        if r.strip()
-                        and not r.strip().startswith("channel:")
-                        and not FACADE_SEAT_RE.fullmatch(r.strip())
-                    ):
-                        c.execute(
-                            """
-                            INSERT INTO messages(
-                                ts, from_agent, to_agent, subject, body, thread,
-                                authenticated_from_principal, auth_key_id,
-                                client_instance_id, correlation_id, auth_mode
-                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                            """,
-                            (
-                                now,
-                                "agent-bus-security",
-                                recip,
-                                f"[security-alert] {auth_result}",
-                                alert_body,
-                                "security-alerts",
-                                "system:agent-bus-security",
-                                "system",
-                                "agent-bus-security:server",
-                                ctx.correlation_id,
-                                ctx.auth_mode,
-                            ),
-                        )
-                    c.execute("COMMIT")
+                try:
+                    with self._conn() as c:
+                        c.execute("BEGIN IMMEDIATE")
+                        if auth_result in _SEQUENCE_ISOLATED_ALERT_RESULTS:
+                            for recip in recipients:
+                                c.execute(
+                                    """
+                                    INSERT INTO auth_alerts(
+                                        ts, recipient, subject, body, auth_result,
+                                        authenticated_principal, auth_key_id,
+                                        claimed_agent_canonical, claimed_agent_sha256_prefix,
+                                        target_message_id, repeat_count, correlation_id, auth_mode
+                                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    """,
+                                    (
+                                        now,
+                                        recip,
+                                        subject,
+                                        alert_body,
+                                        auth_result,
+                                        auth_principal,
+                                        auth_kid,
+                                        claimed_canon,
+                                        claimed_sha,
+                                        target_message_id,
+                                        repeat_count,
+                                        ctx.correlation_id,
+                                        ctx.auth_mode,
+                                    ),
+                                )
+                        else:
+                            for recip in recipients:
+                                c.execute(
+                                    """
+                                    INSERT INTO messages(
+                                        ts, from_agent, to_agent, subject, body, thread,
+                                        authenticated_from_principal, auth_key_id,
+                                        client_instance_id, correlation_id, auth_mode
+                                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                                    """,
+                                    (
+                                        now,
+                                        "agent-bus-security",
+                                        recip,
+                                        subject,
+                                        alert_body,
+                                        "security-alerts",
+                                        "system:agent-bus-security",
+                                        "system",
+                                        "agent-bus-security:server",
+                                        ctx.correlation_id,
+                                        ctx.auth_mode,
+                                    ),
+                                )
+                        c.execute("COMMIT")
+                except Exception:
+                    self.audit_logger.release_bus_alert(
+                        alert_key, restore_count=repeat_count
+                    )
+                    raise
+                else:
+                    self.audit_logger.commit_bus_alert(alert_key, now=now)
         except Exception as exc:  # noqa: BLE001 -- best-effort only for non-alarm post-commit logging
             if not swallow_errors or alarm:
                 raise
