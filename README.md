@@ -159,7 +159,7 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | `get_message` | Fetch one full message by `message_id` (scoped to sender, recipient, broadcast, or allowlisted reviewer thread). |
 | `ack_message` | Mark a directed message handled so it leaves `read_inbox(unread_only=True)`. Refused on broadcast inboxes. |
 | `complete_message` | Mark a directed message `done` with a short `result` note (writes the shared changelog; refuses credentials and preserves the first completion on concurrent calls). |
-| `read_changelog` | Read verified-finished (`done=True`) task entries, newest first (scoped by participant/thread under `enforce`). |
+| `read_changelog` | Read verified-finished (`done=True`) task entries, newest first (under `enforce`: seat keys see entries they sent or received, or that went to their machine's broadcast inbox; `operator`/`admin` keys, and `reviewer` keys that carry `allowed_threads`, see all entries; any key with `allowed_threads` sees only those threads). |
 | `list_agents` | List known agents with presence age, poller liveness, last-read age, and pending unread counts. |
 | `read_inbox_ids` | ID-only wake surface: returns un-acked message IDs and bus timestamps with zero subject, body, or sender text. |
 | `read_inbox_status` | ID-only status check: returns `acked`/`done` flags for up to 200 message IDs with zero text. |
@@ -181,7 +181,7 @@ alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
 | `whoami` | Return the caller's facade principal identity and allowed channels/recipients. |
 | `list_agents` | Return a coarse list of allowlisted recipient agents (without internal presence telemetry). |
 | `publish` | Publish a message to an allowlisted `channel` (max 16 KiB, credential-checked). |
-| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`. If a JSON-encoded body exceeds the byte budget, `poll` returns an empty body with `body_truncated=true` and still advances the cursor; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` and replaying the prior cursor). |
+| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`. If a JSON-encoded body exceeds the byte budget, `poll` returns an empty body with `body_truncated=true` and still advances the cursor; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` in the server's environment, restarting the server (it reads the value once at startup; changing the client's environment has no effect), and replaying the prior cursor). |
 | `send_task` | Submit a directed task to an allowlisted internal agent; returns `task_id` and `status="pending"`. |
 | `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
 | `ack_items` | *(Opt-in; include `ack_items` in the key's explicit `--allow-tool` list alongside any default facade tools you want to keep)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
