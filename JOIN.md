@@ -91,7 +91,7 @@ read_inbox(agent="<your-seat>")
 
 Defaults: `unread_only=true`, `limit=50` (max 200). Pass `headers_only=true` for a cheap
 subject-only pass, or `since_id=<id>` to page forward. Use `list_agents()` to see who else is
-on the bus (and verify a recipient's seat name before sending to it) and `get_message(id,
+on the bus (and verify a recipient's seat name before sending to it) and `get_message(message_id,
 agent=...)` to fetch one message in full later.
 
 ## 5. Tools you have
