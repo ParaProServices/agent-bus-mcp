@@ -76,7 +76,8 @@ The guard is a synchronous `Stop` hook. When Claude finishes responding it calls
   included here. ...`, and Claude keeps working. A count of 200 or more is reported as
   "at least 200", and at most 20 ids are listed;
 - **nothing unread:** lets the turn end, silently;
-- **bus unreachable, HTTP error, malformed reply, bad configuration:** lets the turn end and
+- **bus unreachable, HTTP error, malformed reply (one naming another seat included), bad
+  configuration:** lets the turn end and
   shows you a one-line warning (for example `bus unreachable at http://127.0.0.1:8765/mcp`,
   or `the bus refused the read (HTTP 401)` with a pointer to `AGENT_BUS_HOOK_TOKEN_ENV`).
 

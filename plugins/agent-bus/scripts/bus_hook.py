@@ -319,6 +319,8 @@ def unread_ids(cfg: Config, timeout: float = BUS_TIMEOUT_S) -> tuple[list[int], 
     )
     if out.get("ok") is not True:
         raise BusReplyError("read_inbox_ids did not return ok")
+    if out.get("agent") != cfg.seat:  # the server names the inbox it read
+        raise BusReplyError("read_inbox_ids answered for another inbox")
     ids = out.get("ids")
     if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
         raise BusReplyError("read_inbox_ids returned ids that are not positive integers")
