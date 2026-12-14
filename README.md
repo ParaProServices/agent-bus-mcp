@@ -196,9 +196,10 @@ A newly minted default facade key exposes the first 7 tools. Previously minted k
 their recorded `allowed_tools` list, and `agent-bus-admin rotate` preserves those existing
 grants without adding `read_item_chunk`; to grant `read_item_chunk`, mint a replacement key
 with the new defaults or an explicit `--allow-tool` list that includes `read_item_chunk`
-(either revoke the old key first or pass `--expires-in` within the 30-day concurrent-key
-overlap limit; a newly minted key only sees messages created at or after its own `issued_at`,
-so it cannot recover earlier bodies). Upgrade both `agent-bus-mcp` and `agent-bus-admin`
+(either revoke the old key first, or pass `--expires-in` within the 30-day concurrent-key
+overlap limit and revoke the old key before that replacement expires so future `rotate`
+calls inherit its grants; a newly minted key only sees messages created at or after its own
+`issued_at`, so it cannot recover earlier bodies). Upgrade both `agent-bus-mcp` and `agent-bus-admin`
 before minting keys with `read_item_chunk`, because older server/CLI versions reject unknown
 tool names when loading `auth_keys.json`. `ack_items` is omitted from `tools/list` and
 refused unless granted via `--allow-tool`. Because `--allow-tool` defines an explicit
@@ -348,7 +349,7 @@ Server (`agent-bus-mcp`):
 | `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
 | `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` / `read_item_chunk` response |
 | `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
-| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent alarms (`forbidden_task`, `forbidden_ack_item`, `forbidden_read`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id`; query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet) |
+| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent alarms (`forbidden_task`, `forbidden_ack_item`, and `read_item_chunk`'s `forbidden_read`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id`; `get_message`'s `forbidden_read` remains audit-only (`alarm=False`). Query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet) |
 
 Exit-to-wake waiter (`agent-bus-exit-wake`):
 
