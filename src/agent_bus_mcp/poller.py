@@ -605,7 +605,8 @@ def poll_once(
     One absolute deadline (``timeout_s``, else the client's timeout) bounds the whole
     cycle: every directed page, its status check, and every broadcast inbox. When
     broadcast inboxes are configured, the directed phase ends at ``_DIRECTED_SHARE`` of
-    that budget, so the broadcasts always keep a slice of it. When the
+    that budget, so the broadcasts always keep a slice of it, and each broadcast inbox
+    gets an equal share of the time left when its turn starts. When the
     cycle's lines are written, they are also appended to *written* (if given), so a caller
     can tell whether a failed cycle still wrote, and rotated, the log.
     """
@@ -668,9 +669,14 @@ def poll_once(
     new_directed_cursor = cursor
 
     # 2. Optional urgent broadcast inboxes (read_broadcast_wake_ids — zero text, zero ping)
-    for b_inbox in broadcast_inboxes:
+    for b_idx, b_inbox in enumerate(broadcast_inboxes):
         if _stopped():
             break
+        # Each inbox gets an equal share of the time left when its turn starts, so a deep
+        # backlog on one inbox cannot starve the next (D7qJF). Time an inbox does not use
+        # passes on to the inboxes after it.
+        b_now = time.monotonic()
+        b_deadline = b_now + (cycle_deadline - b_now) / (len(broadcast_inboxes) - b_idx)
         b_cursor = state.broadcast_since_ids.get(b_inbox, 0)
         b_ids: list[int] = []
         try:
@@ -681,7 +687,7 @@ def poll_once(
                     b_inbox,
                     since_id=b_cursor,
                     limit=_PAGE_LIMIT,
-                    deadline=cycle_deadline,
+                    deadline=b_deadline,
                 )
                 if not isinstance(reply, dict) or reply.get("ok") is not True:
                     raise ValueError(

@@ -1828,3 +1828,45 @@ def test_d7qi6_unreadable_checkpoint_is_not_overwritten(
     assert "if a state file exists but cannot be read" in doc
     junk.write_bytes(b"\xff\xfe not utf-8")
     assert poller.PollerState.load(junk).directed_since_id == 0
+
+
+def test_d7qjf_a_deep_broadcast_backlog_cannot_starve_the_next_inbox(tmp_path: Path) -> None:
+    """D7qJF: the broadcast phase shares one deadline, so a deep backlog on the first
+    inbox used to consume all of it and the second inbox's call failed before sending.
+    Each inbox now gets a fair share of the time left when its turn starts."""
+
+    class _DeepPrimary(_FakeBus):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.calls: dict[str, int] = {}
+
+        def read_broadcast_wake_ids(self, agent: str, **kw: Any) -> dict[str, Any]:
+            if kw["deadline"] - time.monotonic() <= 0:  # as IdOnlyBusClient.call_tool does
+                raise TimeoutError("bus poll deadline passed")
+            self.calls[agent] = self.calls.get(agent, 0) + 1
+            if agent == "fleet-secondary":
+                fresh = kw["since_id"] < 55
+                return {
+                    "ok": True, "agent": agent, "ids": [55] if fresh else [],
+                    "next_since_id": 55, "scanned": 1 if fresh else 0, "head_id": 55,
+                }
+            time.sleep(0.02)  # an endless backlog of routine rows
+            return {
+                "ok": True, "agent": agent, "ids": [], "scanned": poller._PAGE_LIMIT,
+                "next_since_id": kw["since_id"] + poller._PAGE_LIMIT, "head_id": 10**9,
+            }
+
+    client = _DeepPrimary()
+    state = poller.PollerState()
+    log = tmp_path / "jf.log"
+    with pytest.raises((TimeoutError, RuntimeError)):
+        poller.poll_once(
+            client=client, agent="agent-a", state=state, log_path=log,
+            broadcast_inboxes=("fleet-primary", "fleet-secondary"), timeout_s=1.0,
+        )
+    assert client.calls.get("fleet-secondary") == 1
+    assert _logged_ids(log, "fleet-secondary") == [55]
+    assert state.broadcast_since_ids["fleet-secondary"] == 55
+    assert state.broadcast_since_ids["fleet-primary"] > 0  # primary still progressed
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "a deep backlog on one inbox cannot starve the next" in doc
