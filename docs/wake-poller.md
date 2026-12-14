@@ -25,30 +25,37 @@ the one header read the waiter makes.
 
 ## Quickstart
 
-Start the bus, start the poller for `agent-a`, then on first startup prime the waiter's
-cursor, drain any existing unread mail, and arm the exit-to-wake waiter, in that order:
+On first startup, prime the waiter **before** starting the poller, then start the poller,
+drain the seat inbox, and arm the waiter, in that order:
 
 ```bash
 # Terminal 1: start the local bus
 agent-bus-mcp
 
-# Terminal 2: start the ID-only poller daemon for agent-a (with urgent broadcast support)
+# Terminal 2, first startup only. agent-bus-exit-wake does not create its directory, and
+# without it the prime below saves nothing.
+mkdir -p ~/.agent-bus
+# Prime: no poller and no log yet, so the waiter saves cursor (0, 0) and returns at once
+# (rc 1). --liveness-every 0 because no poller liveness lock exists yet.
+agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp --liveness-every 0 --max-wait 0
+# Then start the ID-only poller daemon for agent-a (with urgent broadcast support).
 agent-bus-poller --agent agent-a --include-broadcast --interval 5
 
 # Terminal 3 (or agent background command):
-# 1. Prime: on its very first run (no cursor file yet) agent-bus-exit-wake seeks to EOF.
-#    --max-wait 0 saves that cursor and returns at once (rc 1), so any line written
-#    after this point is seen by the next arm.
-agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp --max-wait 0
-# 2. Drain: the agent reads its unread mail once, naming its inbox (an unkeyed bus
+# 1. Drain: the agent reads its unread mail once, naming its inbox (an unkeyed bus
 #    refuses a read with no agent):  read_inbox(agent="agent-a", unread_only=True)
-# 3. Arm: block until new mail arrives.
+# 2. Arm: block until new mail arrives.
 agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp
 ```
 
-Draining before the first prime leaves a gap: an ID that arrives between the drain and
-the first arm is written before the waiter's EOF seek, so the waiter skips it. Priming
-first closes it; an ID the drain also read may then wake the agent once more.
+Why this order: the prime runs before the poller has written anything, so the first arm
+reads every line the poller writes, including an urgent broadcast (a STOP) that was already
+on the bus at startup. The drain reads only the seat's own inbox, never the machine
+broadcast inbox, so priming after the poller had started would seek past such a broadcast
+and nothing would ever read it. If a log is left over from an earlier session, the prime
+seeks to its end, which is equally safe while the poller is not yet running. The first arm
+may also wake on directed IDs the drain already read; once the agent has acked all of
+them, the waiter's ack filter skips them.
 
 Seat and broadcast inbox names must match the grammar `agent-bus-exit-wake --seat`
 accepts: lowercase letters, digits and hyphens, starting with a letter or digit, 2 to 41

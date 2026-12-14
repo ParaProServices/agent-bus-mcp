@@ -1302,3 +1302,61 @@ def test_dp498_seat_grammar_states_its_true_reason(
         poller._parse_args(["--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     assert "agent-bus-exit-wake --seat" in help_text
+
+
+def _stop_line(mid: int) -> str:
+    return poller.format_worklist_line(
+        "fleet-primary", [mid], delivery="broadcast", judged_clock=None,
+        include_judged_clock=True,
+    )
+
+
+def test_dqvbq_first_startup_primes_before_the_poller_so_a_stop_is_not_lost(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DqVbq: a STOP the poller logs on its first cycle must reach the first arm.
+
+    The seat drain reads only the seat inbox, so a broadcast logged before an EOF prime
+    was never read. Priming before the poller starts, while the log does not exist yet,
+    saves cursor (0, 0), so the arm reads every line the poller writes. The prime needs
+    the bus dir to exist: exit_wake does not create it, and without it nothing is saved.
+    """
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    prime = "agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp --liveness-every 0 --max-wait 0"
+    assert "mkdir -p ~/.agent-bus" in doc
+    assert doc.index("mkdir -p ~/.agent-bus") < doc.index(prime)
+    assert doc.index(prime) < doc.index("agent-bus-poller --agent agent-a --include-broadcast")
+
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+
+    def _common(bus_dir: Path) -> list[str]:
+        return ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
+                "--no-exit-summary", "--interval", "0.05"]
+
+    # Documented order: mkdir, prime (no poller, no log, no lock), start poller, arm.
+    new = tmp_path / "new"
+    new.mkdir()
+    prime_argv = _common(new) + ["--liveness-every", "0", "--max-wait", "0"]
+    assert exit_wake.main(prime_argv) == exit_wake.EXIT_MAX_WAIT
+    assert exit_wake.load_cursor(str(new / "buswake-agent-a.cursor.json")) == exit_wake.Cursor(0, 0)
+    assert poller.write_watcher_lock(new / "buswatch-agent-a.lock", "agent-a")
+    poller.append_log_lines(new / "buswatch-agent-a-tethered.log", [_stop_line(41)])
+    capsys.readouterr()
+    assert exit_wake.main(_common(new) + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
+    assert any(
+        exit_wake.worklist_ids(ln) == ("fleet-primary", [41])
+        for ln in capsys.readouterr().out.splitlines()
+    )
+
+    # Control, the old order: poller first, so the prime's EOF seek skips the STOP.
+    old = tmp_path / "old"
+    old.mkdir()
+    assert poller.write_watcher_lock(old / "buswatch-agent-a.lock", "agent-a")
+    poller.append_log_lines(old / "buswatch-agent-a-tethered.log", [_stop_line(41)])
+    assert exit_wake.main(_common(old) + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    assert exit_wake.main(_common(old) + ["--max-wait", "0.3"]) == exit_wake.EXIT_MAX_WAIT
+
+    # Control: without the bus dir the prime saves no cursor.
+    missing = tmp_path / "missing"
+    exit_wake.main(_common(missing) + ["--liveness-every", "0", "--max-wait", "0"])
+    assert not (missing / "buswake-agent-a.cursor.json").exists()
