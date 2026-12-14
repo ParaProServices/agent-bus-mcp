@@ -739,6 +739,17 @@ def test_waiter_argv_is_accepted_by_the_real_exit_wake_cli(tmp_path):
     assert exit_wake.main([*argv, "--status"]) == exit_wake.EXIT_NOT_ARMED
 
 
+def test_a_bus_dir_that_starts_with_a_hyphen_still_parses(tmp_path):
+    # argparse reads a separate "-poller-cache" token as an option and exits 2 (usage);
+    # "--bus-dir=-poller-cache" is one token and parses.
+    from agent_bus_mcp import exit_wake
+
+    waiter = _Waiter([1])
+    _wake(tmp_path, waiter, _fetch(), env={"AGENT_BUS_HOOK_BUS_DIR": "-poller-cache"})
+    argv = waiter.argvs[0][1:]
+    assert exit_wake.main([*argv, "--status"]) == exit_wake.EXIT_NOT_ARMED
+
+
 @pytest.mark.parametrize("delivery", ["directed", "broadcast"])
 def test_the_waiter_run_with_the_plugin_argv_makes_no_bus_call(tmp_path, bus_at, delivery):
     """By default the waiter's ack filter calls read_inbox_status and its broadcast filter

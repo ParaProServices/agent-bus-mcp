@@ -564,7 +564,8 @@ def wake(
                 return 0, "agent-bus wake: budget spent; not armed until the next stop"
             argv = [exe, "--seat", cfg.seat, "--bus-url", cfg.bus_url]
             if cfg.bus_dir:
-                argv += ["--bus-dir", cfg.bus_dir]
+                # One token: a separate value that starts with "-" would parse as an option.
+                argv += [f"--bus-dir={cfg.bus_dir}"]
             argv += ["--owner-pid", str(os.getpid()), "--max-wait", f"{left:.0f}"]
             # No bus call from the waiter: its exit summary, ack filter and broadcast filter
             # each read the bus, and the broadcast filter reads subjects. The hook's own
