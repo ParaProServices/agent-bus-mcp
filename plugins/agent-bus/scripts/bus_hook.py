@@ -231,7 +231,12 @@ def _rpc_result(body: bytes, content_type: str, want_id: int) -> dict:
             raise BusReplyError("no response in the event stream")
     else:
         msg = json.loads(text)
-    if not isinstance(msg, dict) or type(msg.get("id")) is not int or msg["id"] != want_id:
+    if (
+        not isinstance(msg, dict)
+        or msg.get("jsonrpc") != "2.0"
+        or type(msg.get("id")) is not int
+        or msg["id"] != want_id
+    ):
         raise BusReplyError("reply is not a JSON-RPC response to this request")
     if "error" in msg or not isinstance(msg.get("result"), dict):
         raise BusReplyError("the bus returned a JSON-RPC error")
