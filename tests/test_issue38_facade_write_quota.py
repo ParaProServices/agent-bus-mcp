@@ -208,8 +208,8 @@ def test_facade_publish_and_send_task_share_message_count_quota(
                     assert refused["error"] == "quota_exceeded"
                     assert refused["max_messages"] == 3
                     assert refused["max_bytes"] == 1_000_000
-                    assert refused["stored_messages"] == 3
-                    assert refused["stored_bytes"] == 16
+                    assert "stored_messages" not in refused
+                    assert "stored_bytes" not in refused
 
                 # Hammering past quota must not grow stored rows or bytes.
                 for i in range(5):
@@ -374,7 +374,7 @@ def test_facade_byte_quota_uses_utf8_bytes_and_allows_smaller_fitting_write(
                 )
                 assert r_over["ok"] is False
                 assert r_over["error"] == "quota_exceeded"
-                assert r_over["stored_bytes"] == 60
+                assert "stored_bytes" not in r_over
                 assert r_over["max_bytes"] == 100
                 assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
 
@@ -388,7 +388,7 @@ def test_facade_byte_quota_uses_utf8_bytes_and_allows_smaller_fitting_write(
                 )
                 assert r_over_task["ok"] is False
                 assert r_over_task["error"] == "quota_exceeded"
-                assert r_over_task["stored_bytes"] == 60
+                assert "stored_bytes" not in r_over_task
                 assert r_over_task["max_bytes"] == 100
                 assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
 
@@ -415,7 +415,7 @@ def test_facade_byte_quota_uses_utf8_bytes_and_allows_smaller_fitting_write(
                 )
                 assert r_one_more["ok"] is False
                 assert r_one_more["error"] == "quota_exceeded"
-                assert r_one_more["stored_bytes"] == 100
+                assert "stored_bytes" not in r_one_more
                 assert _db_principal_usage(db_path, "facade:ext-utf8") == (2, 100)
 
     try:
@@ -502,7 +502,9 @@ def test_facade_quota_survives_key_rotation(
                 )
                 assert r_rot["ok"] is False
                 assert r_rot["error"] == "quota_exceeded"
-                assert r_rot["stored_messages"] == 2
+                # Wire refusal must not disclose pre-rotation historical counts/bytes.
+                assert "stored_messages" not in r_rot
+                assert "stored_bytes" not in r_rot
                 assert _db_principal_usage(db_path, "facade:ext-rot") == (2, 6)
 
     try:
@@ -740,7 +742,7 @@ def test_facade_quota_preserves_refusal_on_alarm_error_and_utf16_db(
                 )
                 assert r2["ok"] is False
                 assert r2["error"] == "quota_exceeded"
-                assert r2["stored_bytes"] == 3
+                assert "stored_bytes" not in r2
 
                 r3 = await _call_tool(
                     client,
@@ -751,7 +753,7 @@ def test_facade_quota_preserves_refusal_on_alarm_error_and_utf16_db(
                 )
                 assert r3["ok"] is False
                 assert r3["error"] == "quota_exceeded"
-                assert r3["stored_bytes"] == 3
+                assert "stored_bytes" not in r3
 
     try:
         asyncio.run(_run())

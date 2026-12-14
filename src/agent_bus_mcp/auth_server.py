@@ -3709,28 +3709,45 @@ class AuthenticatedBusInstance:
             params = [p.seat, task_thread, p.issued_at]
         return clause, params
 
-    def _facade_storage_usage(
-        self, conn: sqlite3.Connection, principal_id: str
-    ) -> tuple[int, int]:
-        """Return ``(stored_messages, stored_utf8_bytes)`` written by *principal_id*."""
+    def _facade_would_exceed_quota(
+        self, conn: sqlite3.Connection, principal_id: str, incoming_bytes: int
+    ) -> bool:
+        """Return True if adding one message of *incoming_bytes* exceeds per-principal quota.
+
+        Checks the covering ``idx_msg_auth_principal`` count first so a principal already
+        at or above ``facade_max_stored_messages`` is refused without scanning bodies.
+        On legacy non-UTF-8 SQLite databases, streams rows with early exit instead of
+        materializing all bodies in memory.
+        """
+        count_row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE authenticated_from_principal=?",
+            (principal_id,),
+        ).fetchone()
+        stored_messages = int(count_row[0]) if count_row is not None else 0
+        if stored_messages + 1 > self.facade_max_stored_messages:
+            return True
+        if incoming_bytes > self.facade_max_stored_bytes:
+            return True
         if getattr(self, "_db_is_utf8", True):
-            row = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) "
+            bytes_row = conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) "
                 "FROM messages WHERE authenticated_from_principal=?",
                 (principal_id,),
             ).fetchone()
-            if row is None:
-                return 0, 0
-            return int(row[0]), int(row[1])
-        # Legacy non-UTF-8 SQLite database (e.g. UTF-16): measure exact UTF-8 bytes.
-        rows = conn.execute(
+            stored_bytes = int(bytes_row[0]) if bytes_row is not None else 0
+            return stored_bytes + incoming_bytes > self.facade_max_stored_bytes
+        # Legacy non-UTF-8 SQLite database (e.g. UTF-16): stream exact UTF-8 byte sum with early exit.
+        running_bytes = incoming_bytes
+        cur = conn.execute(
             "SELECT body FROM messages WHERE authenticated_from_principal=?",
             (principal_id,),
-        ).fetchall()
-        total_bytes = sum(
-            len(r[0].encode("utf-8")) if isinstance(r[0], str) else 0 for r in rows
         )
-        return len(rows), total_bytes
+        for (body_val,) in cur:
+            if isinstance(body_val, str):
+                running_bytes += len(body_val.encode("utf-8"))
+                if running_bytes > self.facade_max_stored_bytes:
+                    return True
+        return False
 
     def _authorize_tool_and_seat(
         self,
@@ -6211,17 +6228,9 @@ class AuthenticatedBusInstance:
             quota_audit_row: dict[str, Any] | None = None
             pub_audit_row: dict[str, Any] | None = None
             mid: int | None = None
-            stored_messages = 0
-            stored_bytes = 0
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
-                stored_messages, stored_bytes = inst._facade_storage_usage(
-                    c, p.principal_id
-                )
-                if (
-                    stored_messages + 1 > inst.facade_max_stored_messages
-                    or stored_bytes + payload_bytes > inst.facade_max_stored_bytes
-                ):
+                if inst._facade_would_exceed_quota(c, p.principal_id, payload_bytes):
                     quota_audit_row = inst.record_audit(
                         ctx=ctx,
                         tool="publish",
@@ -6291,8 +6300,6 @@ class AuthenticatedBusInstance:
                     "error": "quota_exceeded",
                     "max_messages": inst.facade_max_stored_messages,
                     "max_bytes": inst.facade_max_stored_bytes,
-                    "stored_messages": stored_messages,
-                    "stored_bytes": stored_bytes,
                 }
 
             if pub_audit_row is not None:
@@ -6518,17 +6525,9 @@ class AuthenticatedBusInstance:
             quota_audit_row: dict[str, Any] | None = None
             task_audit_row: dict[str, Any] | None = None
             task_id: int | None = None
-            stored_messages = 0
-            stored_bytes = 0
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
-                stored_messages, stored_bytes = inst._facade_storage_usage(
-                    c, p.principal_id
-                )
-                if (
-                    stored_messages + 1 > inst.facade_max_stored_messages
-                    or stored_bytes + payload_bytes > inst.facade_max_stored_bytes
-                ):
+                if inst._facade_would_exceed_quota(c, p.principal_id, payload_bytes):
                     quota_audit_row = inst.record_audit(
                         ctx=ctx,
                         tool="send_task",
@@ -6598,8 +6597,6 @@ class AuthenticatedBusInstance:
                     "error": "quota_exceeded",
                     "max_messages": inst.facade_max_stored_messages,
                     "max_bytes": inst.facade_max_stored_bytes,
-                    "stored_messages": stored_messages,
-                    "stored_bytes": stored_bytes,
                 }
 
             if task_audit_row is not None:
