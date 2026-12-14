@@ -635,3 +635,46 @@ def test_read_inbox_minimal_stub_is_sized_with_real_count_and_omission_values(
     # The reply at the looser budget is exactly 1000 bytes, so budget 1000 must fit it.
     assert sizes[1003] == 1000
     assert sizes[1000] == 1000
+
+
+def test_thread_turn_count_matches_send_time_channel_case_sensitivity(
+    tmp_path: Path,
+) -> None:
+    """`Channel:ops` is an ordinary inbox at send time, so it must count as a turn.
+
+    send_message treats only the exact lowercase `channel:` prefix as a channel; the
+    turn-count query must not exclude `Channel:ops` via SQLite's case-insensitive LIKE.
+    """
+    inst = server.build_server_instance(
+        db_path=tmp_path / "chan_case.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+        max_thread_turns=1,
+        loop_window_seconds=600.0,
+    )
+    try:
+        first = inst.tools["send_message"](
+            from_agent="alice", to_agent="Channel:ops", subject="m0", body="x", thread="x"
+        )
+        assert first["ok"] is True
+        assert first["to"] == "Channel:ops"
+        for i in (1, 2):
+            again = inst.tools["send_message"](
+                from_agent="alice",
+                to_agent="Channel:ops",
+                subject=f"m{i}",
+                body="x",
+                thread="x",
+            )
+            assert again["ok"] is False, again
+            assert again["error"] == "thread_loop_limit_exceeded"
+        to_bob = inst.tools["send_message"](
+            from_agent="alice", to_agent="bob", subject="m3", body="x", thread="x"
+        )
+        assert to_bob["ok"] is False
+        assert to_bob["error"] == "thread_loop_limit_exceeded"
+        with sqlite3.connect(inst.db_path) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        assert cnt == 1
+    finally:
+        inst.close()

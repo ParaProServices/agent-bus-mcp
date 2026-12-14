@@ -4133,7 +4133,9 @@ class AuthenticatedBusInstance:
                         "SELECT COUNT(*) AS cnt FROM messages "
                         "WHERE thread=? AND from_agent != 'agent-bus' "
                         "AND (from_agent=? OR to_agent=?) "
-                        "AND to_agent NOT LIKE 'channel:%'"
+                        # Exact-case prefix, matching send-time channel routing
+                        # (to_agent.startswith("channel:")); LIKE is case-insensitive.
+                        "AND substr(to_agent, 1, 8) != 'channel:'"
                         f"{bcast_clause} AND ts >= ?",
                         (
                             thread_val,
