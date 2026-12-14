@@ -1902,3 +1902,62 @@ def test_d7qjf_a_deep_broadcast_backlog_cannot_starve_the_next_inbox(tmp_path: P
     assert state.broadcast_since_ids["fleet-primary"] > 0  # primary still progressed
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "a deep backlog on one inbox cannot starve the next" in doc
+
+
+def test_hermes_b1_rotation_before_the_first_arm_keeps_the_stop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Hermes blocking #1: the documented prime runs before the log exists and saves the
+    sentinel cursor (0, 0). If the poller logs a STOP and a later cycle rotates it into
+    ``.1`` before the first arm, the arm must still read it. A ``.1`` that already existed
+    when the waiter primed is pre-prime history and must not be replayed."""
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+
+    def _common(bus_dir: Path) -> list[str]:
+        return ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
+                "--no-exit-summary", "--interval", "0.05", "--liveness-every", "0"]
+
+    def _woke(bus_dir: Path) -> list[Any]:
+        capsys.readouterr()
+        assert exit_wake.main(_common(bus_dir) + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
+        return [exit_wake.worklist_ids(ln) for ln in capsys.readouterr().out.splitlines()]
+
+    new = tmp_path / "new"
+    new.mkdir()
+    log = new / "buswatch-agent-a-tethered.log"
+    assert exit_wake.main(_common(new) + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    poller.append_log_lines(log, [_stop_line(41)])  # cycle 1 logs the STOP
+    poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [7])], max_bytes=1)
+    assert (new / "buswatch-agent-a-tethered.log.1").is_file()  # cycle 2 rotated it
+    woke = _woke(new)
+    assert ("fleet-primary", [41]) in woke
+    assert ("agent-a", [7]) in woke
+
+    # Control: a .1 left from an earlier session (no log) is not replayed by the arm.
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "buswatch-agent-a-tethered.log.1").write_text(_stop_line(40) + "\n", "utf-8")
+    assert exit_wake.main(_common(old) + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    poller.append_log_lines(
+        old / "buswatch-agent-a-tethered.log", [poller.format_worklist_line("agent-a", [8])]
+    )
+    woke = _woke(old)
+    assert ("agent-a", [8]) in woke
+    assert ("fleet-primary", [40]) not in woke
+
+    # A rotation between the two snapshots shows one generation in both slots (a hard
+    # link stands in for that instant): it is read once, not twice.
+    race = tmp_path / "race"
+    race.mkdir()
+    rlog = race / "w.log"
+    poller.append_log_lines(rlog, [_stop_line(42)])
+    os.link(rlog, str(rlog) + ".1")
+    pat = exit_wake.re.compile(exit_wake.DEFAULT_PATTERN)
+    hits, cur, note = exit_wake.step(str(rlog), exit_wake.Cursor(0, 0), pat)
+    assert [exit_wake.worklist_ids(h) for h in hits] == [("fleet-primary", [42])]
+    assert note == "log-appeared:rotated"
+    # The cursor round-trips with its prior identity.
+    cpath = str(race / "c.json")
+    sentinel = exit_wake.Cursor(0, 0, prior="12:ab")
+    assert exit_wake.save_cursor(cpath, sentinel)
+    assert exit_wake.load_cursor(cpath) == sentinel

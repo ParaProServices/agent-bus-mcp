@@ -178,11 +178,16 @@ class Cursor:
     written before this field existed) falls back to the id alone.
 
     ``ino == 0`` is the sentinel for "the log did not exist yet", which no real file carries.
+    On the sentinel, ``prior`` is the identity (``"<id>:<head>"``) of the rotated copy
+    ``.1`` that already existed when the waiter armed, if any: that copy is pre-arm history.
+    Any other ``.1`` found later was rotated out of a log created after the arm, so it is
+    unseen and is read (Hermes review of #42, blocking #1).
     """
 
     ino: int
     offset: int
     head: str | None = None
+    prior: str | None = None
 
 
 def load_cursor(path: str) -> Cursor | None:
@@ -204,7 +209,15 @@ def load_cursor(path: str) -> Cursor | None:
         and re.fullmatch(r"(?:[0-9a-f]{2})*", head)
     ):
         return None
-    return Cursor(ino, off, head)
+    prior = d.get("prior")
+    if prior is not None and not (
+        ino == 0
+        and isinstance(prior, str)
+        and len(prior) <= 24 + 2 * HEAD_BYTES
+        and re.fullmatch(r"[0-9]+:(?:[0-9a-f]{2})*", prior)
+    ):
+        return None
+    return Cursor(ino, off, head, prior)
 
 
 _SAVE_TRIES = 20
@@ -240,6 +253,8 @@ def save_cursor(
             rec: dict[str, object] = {"ino": c.ino, "offset": c.offset}
             if c.head is not None:
                 rec["head"] = c.head
+            if c.prior is not None:
+                rec["prior"] = c.prior
             json.dump(rec, f)
             f.flush()
             os.fsync(f.fileno())
@@ -412,6 +427,9 @@ class _Snap:
     def cursor(self, offset: int) -> Cursor:
         return Cursor(self.ino, offset, self.head())
 
+    def identity(self) -> str:
+        return f"{self.ino}:{self.head()}"
+
 
 def _snap(path: str) -> _Snap | None:
     """The file as one handle saw it, or None if it does not exist.
@@ -470,7 +488,12 @@ def _step(
 ) -> tuple[list[str], Cursor, str | None]:
     cur = _snap(log)
     if cur is None:
-        return [], cursor or Cursor(0, 0), "log-missing"
+        if cursor is None:
+            # First run before the log exists: remember which .1 (if any) is already
+            # history, so the first arm reads only a .1 rotated out after this point.
+            rot = _snap(log + ".1")
+            cursor = Cursor(0, 0, prior=None if rot is None else rot.identity())
+        return [], cursor, "log-missing"
     if cursor is None:
         return [], cur.cursor(len(cur.data)), "resync:first-run"
     lines: list[str] = []
@@ -479,6 +502,19 @@ def _step(
     if cursor.ino == 0:
  # Armed before the log existed: everything in it is unseen.
         start, note = 0, "log-appeared"
+        rot = _snap(log + ".1")
+        if rot is not None and rot.identity() != cursor.prior:
+            # A log created after the arm was rotated before this poll read it, so .1 is
+            # unseen too. Older generations, if any, were overwritten and are lost.
+            if rot.holds(cur.cursor(len(cur.data))):
+                # Rotated between the two snapshots: both slots show the same generation.
+                return (
+                    _wakes(_lines(rot.data), pat, benign),
+                    rot.cursor(len(rot.data)),
+                    "log-appeared:rotated",
+                )
+            lines += _lines(rot.data)
+            note = "log-appeared:rotated"
     elif cur.holds(cursor):
         if len(cur.data) < cursor.offset:
  # Same file, now shorter: truncated in place. Re-read from the start.
