@@ -2455,3 +2455,60 @@ def test_s3_a_key_claims_only_its_own_seat_and_machine_inbox(tmp_path: Path) -> 
     assert "mint the service key with `--seat` equal to `--agent`" in doc
     assert "--scope service --machine" in doc
     assert "agent_mismatch" in doc
+
+
+def test_n1_docs_say_an_unparseable_state_file_is_replaced() -> None:
+    """lex-cli-11 N1: only an OS read error leaves the state file untouched (exit 2); a file
+    that reads but does not parse is treated as missing and replaced by the startup save."""
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "does not parse is treated as missing" in doc
+
+
+def test_n2_unopenable_instance_lock_is_a_configuration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """lex-cli-11 N2: exit_wake.acquire_instance_lock returns (True, None) when the lock file
+    cannot be opened, printing "running unlocked"; the poller then exited 5 ("already
+    running"), contradicting both that message and the truth. It now exits 2 and says it
+    does not run unlocked (two pollers would race one state file and log)."""
+    monkeypatch.setattr(exit_wake, "acquire_instance_lock", lambda _path: (True, None))
+    rc = poller.main(["--agent", "agent-a", "--bus-dir", str(tmp_path), "--once"])
+    assert rc == poller.EXIT_USAGE
+    assert "does not run unlocked" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--max-polls", "0"],
+        ["--max-polls", "-1"],
+        ["--max-log-bytes", "-1"],
+        ["--fail-threshold", "-1"],
+    ],
+)
+def test_n3_out_of_range_counts_exit_2(tmp_path: Path, flag: list[str]) -> None:
+    """lex-cli-11 N3: --max-polls 0 still ran a cycle, and a negative --max-log-bytes or
+    --fail-threshold silently meant "off". They are refused like --interval and --timeout;
+    0 stays the documented "off" for the latter two."""
+    dead = f"http://127.0.0.1:{_free_port()}/mcp"  # never the host's real bus
+    argv = ["--agent", "agent-a", "--bus-dir", str(tmp_path), "--bus-url", dead, "--once"]
+    rc = poller.main([*argv, *flag])
+    assert rc == poller.EXIT_USAGE
+    assert not (tmp_path / "buswatch-agent-a.state.json").exists()
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "`--max-log-bytes 0` turns rotation off" in doc
+
+
+def test_n4_bus_dir_that_is_a_file_exits_2(tmp_path: Path) -> None:
+    """lex-cli-11 N4: a --bus-dir naming a file raised an uncaught mkdir error (traceback,
+    exit 1). It is a configuration error: exit 2."""
+    not_a_dir = tmp_path / "file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    assert poller.main(["--agent", "agent-a", "--bus-dir", str(not_a_dir), "--once"]) == (
+        poller.EXIT_USAGE
+    )
+    lock_under_file = ["--lock", str(not_a_dir / "sub" / "a.lock")]
+    rc = poller.main(
+        ["--agent", "agent-a", "--bus-dir", str(tmp_path / "ok"), "--once", *lock_under_file]
+    )
+    assert rc == poller.EXIT_USAGE

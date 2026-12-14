@@ -111,11 +111,19 @@ If you replace the bus database behind the same URL, stop the poller and delete
 with IDs at or below the saved cursor never wake the seat.
 The poller saves its state once at startup and exits with code 2 if it cannot,
 rather than poll without a checkpoint and re-emit the same IDs on every run. It also
-exits with code 2, leaving the file untouched, if a state file exists but cannot be read. `--log`,
+exits with code 2, leaving the file untouched, if a state file exists but cannot be
+read (an OS error). A state file that reads but does not parse is treated as missing
+and replaced by the startup save, which replays still-unread IDs once. `--log`,
 `--lock` and `--state` must name three different files (a checkpoint saved over the log
 would erase the wake it was written after), and neither `--lock` nor `--state` may be the
 rotated log `<log>.1`; the poller exits with code 2 otherwise. It also exits with code 2
-if the worklist log cannot be opened for append at startup.
+if the worklist log cannot be opened for append at startup, if `--bus-dir` or the
+lock's directory cannot be created, or if the instance lock file (`<lock>.instance`)
+cannot be opened: unlike the waiter, the poller does not run unlocked.
+
+`--max-polls` must be at least 1, and `--max-log-bytes` and `--fail-threshold` at
+least 0; any other value exits with code 2. `--max-log-bytes 0` turns rotation off, so
+the log grows without bound; use it only for short runs.
 
 `--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
 so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`

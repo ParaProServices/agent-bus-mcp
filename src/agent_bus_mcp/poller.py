@@ -880,7 +880,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max-log-bytes",
         type=int,
         default=DEFAULT_MAX_LOG_BYTES,
-        help=f"Rotate log to .1 when size reaches this many bytes (default: {DEFAULT_MAX_LOG_BYTES}).",
+        help=(
+            "Rotate log to .1 when size reaches this many bytes; 0 turns rotation off "
+            f"(default: {DEFAULT_MAX_LOG_BYTES})."
+        ),
     )
     ap.add_argument(
         "--fail-threshold",
@@ -939,6 +942,18 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+    # 0 is the documented "off" for rotation and the alert; a negative value only ever
+    # meant "off" by accident, and --max-polls 0 still ran a cycle (lex-cli-11 N3).
+    if (
+        args.max_log_bytes < 0
+        or args.fail_threshold < 0
+        or (args.max_polls is not None and args.max_polls < 1)
+    ):
+        print(
+            "[buspoller] --max-log-bytes and --fail-threshold must be >= 0 and --max-polls >= 1",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     try:
         validate_localhost_url(args.bus_url)
@@ -948,7 +963,11 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     bus_dir = Path(args.bus_dir)
-    bus_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        bus_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:  # a regular file, say (lex-cli-11 N4)
+        print(f"[buspoller] --bus-dir {bus_dir} is not a usable directory: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     log_path = Path(args.log) if args.log else (bus_dir / f"buswatch-{args.agent}-tethered.log")
     lock_path = Path(args.lock) if args.lock else (bus_dir / f"buswatch-{args.agent}.lock")
     state_path = Path(args.state) if args.state else (bus_dir / f"buswatch-{args.agent}.state.json")
@@ -983,9 +1002,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[buspoller] invalid broadcast inbox name: {b_inbox!r}", file=sys.stderr)
             return EXIT_USAGE
 
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(
+            f"[buspoller] lock directory {lock_path.parent} is not usable: {exc}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     instance_lock_path = str(lock_path) + ".instance"
     acquired, instance_fd = exit_wake.acquire_instance_lock(instance_lock_path)
+    if acquired and instance_fd is None:
+        # (True, None): the lock file could not be opened. The waiter fails open and
+        # says "running unlocked"; the poller must not, because two pollers would race
+        # one state file and log. A configuration error, not "already running" (N2).
+        print(
+            f"[buspoller] cannot open instance lock {instance_lock_path}; "
+            "the poller does not run unlocked",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     if not acquired or instance_fd is None:
         if instance_fd is not None:
             exit_wake.release_instance_lock(instance_fd)
