@@ -679,16 +679,19 @@ def test_live_bus_wake_hook_exits_2_through_the_real_waiter(live_bus, tmp_path):
         CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data"),
         PYTHONPATH=str(ROOT / "src"),
     )
-    hook = subprocess.Popen(
-        [sys.executable, str(SCRIPT), "wake", "--budget", "90"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
+    # stdin comes from a file, not a pipe: on POSIX, communicate() flushes a piped stdin
+    # first and raises "flush of closed file" once the test has closed it.
+    hook_input = tmp_path / "hook-input.json"
+    hook_input.write_text(json.dumps({"session_id": "live-1"}), encoding="utf-8")
+    with open(hook_input, "rb") as stdin_file:
+        hook = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "wake", "--budget", "90"],
+            stdin=stdin_file,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
     try:
-        hook.stdin.write(json.dumps({"session_id": "live-1"}).encode())
-        hook.stdin.close()
         deadline = time.time() + 30
         while exit_wake.wake_status(str(bus_dir), "seat-a")[0] != "ARMED":
             assert hook.poll() is None, hook.stderr.read()
