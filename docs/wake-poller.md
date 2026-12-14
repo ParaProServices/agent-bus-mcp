@@ -45,8 +45,14 @@ agent-bus-poller --agent agent-a --once
 
 `--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
 so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`
-runs with `agent-bus-exit-wake`, point the waiter directly at the log file with
-`agent-bus-exit-wake --log <bus-dir>/buswatch-agent-a-tethered.log` instead of `--seat`.
+runs with `agent-bus-exit-wake`, point the waiter directly at the log and cursor files with
+`agent-bus-exit-wake --log <bus-dir>/buswatch-agent-a-tethered.log --cursor <bus-dir>/buswake-agent-a.cursor.json`
+instead of `--seat`.
+
+> **Platform note for daemon mode (`--seat`):** `agent-bus-exit-wake --seat` verifies the
+> daemon liveness lock (`buswatch-<agent>.lock`) using OS process creation times on Linux
+> (`/proc`) and Windows (Win32). On macOS/BSD, run `agent-bus-poller --once` on a timer
+> paired with `agent-bus-exit-wake --log ... --cursor ...`.
 
 ## Keyed (`enforce`) Bus
 

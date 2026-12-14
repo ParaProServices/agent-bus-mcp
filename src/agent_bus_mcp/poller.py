@@ -79,7 +79,7 @@ def _owner_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32" or os.path.isdir("/proc"):
-        return exit_wake._pid_alive(pid, None)
+        return exit_wake._pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -532,8 +532,7 @@ def poll_once(
     stop_check: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Execute one ID-only poll cycle. Returns the list of ``worklist:`` lines written."""
-    cycle_timeout = client.timeout if timeout_s is None else max(0.2, float(timeout_s))
-    cycle_deadline = time.monotonic() + cycle_timeout
+    inbox_timeout = client.timeout if timeout_s is None else max(0.2, float(timeout_s))
     pending_lines: list[str] = []
     errors: list[tuple[str, Exception]] = []
     new_directed_cursor = state.directed_since_id
@@ -543,14 +542,15 @@ def poll_once(
         return stop_check is not None and stop_check()
 
     # 1. Directed inbox (read_inbox_ids, optional read_inbox_status confirmation)
+    directed_ids: list[int] = []
+    cursor = state.directed_since_id
+    directed_deadline = time.monotonic() + inbox_timeout
     try:
-        directed_ids: list[int] = []
-        cursor = state.directed_since_id
         for _ in range(_MAX_PAGES):
             if _stopped():
                 break
             reply = client.read_inbox_ids(
-                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=cycle_deadline
+                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=directed_deadline
             )
             if not isinstance(reply, dict) or reply.get("ok") is not True:
                 raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
@@ -568,14 +568,17 @@ def poll_once(
                 cursor = nxt
             if len(page_ids) < _PAGE_LIMIT or cursor == prev_cursor:
                 break
+    except Exception as exc:  # noqa: BLE001 -- isolate directed error from broadcasts
+        errors.append((agent, exc))
 
-        if directed_ids and not _stopped():
+    if directed_ids and not _stopped():
+        try:
             emit_ids = (
                 _filter_unacked_ids(
                     client,
                     agent,
                     sorted(set(directed_ids)),
-                    deadline=cycle_deadline,
+                    deadline=directed_deadline,
                     stop_check=stop_check,
                 )
                 if verify_status
@@ -585,18 +588,21 @@ def poll_once(
                 pending_lines.append(
                     format_worklist_line(agent, emit_ids, delivery="directed")
                 )
-        if not _stopped() and cursor > new_directed_cursor:
-            new_directed_cursor = cursor
-    except Exception as exc:  # noqa: BLE001 -- isolate directed error from broadcasts
-        errors.append((agent, exc))
+            if cursor > new_directed_cursor:
+                new_directed_cursor = cursor
+        except Exception as exc:  # noqa: BLE001 -- preserve status errors separately
+            errors.append((agent, exc))
+    elif not _stopped() and cursor > new_directed_cursor:
+        new_directed_cursor = cursor
 
     # 2. Optional urgent broadcast inboxes (read_broadcast_wake_ids — zero text, zero ping)
     for b_inbox in broadcast_inboxes:
         if _stopped():
             break
+        b_cursor = state.broadcast_since_ids.get(b_inbox, 0)
+        b_ids: list[int] = []
+        b_deadline = time.monotonic() + inbox_timeout
         try:
-            b_cursor = state.broadcast_since_ids.get(b_inbox, 0)
-            b_ids: list[int] = []
             for _ in range(_MAX_PAGES):
                 if _stopped():
                     break
@@ -604,7 +610,7 @@ def poll_once(
                     b_inbox,
                     since_id=b_cursor,
                     limit=_PAGE_LIMIT,
-                    deadline=cycle_deadline,
+                    deadline=b_deadline,
                 )
                 if not isinstance(reply, dict) or reply.get("ok") is not True:
                     raise ValueError(
@@ -636,24 +642,24 @@ def poll_once(
                         break
                 elif len(page_ids) < _PAGE_LIMIT or b_cursor == prev_b_cursor:
                     break
-
-            if b_ids and not _stopped():
-                # read_broadcast_wake_ids already evaluated wake eligibility and stop
-                # freshness against the server clock; judged_clock=None tells exit_wake
-                # not to re-age this row and avoids an authenticated ping (presence write).
-                pending_lines.append(
-                    format_worklist_line(
-                        b_inbox,
-                        sorted(set(b_ids)),
-                        delivery="broadcast",
-                        judged_clock=None,
-                        include_judged_clock=True,
-                    )
-                )
-            if not _stopped() and b_cursor > state.broadcast_since_ids.get(b_inbox, 0):
-                new_broadcast_cursors[b_inbox] = b_cursor
         except Exception as exc:  # noqa: BLE001 -- isolate per-inbox broadcast error
             errors.append((b_inbox, exc))
+
+        if b_ids and not _stopped():
+            # read_broadcast_wake_ids already evaluated wake eligibility and stop
+            # freshness against the server clock; judged_clock=None tells exit_wake
+            # not to re-age this row and avoids an authenticated ping (presence write).
+            pending_lines.append(
+                format_worklist_line(
+                    b_inbox,
+                    sorted(set(b_ids)),
+                    delivery="broadcast",
+                    judged_clock=None,
+                    include_judged_clock=True,
+                )
+            )
+        if not _stopped() and b_cursor > state.broadcast_since_ids.get(b_inbox, 0):
+            new_broadcast_cursors[b_inbox] = b_cursor
 
     # Emit the entire cycle's worklist lines in a single write (at most one rotation).
     if pending_lines:
@@ -907,7 +913,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "POLL FAILING",
                                 f"agent={args.agent} error={err_name} streak={consecutive_failures}",
                             ),
-                            max_bytes=args.max_log_bytes,
+                            max_bytes=0,
                         )
                     except OSError as log_exc:
                         print(
@@ -931,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
                 append_log_line(
                     log_path,
                     format_status_line("EXIT", f"seat={args.agent} rc={rc}"),
-                    max_bytes=args.max_log_bytes,
+                    max_bytes=0,
                 )
             except OSError:
                 pass

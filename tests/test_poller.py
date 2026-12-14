@@ -599,3 +599,51 @@ def test_once_mode_skips_watcher_lock_and_accepts_canonical_names(
 
     assert poller.main(["--agent", "bad..name", "--bus-dir", str(tmp_path), "--once"]) == poller.EXIT_USAGE
     assert "ping" not in poller.ALLOWED_POLLER_TOOLS
+
+
+def test_owner_alive_and_partial_broadcast_page_preservation(tmp_path: Path) -> None:
+    import os
+
+    # _owner_alive must invoke exit_wake._pid_alive with one argument without TypeError.
+    assert poller._owner_alive(os.getpid()) is True
+    assert poller._owner_alive(0) is False
+
+    class _FlakyBroadcastClient:
+        timeout = 5.0
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read_inbox_ids(self, agent: str, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True, "agent": agent, "ids": [], "next_since_id": 0}
+
+        def read_broadcast_wake_ids(
+            self, inbox: str, *, since_id: int = 0, **_kw: Any
+        ) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "ok": True,
+                    "agent": inbox,
+                    "ids": [77],
+                    "next_since_id": 200,
+                    "scanned": poller._PAGE_LIMIT,
+                    "head_id": 300,
+                }
+            raise TimeoutError("page 2 timed out")
+
+    log_path = tmp_path / "partial.log"
+    state_path = tmp_path / "partial.state.json"
+    state = poller.PollerState()
+    with pytest.raises(TimeoutError, match="page 2"):
+        poller.poll_once(
+            client=_FlakyBroadcastClient(),
+            agent="agent-a",
+            state=state,
+            log_path=log_path,
+            state_path=state_path,
+            broadcast_inboxes=("fleet-primary",),
+        )
+    # Page 1's urgent ID 77 and cursor 200 must both be preserved despite page 2 failing.
+    assert '"message_ids":[77]' in log_path.read_text(encoding="utf-8")
+    assert poller.PollerState.load(state_path).broadcast_since_ids["fleet-primary"] == 200
