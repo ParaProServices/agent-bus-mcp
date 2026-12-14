@@ -12,9 +12,17 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 > `git+https://` command below. Do **not** run `pip install agent-bus-mcp`: that PyPI package
 > (`0.5.1`) is a separate, unrelated project (`alessandrobologna/agent-bus-mcp`).
 >
-> **Upgrading an install made before the rename:** run `pip uninstall agent-bus-mcp` first,
-> then install again. pip treats `agent-bus-server` as a different distribution, so it will
-> not remove the old one, and both would then own the same files.
+> **Upgrading an install made before the rename:** uninstall both names, then install again:
+>
+> ```bash
+> pip uninstall agent-bus-mcp agent-bus-server
+> pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+> ```
+>
+> pip treats `agent-bus-server` as a different distribution, so installing it does not remove
+> `agent-bus-mcp`, and both then own the same files. Uninstalling only `agent-bus-mcp` deletes
+> those shared files, and a plain reinstall from the same URL does not restore them. pip warns
+> about, and skips, a name that is not installed.
 
 ## Why `agent-bus-mcp`?
 
