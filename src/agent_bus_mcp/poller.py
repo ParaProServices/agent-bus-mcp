@@ -880,8 +880,7 @@ def main(argv: list[str] | None = None) -> int:
         and args.timeout > 0
     ):
         print(
-            "[buspoller] --interval must be a finite number >= 0 and --timeout a finite "
-            "number > 0",
+            "[buspoller] --interval must be a finite number >= 0 and --timeout a finite number > 0",
             file=sys.stderr,
         )
         return EXIT_USAGE

@@ -1564,17 +1564,34 @@ def test_d6kmf_checkpoint_is_bound_to_its_seat(
     unread = {"agent-a": [100], "agent-b": [40]}
 
     def _ids(
-        self: Any, agent: str, *, since_id: int = -1, limit: int = 200,
+        self: Any,
+        agent: str,
+        *,
+        since_id: int = -1,
+        limit: int = 200,
         deadline: float | None = None,
     ) -> dict[str, Any]:
         seen.append((agent, since_id))
         ids = [i for i in unread[agent] if i > since_id]
-        return {"ok": True, "agent": agent, "ids": ids, "next_since_id": ids[-1] if ids else since_id}
+        return {
+            "ok": True,
+            "agent": agent,
+            "ids": ids,
+            "next_since_id": ids[-1] if ids else since_id,
+        }
 
     monkeypatch.setattr(poller.IdOnlyBusClient, "read_inbox_ids", _ids)
     state = tmp_path / "shared.state.json"
     for seat in ("agent-a", "agent-b", "agent-b"):
-        argv = ["--agent", seat, "--bus-dir", str(tmp_path / "bus"), "--state", str(state), "--once"]
+        argv = [
+            "--agent",
+            seat,
+            "--bus-dir",
+            str(tmp_path / "bus"),
+            "--state",
+            str(state),
+            "--once",
+        ]
         assert poller.main(argv) == poller.EXIT_OK
     assert seen == [("agent-a", 0), ("agent-b", 0), ("agent-b", 40)]
     assert _logged_ids(tmp_path / "bus" / "buswatch-agent-b-tethered.log", "agent-b") == [40]
@@ -1591,15 +1608,24 @@ def test_d6klx_stop_keeps_completed_broadcast_pages(tmp_path: Path) -> None:
             calls.append(kw["since_id"])
             stop["v"] = True  # SIGTERM lands while page 1 is in flight
             return {
-                "ok": True, "agent": agent, "ids": [77], "next_since_id": 200,
-                "scanned": poller._PAGE_LIMIT, "head_id": 300,
+                "ok": True,
+                "agent": agent,
+                "ids": [77],
+                "next_since_id": 200,
+                "scanned": poller._PAGE_LIMIT,
+                "head_id": 300,
             }
 
     log = tmp_path / "lx.log"
     st = tmp_path / "lx.state.json"
     poller.poll_once(
-        client=_StopMidPaging([]), agent="agent-a", state=poller.PollerState(), log_path=log,
-        state_path=st, broadcast_inboxes=("fleet-primary",), stop_check=lambda: stop["v"],
+        client=_StopMidPaging([]),
+        agent="agent-a",
+        state=poller.PollerState(),
+        log_path=log,
+        state_path=st,
+        broadcast_inboxes=("fleet-primary",),
+        stop_check=lambda: stop["v"],
     )
     assert calls == [0]  # no page requested after the stop
     assert _logged_ids(log, "fleet-primary") == [77]
@@ -1615,8 +1641,19 @@ def test_d6kj6_quickstart_checks_the_prime_saved_its_cursor(
 
     def prime(bus_dir: Path) -> int:
         return exit_wake.main(
-            ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
-             "--liveness-every", "0", "--max-wait", "0", "--no-exit-summary"]
+            [
+                "--seat",
+                "agent-a",
+                "--bus-dir",
+                str(bus_dir),
+                "--bus-url",
+                dead_bus,
+                "--liveness-every",
+                "0",
+                "--max-wait",
+                "0",
+                "--no-exit-summary",
+            ]
         )
 
     missing = tmp_path / "missing"
@@ -1654,8 +1691,9 @@ def test_d6klh_docs_say_to_reset_state_when_the_bus_database_is_replaced(
     detect a database replaced behind the same URL; new IDs at or below the saved
     cursor are skipped. The docs must tell the operator to delete the state file."""
     st = tmp_path / "s.json"
-    poller.PollerState(directed_since_id=500, bus_url=poller.DEFAULT_BUS_URL,
-                       agent="agent-a").save(st)
+    poller.PollerState(directed_since_id=500, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a").save(
+        st
+    )
     # Same URL, same seat: the checkpoint is kept, whatever database now answers.
     kept = poller.PollerState.load(st, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a")
     assert kept.directed_since_id == 500
