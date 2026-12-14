@@ -678,3 +678,46 @@ def test_thread_turn_count_matches_send_time_channel_case_sensitivity(
         assert cnt == 1
     finally:
         inst.close()
+
+
+def test_refused_hop_writes_no_presence_and_keeps_never_seen_warning(
+    tmp_path: Path,
+) -> None:
+    """A hop_limit_exceeded refusal precedes any write, including sender presence."""
+    inst = server.build_server_instance(
+        db_path=tmp_path / "hop_presence.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+        max_hops=8,
+    )
+    try:
+        refused = inst.tools["send_message"](
+            from_agent="never", to_agent="peer", subject="s", body="b", hop=9
+        )
+        assert refused["ok"] is False
+        assert refused["error"] == "hop_limit_exceeded"
+        # Same refusal with an idempotency key that has no stored row.
+        refused_idem = inst.tools["send_message"](
+            from_agent="never",
+            to_agent="peer",
+            subject="s",
+            body="b",
+            hop=9,
+            idempotency_key="k-never-1",
+        )
+        assert refused_idem["ok"] is False
+        assert refused_idem["error"] == "hop_limit_exceeded"
+        with sqlite3.connect(inst.db_path) as conn:
+            msgs = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            presence = conn.execute("SELECT COUNT(*) FROM presence").fetchone()[0]
+        assert msgs == 0
+        assert presence == 0
+
+        reply = inst.tools["send_message"](
+            from_agent="peer", to_agent="never", subject="s", body="b"
+        )
+        assert reply["ok"] is True
+        assert reply["recipient_known"] is False
+        assert "never been seen" in reply["delivery_warning"]
+    finally:
+        inst.close()

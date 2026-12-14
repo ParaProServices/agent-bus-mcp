@@ -4042,6 +4042,28 @@ class AuthenticatedBusInstance:
                     "detail": "hop must be a non-negative integer",
                 }
             hop_val = int(hop)
+            if inst.max_hops > 0 and hop_val > inst.max_hops:
+                # Refuse before any write, including the sender-presence touch below.
+                # Only an idempotent retry whose key is already stored proceeds: the
+                # transaction then deduplicates it (or reports a conflict) and re-checks
+                # the hop under BEGIN IMMEDIATE.
+                prior_key_stored = False
+                if idem_val is not None:
+                    with inst._conn() as c:
+                        prior_key_stored = (
+                            c.execute(
+                                "SELECT 1 FROM messages WHERE from_agent=? AND idempotency_key=?",
+                                (eff_from, idem_val),
+                            ).fetchone()
+                            is not None
+                        )
+                if not prior_key_stored:
+                    return {
+                        "ok": False,
+                        "error": "hop_limit_exceeded",
+                        "hop": hop_val,
+                        "max_hops": inst.max_hops,
+                    }
 
             auth_principal = p.principal_id if p is not None else None
             auth_kid = p.key_id if p is not None else None
