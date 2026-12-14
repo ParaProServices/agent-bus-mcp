@@ -2,14 +2,19 @@
 
 `agent-bus-poller` is the companion daemon for `agent-bus-exit-wake`. Together they wake
 an idle agent when directed mail or an urgent broadcast arrives **without burning idle
-LLM turns and without ever exposing untrusted message text to the wake pipeline**.
+LLM turns**. The poller itself never fetches message text: it reads IDs only, and the log
+it writes carries IDs only. See [What reads message text](#what-reads-message-text) for
+the one header read the waiter makes.
 
 ## How It Works
 
 1. `agent-bus-poller` polls the local `agent-bus-mcp` server over Streamable HTTP using
    only ID-only MCP tools (`read_inbox_ids`, `read_inbox_status`, and
    `read_broadcast_wake_ids`). It never calls `read_inbox`, `get_message`, or `ping`
-   (so polling under a seat key never mutates `presence.last_seen`).
+   (so polling under a seat key never mutates `presence.last_seen`). The default endpoint
+   is `http://127.0.0.1:8765/mcp`, the address the bus binds by default. Prefer it to
+   `localhost`: on Windows `localhost` resolves to `::1` first, and a refused connect
+   there cost about 2 s of each call's budget.
 2. Whenever new un-acked IDs arrive, it appends newline-delimited `worklist:` JSON lines
    to `<bus-dir>/buswatch-<agent>-tethered.log` in a single cycle write (rotating to `.1`
    at most once per cycle when the log reaches `--max-log-bytes`).
@@ -20,8 +25,8 @@ LLM turns and without ever exposing untrusted message text to the wake pipeline*
 
 ## Quickstart
 
-Start the bus, start the poller for `agent-a`, drain any existing unread mail on first
-startup, and arm the exit-to-wake waiter:
+Start the bus, start the poller for `agent-a`, then on first startup prime the waiter's
+cursor, drain any existing unread mail, and arm the exit-to-wake waiter, in that order:
 
 ```bash
 # Terminal 1: start the local bus
@@ -30,18 +35,39 @@ agent-bus-mcp
 # Terminal 2: start the ID-only poller daemon for agent-a (with urgent broadcast support)
 agent-bus-poller --agent agent-a --include-broadcast --interval 5
 
-# Terminal 3 (or agent background command): block until new mail arrives
-# Note: on its very first run (no cursor file yet), agent-bus-exit-wake seeks to EOF,
-# so your agent should call read_inbox(unread_only=True) once at session start before
-# arming the waiter.
-agent-bus-exit-wake --seat agent-a
+# Terminal 3 (or agent background command):
+# 1. Prime: on its very first run (no cursor file yet) agent-bus-exit-wake seeks to EOF.
+#    --max-wait 0 saves that cursor and returns at once (rc 1), so any line written
+#    after this point is seen by the next arm.
+agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp --max-wait 0
+# 2. Drain: the agent reads its unread mail once, naming its inbox (an unkeyed bus
+#    refuses a read with no agent):  read_inbox(agent="agent-a", unread_only=True)
+# 3. Arm: block until new mail arrives.
+agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp
 ```
+
+Draining before the first prime leaves a gap: an ID that arrives between the drain and
+the first arm is written before the waiter's EOF seek, so the waiter skips it. Priming
+first closes it; an ID the drain also read may then wake the agent once more.
+
+Seat and broadcast inbox names must match the grammar `agent-bus-exit-wake` accepts:
+lowercase letters, digits and hyphens, starting with a letter or digit, 2 to 41
+characters. The poller refuses any other name at startup (exit code 2), because the waiter
+would drop every line written for it.
 
 Single-shot mode (useful for smoke checks or cron/systemd timers):
 
 ```bash
 agent-bus-poller --agent agent-a --once
 ```
+
+`--timeout` bounds one whole poll cycle (every inbox), not each request.
+
+Cursor state is saved in `<bus-dir>/buswatch-<agent>.state.json` together with the bus
+URL. A state file saved against a different `--bus-url` is discarded, because message IDs
+are per bus; the first cycle after a change can therefore re-emit IDs that are still
+unread. The poller saves its state once at startup and exits with code 2 if it cannot,
+rather than poll without a checkpoint and re-emit the same IDs on every run.
 
 `--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
 so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`
@@ -79,3 +105,16 @@ readable permissions or ACLs) and never writes token material to logs or stderr.
 > makes unauthenticated local bus calls for its optional ack-check and exit summary. Under
 > `enforce` mode, pass `--no-exit-summary`; the ack-check fails open and wakes your agent
 > normally so the agent's authenticated MCP client reads the inbox.
+
+## What reads message text
+
+The poller never reads message text: no subject, body, thread or sender. Its log lines and
+state file carry inbox names and message IDs only. `read_broadcast_wake_ids` decides on the
+server which broadcasts are urgent and returns their IDs only.
+
+`agent-bus-exit-wake --seat` makes one read of its own when every line it is about to wake
+on is a machine-broadcast line: a `read_broadcast_headers` call on the machine inbox. That
+reply carries each broadcast's `thread` and `subject` (never a body). The waiter uses them
+only to decide whether the broadcast wakes the seat and never prints them. So message text
+does reach the waiter process, as broadcast headers, but is not written to the log, the
+state file or the waiter's output.

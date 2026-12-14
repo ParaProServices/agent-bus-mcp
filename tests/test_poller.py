@@ -591,7 +591,9 @@ def test_once_mode_skips_watcher_lock_and_accepts_canonical_names(
         "read_inbox_ids",
         lambda self, agent, **_kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
     )
-    for valid_name in ("a", "agent_worker", "worker.1"):
+    # Canonical for the poller means canonical for agent-bus-exit-wake too (review N3):
+    # "a", "agent_worker" and "worker.1" are refused now; see the N3 test below.
+    for valid_name in ("ab", "agent-worker", "worker-1"):
         bus_dir = tmp_path / f"run-{valid_name}"
         rc = poller.main(["--agent", valid_name, "--bus-dir", str(bus_dir), "--once"])
         assert rc == poller.EXIT_OK
@@ -647,3 +649,563 @@ def test_owner_alive_and_partial_broadcast_page_preservation(tmp_path: Path) -> 
     # Page 1's urgent ID 77 and cursor 200 must both be preserved despite page 2 failing.
     assert '"message_ids":[77]' in log_path.read_text(encoding="utf-8")
     assert poller.PollerState.load(state_path).broadcast_since_ids["fleet-primary"] == 200
+
+
+# --------------------------------------------------------------------------------------
+# Round-3 review fold (PR #42): each test below reproduces one review finding.
+
+
+def _logged_ids(log_path: Path, inbox: str) -> list[int]:
+    """Every message ID the log's well-formed ``worklist:`` lines carry for *inbox*."""
+    out: list[int] = []
+    if not log_path.exists():
+        return out
+    for ln in log_path.read_text(encoding="utf-8").splitlines():
+        parsed = exit_wake.worklist_ids(ln)
+        if parsed is not None and parsed[0] == inbox:
+            out.extend(parsed[1])
+    return out
+
+
+class _FakeBus(poller.IdOnlyBusClient):
+    """In-memory ID-only bus: unread directed IDs, optional slow ID pages, scripted status."""
+
+    def __init__(
+        self,
+        unread: Any,
+        *,
+        page_delay: float = 0.0,
+        status_hook: Any = None,
+        status_override: Any = None,
+    ) -> None:
+        super().__init__("http://127.0.0.1:8765/mcp")
+        self.unread = sorted(unread)
+        self.page_delay = page_delay
+        self.status_hook = status_hook
+        self.status_override = status_override
+
+    def read_inbox_ids(
+        self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+    ) -> dict[str, Any]:
+        if self.page_delay:
+            if deadline is not None and time.monotonic() + self.page_delay > deadline:
+                # Loop: a single sleep can return a few ms early on Windows.
+                while time.monotonic() <= deadline:
+                    time.sleep(max(0.001, deadline - time.monotonic()))
+                raise TimeoutError("bus poll deadline passed")
+            time.sleep(self.page_delay)
+        ids = [i for i in self.unread if i > max(since_id, 0)][:limit]
+        return {
+            "ok": True,
+            "agent": agent,
+            "ids": ids,
+            "next_since_id": ids[-1] if ids else since_id,
+        }
+
+    def read_inbox_status(
+        self, agent: str, ids: list[int], *, deadline: float | None = None
+    ) -> dict[str, Any]:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("bus poll deadline passed")
+        if self.status_override is not None:
+            reply = self.status_override(agent, ids)
+        else:
+            asked = sorted(set(ids))
+            reply = {
+                "ok": True,
+                "agent": agent,
+                "rows": [
+                    {"id": i, "acked": False, "done": False} for i in asked if i in self.unread
+                ],
+                "missing": [i for i in asked if i not in self.unread],
+            }
+        if self.status_hook is not None:
+            self.status_hook()
+        return reply
+
+    def read_broadcast_wake_ids(
+        self, agent: str, *, since_id: int = -1, limit: int = 200, deadline: float | None = None
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "agent": agent,
+            "ids": [],
+            "next_since_id": max(since_id, 0),
+            "scanned": 0,
+            "head_id": 0,
+        }
+
+
+def test_b1_default_bus_url_is_ipv4_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B1: ``localhost`` resolves to ``::1`` first on Windows; the bus binds 127.0.0.1."""
+    monkeypatch.delenv("BUSWATCH_TETHER_BUS_URL", raising=False)
+    assert poller.DEFAULT_BUS_URL == "http://127.0.0.1:8765/mcp"
+    assert poller._parse_args(["--agent", "agent-a"]).bus_url == "http://127.0.0.1:8765/mcp"
+
+
+def test_b1_localhost_address_fallback_is_paid_once_not_per_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: a slow-refused ``::1`` must not be paid on every POST of one call's budget.
+
+    Simulates this Windows host: ``localhost`` resolves to ``::1`` first and a refused
+    connect to it takes a while (2.05 s measured; 0.6 s here). One tool call is three POSTs
+    (initialize, notifications/initialized, tools/call), so paying the fallback on each
+    one exceeded the budget even though 127.0.0.1 answered at once.
+    """
+    port = _free_port()
+    inst = server.build_server_instance(
+        db_path=tmp_path / "bus.db",
+        mode="off",
+        host="127.0.0.1",
+        port=port,
+        log_dir=tmp_path / "logs",
+    )
+    with _LiveBusServer(inst, port):
+        sent = inst.tools["send_message"](
+            from_agent="peer", to_agent="agent-a", subject="s", body="b", thread="t"
+        )
+        assert sent["ok"] is True
+
+        real_socket = socket.socket
+        real_gai = socket.getaddrinfo
+
+        class _SlowRefusedV6(real_socket):  # type: ignore[misc,valid-type]
+            def connect(self, address: Any) -> None:
+                if self.family == socket.AF_INET6:
+                    time.sleep(0.6)
+                    raise ConnectionRefusedError(10061, "refused (simulated ::1)")
+                return super().connect(address)
+
+        def _gai(host: Any, port_: Any, *args: Any, **kwargs: Any) -> Any:
+            if host == "localhost":
+                return [
+                    (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port_, 0, 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_)),
+                ]
+            return real_gai(host, port_, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "socket", _SlowRefusedV6)
+        monkeypatch.setattr(socket, "getaddrinfo", _gai)
+        client = poller.IdOnlyBusClient(f"http://localhost:{port}/mcp", timeout=1.5)
+        reply = client.read_inbox_ids("agent-a", since_id=0)
+        monkeypatch.undo()
+    assert reply["ids"] == [sent["message_id"]]
+
+
+def test_b2_stop_after_partial_status_reply_checkpoints_only_verified_ids(
+    tmp_path: Path,
+) -> None:
+    """B2: a stop after the first status reply must not checkpoint past unverified IDs."""
+    stop = {"v": False}
+    client = _FakeBus(range(1, 202), status_hook=lambda: stop.__setitem__("v", True))
+    log = tmp_path / "b2.log"
+    st = tmp_path / "b2.state.json"
+    poller.poll_once(
+        client=client,
+        agent="agent-a",
+        state=poller.PollerState(),
+        log_path=log,
+        state_path=st,
+        verify_status=True,
+        stop_check=lambda: stop["v"],
+    )
+    assert _logged_ids(log, "agent-a") == list(range(1, 201))
+    assert poller.PollerState.load(st).directed_since_id == 200
+
+    # Restart: a fresh run must still deliver ID 201.
+    stop["v"] = False
+    client.status_hook = None
+    poller.poll_once(
+        client=client,
+        agent="agent-a",
+        state=poller.PollerState.load(st),
+        log_path=log,
+        state_path=st,
+        verify_status=True,
+    )
+    assert _logged_ids(log, "agent-a") == list(range(1, 202))
+    assert poller.PollerState.load(st).directed_since_id == 201
+
+
+def test_n2_slow_second_id_page_does_not_block_verified_first_page(tmp_path: Path) -> None:
+    """N2: a timeout on ID page 2 must not leave page 1 unverified on every cycle."""
+    client = _FakeBus(range(1, 202), page_delay=0.23)
+    state = poller.PollerState()
+    log = tmp_path / "n2.log"
+    for _ in range(3):
+        try:
+            poller.poll_once(
+                client=client,
+                agent="agent-a",
+                state=state,
+                log_path=log,
+                state_path=tmp_path / "n2.state.json",
+                verify_status=True,
+                timeout_s=0.4,
+            )
+        except Exception:  # noqa: BLE001 -- a timed-out page is expected on cycle 1
+            pass
+    assert _logged_ids(log, "agent-a") == list(range(1, 202))
+    assert state.directed_since_id == 201
+
+
+def test_n4_directed_cursor_never_passes_the_last_id_seen(tmp_path: Path) -> None:
+    """N4: ``next_since_id`` beyond the IDs actually returned is not trusted."""
+
+    class _Overshoot(_FakeBus):
+        def read_inbox_ids(self, agent: str, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True, "agent": agent, "ids": list(self.unread), "next_since_id": 50}
+
+    empty = poller.PollerState()
+    poller.poll_once(
+        client=_Overshoot([]),
+        agent="agent-a",
+        state=empty,
+        log_path=tmp_path / "n4.log",
+        state_path=tmp_path / "n4.state.json",
+    )
+    assert empty.directed_since_id == 0
+
+    one = poller.PollerState()
+    poller.poll_once(
+        client=_Overshoot([3]),
+        agent="agent-a",
+        state=one,
+        log_path=tmp_path / "n4b.log",
+        state_path=tmp_path / "n4b.state.json",
+    )
+    assert _logged_ids(tmp_path / "n4b.log", "agent-a") == [3]
+    assert one.directed_since_id == 3
+
+
+def test_5_incomplete_status_row_wakes_instead_of_consuming(tmp_path: Path) -> None:
+    """#5: a status row without a boolean ``acked`` is doubt, and doubt wakes."""
+    client = _FakeBus(
+        [1],
+        status_override=lambda agent, ids: {
+            "ok": True,
+            "agent": agent,
+            "rows": [{"id": 1}],
+            "missing": [],
+        },
+    )
+    log = tmp_path / "inc.log"
+    poller.poll_once(
+        client=client,
+        agent="agent-a",
+        state=poller.PollerState(),
+        log_path=log,
+        verify_status=True,
+    )
+    assert _logged_ids(log, "agent-a") == [1]
+
+
+def test_5_foreign_status_row_never_substitutes_an_id(tmp_path: Path) -> None:
+    """#5: a row for an ID that was not asked about is ignored; the asked ID still wakes."""
+    client = _FakeBus(
+        [1],
+        status_override=lambda agent, ids: {
+            "ok": True,
+            "agent": agent,
+            "rows": [{"id": 99, "acked": False, "done": False}],
+            "missing": [],
+        },
+    )
+    log = tmp_path / "foreign.log"
+    poller.poll_once(
+        client=client,
+        agent="agent-a",
+        state=poller.PollerState(),
+        log_path=log,
+        verify_status=True,
+    )
+    assert _logged_ids(log, "agent-a") == [1]
+
+
+def test_5_status_reply_for_another_inbox_is_refused(tmp_path: Path) -> None:
+    """#5: a status reply answered for a different inbox is a protocol fault."""
+    client = _FakeBus(
+        [1],
+        status_override=lambda agent, ids: {
+            "ok": True,
+            "agent": "agent-b",
+            "rows": [{"id": 1, "acked": True, "done": False}],
+            "missing": [],
+        },
+    )
+    state = poller.PollerState()
+    with pytest.raises(ValueError, match="different inbox"):
+        poller.poll_once(
+            client=client,
+            agent="agent-a",
+            state=state,
+            log_path=tmp_path / "x.log",
+            verify_status=True,
+        )
+    assert state.directed_since_id == 0
+
+    # Control: a well-formed acked row is suppressed and its ID is consumed.
+    acked = _FakeBus(
+        [1],
+        status_override=lambda agent, ids: {
+            "ok": True,
+            "agent": agent,
+            "rows": [{"id": 1, "acked": True, "done": False}],
+            "missing": [],
+        },
+    )
+    ok_state = poller.PollerState()
+    poller.poll_once(
+        client=acked,
+        agent="agent-a",
+        state=ok_state,
+        log_path=tmp_path / "y.log",
+        verify_status=True,
+    )
+    assert _logged_ids(tmp_path / "y.log", "agent-a") == []
+    assert ok_state.directed_since_id == 1
+
+
+def test_3_stop_behind_2000_routine_broadcasts_is_reached_in_one_cycle(
+    tmp_path: Path,
+) -> None:
+    """#3: a STOP behind the old ten-page cap must be reached while it is still fresh."""
+
+    class _Deep(_FakeBus):
+        def read_broadcast_wake_ids(
+            self,
+            agent: str,
+            *,
+            since_id: int = -1,
+            limit: int = 200,
+            deadline: float | None = None,
+        ) -> dict[str, Any]:
+            since = max(since_id, 0)
+            hi = min(since + limit, 2001)
+            return {
+                "ok": True,
+                "agent": agent,
+                "ids": [2001] if hi == 2001 and since < 2001 else [],
+                "next_since_id": hi if hi > since else since_id,
+                "scanned": max(0, hi - since),
+                "head_id": 2001,
+            }
+
+    state = poller.PollerState()
+    lines = poller.poll_once(
+        client=_Deep([]),
+        agent="agent-a",
+        state=state,
+        log_path=tmp_path / "deep.log",
+        broadcast_inboxes=("fleet-primary",),
+    )
+    assert any(exit_wake.worklist_ids(ln) == ("fleet-primary", [2001]) for ln in lines)
+    assert state.broadcast_since_ids["fleet-primary"] == 2001
+
+
+def test_6_cursor_saved_against_one_bus_does_not_suppress_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6: poller state is keyed by bus, so bus B's fresh ID 1 is not suppressed."""
+    seen: list[tuple[str, int]] = []
+
+    def _ids(
+        self: Any,
+        agent: str,
+        *,
+        since_id: int = -1,
+        limit: int = 200,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        seen.append((self.bus_url, since_id))
+        ids = [1] if since_id < 1 else []
+        return {
+            "ok": True,
+            "agent": agent,
+            "ids": ids,
+            "next_since_id": ids[-1] if ids else since_id,
+        }
+
+    monkeypatch.setattr(poller.IdOnlyBusClient, "read_inbox_ids", _ids)
+    bus_dir = tmp_path / "keyed"
+    bus_a, bus_b = "http://127.0.0.1:18001/mcp", "http://127.0.0.1:18002/mcp"
+    for url in (bus_a, bus_b, bus_b):
+        argv = ["--agent", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", url, "--once"]
+        assert poller.main(argv) == poller.EXIT_OK
+    assert seen == [(bus_a, 0), (bus_b, 0), (bus_b, 1)]
+    assert _logged_ids(bus_dir / "buswatch-agent-a-tethered.log", "agent-a") == [1, 1]
+
+
+def test_8_unwritable_checkpoint_refuses_to_emit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#8: with no durable checkpoint, single-shot runs must not replay the same ID."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [5], "next_since_id": 5},
+    )
+    bus_dir = tmp_path / "ro"
+    state_dir = tmp_path / "state-is-a-directory"
+    state_dir.mkdir()
+    for _ in range(2):
+        rc = poller.main(
+            ["--agent", "agent-a", "--bus-dir", str(bus_dir), "--state", str(state_dir), "--once"]
+        )
+        assert rc != poller.EXIT_OK
+    assert _logged_ids(bus_dir / "buswatch-agent-a-tethered.log", "agent-a") == []
+
+
+def test_9_append_after_torn_tail_keeps_the_new_line_intact(tmp_path: Path) -> None:
+    """#9: a batch appended after an unterminated fragment must not join it."""
+    log = tmp_path / "torn.log"
+    log.write_bytes(b'2026-12-14T00:00:00Z [pid 1] worklist: {"inbox":"agent-a","mess')
+    poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [5])])
+    assert _logged_ids(log, "agent-a") == [5]
+
+
+def test_12_one_deadline_bounds_the_whole_poll_cycle(tmp_path: Path) -> None:
+    """#12: every call of one cycle shares one deadline, not a fresh one per inbox."""
+    deadlines: list[float] = []
+
+    class _Slow(_FakeBus):
+        def read_inbox_ids(self, agent: str, **kw: Any) -> dict[str, Any]:
+            deadlines.append(kw["deadline"])
+            return {"ok": True, "agent": agent, "ids": [], "next_since_id": 0}
+
+        def read_broadcast_wake_ids(self, agent: str, **kw: Any) -> dict[str, Any]:
+            deadlines.append(kw["deadline"])
+            time.sleep(0.16)
+            return {
+                "ok": True,
+                "agent": agent,
+                "ids": [],
+                "next_since_id": 0,
+                "scanned": 0,
+                "head_id": 0,
+            }
+
+    start = time.monotonic()
+    poller.poll_once(
+        client=_Slow([]),
+        agent="agent-a",
+        state=poller.PollerState(),
+        log_path=tmp_path / "dl.log",
+        broadcast_inboxes=("b-one", "b-two", "b-three"),
+        timeout_s=0.4,
+    )
+    assert len(deadlines) == 4
+    assert max(deadlines) <= start + 0.4 + 0.05
+
+
+def test_n5_poll_failing_lines_rotate_the_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N5: a status-only outage must not grow the log past --max-log-bytes unrotated."""
+
+    def _timeout(self: Any, *_a: Any, **_k: Any) -> dict[str, Any]:
+        raise TimeoutError("bus poll deadline passed")
+
+    monkeypatch.setattr(poller.IdOnlyBusClient, "read_inbox_ids", _timeout)
+    bus_dir = tmp_path / "n5"
+    rc = poller.main(
+        [
+            "--agent",
+            "agent-a",
+            "--bus-dir",
+            str(bus_dir),
+            "--interval",
+            "0",
+            "--fail-threshold",
+            "1",
+            "--max-log-bytes",
+            "128",
+            "--max-polls",
+            "30",
+        ]
+    )
+    assert rc == poller.EXIT_OK
+    log = bus_dir / "buswatch-agent-a-tethered.log"
+    assert (bus_dir / "buswatch-agent-a-tethered.log.1").is_file()
+    assert log.stat().st_size < 400
+
+
+def test_n6_exit_line_records_the_real_rc_when_lock_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N6: the EXIT line must carry the rc the process actually returns."""
+    monkeypatch.setattr(poller, "write_watcher_lock", lambda *_a, **_k: False)
+    bus_dir = tmp_path / "n6"
+    rc = poller.main(["--agent", "agent-a", "--bus-dir", str(bus_dir)])
+    assert rc == poller.EXIT_POLL_ERROR
+    text = (bus_dir / "buswatch-agent-a-tethered.log").read_text(encoding="utf-8")
+    assert f"EXIT: seat=agent-a rc={poller.EXIT_POLL_ERROR}" in text
+
+
+def test_n3_poller_and_exit_wake_share_one_seat_grammar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N3: a seat the poller accepts must be one ``agent-bus-exit-wake --seat`` can arm."""
+    import re
+
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **_kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    for name in ("a", "agent_worker", "worker.1", "a" * 42, "agent-ok", "a" * 41, "ext-x"):
+        assert poller._valid_agent_name(name) is bool(re.fullmatch(exit_wake._SEAT_RE, name))
+    for bad in ("a", "agent_worker", "worker.1", "a" * 42):
+        argv = ["--agent", bad, "--bus-dir", str(tmp_path / "n3"), "--once"]
+        assert poller.main(argv) == poller.EXIT_USAGE
+    ok = ["--agent", "agent-ok", "--bus-dir", str(tmp_path / "n3"), "--once"]
+    assert poller.main(ok) == poller.EXIT_OK
+    # Broadcast inbox names go into worklist lines too, so they obey the same grammar.
+    assert poller.main(ok + ["--broadcast-inbox", "fleet.primary"]) == poller.EXIT_USAGE
+
+
+_DOC = Path(__file__).resolve().parents[1] / "docs" / "wake-poller.md"
+
+
+def test_2_documented_startup_primes_the_waiter_before_the_drain(tmp_path: Path) -> None:
+    """#2: an ID written between the drain and the first arm must still wake.
+
+    A first-ever arm seeks to EOF, so the documented order is: prime the waiter's cursor
+    (``--max-wait 0``), drain the inbox with an explicit ``agent``, then arm.
+    """
+    doc = _DOC.read_text(encoding="utf-8")
+    assert "--max-wait 0" in doc
+    assert 'read_inbox(agent="agent-a", unread_only=True)' in doc
+
+    bus_dir = tmp_path / "prime"
+    bus_dir.mkdir()
+    log = bus_dir / "buswatch-agent-a-tethered.log"
+    assert poller.write_watcher_lock(bus_dir / "buswatch-agent-a.lock", "agent-a")
+    poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [1])])
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+    common = [
+        "--seat",
+        "agent-a",
+        "--bus-dir",
+        str(bus_dir),
+        "--bus-url",
+        dead_bus,
+        "--no-exit-summary",
+        "--interval",
+        "0.05",
+    ]
+
+    # 1. prime: saves the cursor at EOF and returns without waking on old line 1.
+    assert exit_wake.main(common + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    # 2. (drain happens here) then ID 7 arrives before the arm.
+    poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [7])])
+    # 3. arm: wakes on ID 7.
+    assert exit_wake.main(common + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
+
+
+def test_10_docs_name_the_waiters_broadcast_header_read() -> None:
+    """#10: the docs must not promise zero message text across the whole pipeline."""
+    doc = _DOC.read_text(encoding="utf-8")
+    assert "read_broadcast_headers" in doc
+    assert "without ever exposing untrusted message text" not in doc

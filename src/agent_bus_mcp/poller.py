@@ -33,6 +33,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -43,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_bus_mcp import auth_client, auth_server, exit_wake
+from agent_bus_mcp import auth_client, exit_wake
 
 ALLOWED_POLLER_TOOLS: frozenset[str] = frozenset(
     {
@@ -53,14 +54,19 @@ ALLOWED_POLLER_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_BUS_URL = exit_wake.DEFAULT_BUS_URL
+# 127.0.0.1, not localhost: the bus binds 127.0.0.1 by default, and on Windows ``localhost``
+# resolves to ``::1`` first, where a refused connect took 2.05 s of a 5 s call budget.
+DEFAULT_BUS_URL = "http://127.0.0.1:8765/mcp"
 DEFAULT_INTERVAL_S = 5.0
 DEFAULT_TIMEOUT_S = 5.0
 DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
 _PAGE_LIMIT = 200
 _MAX_PAGES = 10
-_AGENT_RE = auth_server.SEAT_NAME_RE
+# Broadcast pages are scanned rows, not hits: a STOP can sit behind thousands of routine
+# rows and age out (6 h) between cycles, so paging continues to the head within the cycle
+# deadline. This cap only guards against a server that never reaches its own head.
+_MAX_BROADCAST_PAGES = 1000
 _BUS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 EXIT_OK = 0
@@ -71,7 +77,9 @@ EXIT_ALREADY_RUNNING = 5
 
 
 def _valid_agent_name(name: str) -> bool:
-    return bool(_AGENT_RE.fullmatch(name)) and ".." not in name
+    """True only for a name ``agent-bus-exit-wake`` accepts, as ``--seat`` and as a worklist
+    ``inbox``: the poller writes lines for that waiter, which drops any other name."""
+    return re.fullmatch(exit_wake._SEAT_RE, name) is not None
 
 
 def _owner_alive(pid: int) -> bool:
@@ -185,6 +193,8 @@ class IdOnlyBusClient:
         self._bearer_token = bearer_token
         self._session_id: str | None = None
         self._req_id = 0
+        # The loopback address that last connected, tried first (exit_wake._local_opener).
+        self._addr_pin: dict = {}
 
     def _next_id(self) -> int:
         self._req_id += 1
@@ -265,7 +275,7 @@ class IdOnlyBusClient:
         )
         if effective_deadline - time.monotonic() <= 0:
             raise TimeoutError("bus poll deadline passed")
-        opener = exit_wake._local_opener(effective_deadline)
+        opener = exit_wake._local_opener(effective_deadline, pin=self._addr_pin)
         last_exc: Exception | None = None
         # Retry once with a fresh session if a server restart invalidated Mcp-Session-Id.
         for attempt in range(2):
@@ -357,15 +367,21 @@ class PollerState:
     directed_since_id: int = 0
     broadcast_since_ids: dict[str, int] = field(default_factory=dict)
     dirty: bool = field(default=False, repr=False, compare=False)
+    bus_url: str | None = None
 
     @classmethod
-    def load(cls, path: str | Path) -> PollerState:
+    def load(cls, path: str | Path, bus_url: str | None = None) -> PollerState:
+        """Load cursors from *path*. With *bus_url*, cursors saved against any other bus
+        (or with no bus recorded) are discarded: message IDs are per bus, so a cursor from
+        bus A would suppress bus B's fresh IDs. Starting over replays unread IDs once."""
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError):
-            return cls()
+            return cls(bus_url=bus_url)
         if not isinstance(raw, dict):
-            return cls()
+            return cls(bus_url=bus_url)
+        if bus_url is not None and raw.get("bus_url") != bus_url:
+            return cls(bus_url=bus_url)
         d_since = raw.get("directed_since_id")
         if type(d_since) is not int or d_since < 0:
             d_since = 0
@@ -375,17 +391,17 @@ class PollerState:
             for k, v in b_raw.items():
                 if isinstance(k, str) and type(v) is int and v >= 0:
                     b_map[k] = v
-        return cls(directed_since_id=d_since, broadcast_since_ids=b_map)
+        return cls(directed_since_id=d_since, broadcast_since_ids=b_map, bus_url=bus_url)
 
     def save(self, path: str | Path) -> bool:
-        return _atomic_write_json(
-            path,
-            {
-                "version": 1,
-                "directed_since_id": self.directed_since_id,
-                "broadcast_since_ids": dict(sorted(self.broadcast_since_ids.items())),
-            },
-        )
+        payload: dict[str, Any] = {
+            "version": 1,
+            "directed_since_id": self.directed_since_id,
+            "broadcast_since_ids": dict(sorted(self.broadcast_since_ids.items())),
+        }
+        if self.bus_url is not None:
+            payload["bus_url"] = self.bus_url
+        return _atomic_write_json(path, payload)
 
 
 def format_worklist_line(
@@ -454,6 +470,16 @@ def append_log_lines(
                 # Another reader briefly held the file; keep appending rather than drop a wake.
                 pass
     payload = "".join(line.rstrip("\r\n") + "\n" for line in lines).encode("utf-8")
+    try:
+        with open(target, "rb") as f:
+            if f.seek(0, os.SEEK_END) > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    # A torn tail (a writer died mid-line) would swallow this batch's first
+                    # line into one unparseable line; end the fragment first.
+                    payload = b"\n" + payload
+    except FileNotFoundError:
+        pass
     with open(target, "ab") as f:
         f.write(payload)
         f.flush()
@@ -488,34 +514,46 @@ def write_watcher_lock(lock_path: str | Path, agent: str, *, pid: int | None = N
     )
 
 
-def _filter_unacked_ids(
+def _unacked_or_doubtful(
     client: IdOnlyBusClient,
     agent: str,
     ids: list[int],
     *,
     deadline: float | None = None,
-    stop_check: Callable[[], bool] | None = None,
 ) -> list[int]:
-    """Double-check IDs via ``read_inbox_status`` and keep only un-acked ones."""
-    unacked: list[int] = []
-    for start in range(0, len(ids), _PAGE_LIMIT):
-        if stop_check is not None and stop_check():
-            return sorted(set(unacked))
-        chunk = ids[start : start + _PAGE_LIMIT]
-        reply = client.read_inbox_status(agent, chunk, deadline=deadline)
-        if not isinstance(reply, dict) or reply.get("ok") is not True:
-            raise ValueError("read_inbox_status not ok")
-        rows = reply.get("rows")
-        if not isinstance(rows, list):
-            raise ValueError("read_inbox_status missing rows")
-        for row in rows:
-            if (
-                isinstance(row, dict)
-                and type(row.get("id")) is int
-                and row.get("acked") is False
-            ):
-                unacked.append(int(row["id"]))
-    return sorted(set(unacked))
+    """Check one page (at most ``_PAGE_LIMIT``) of IDs with ``read_inbox_status``.
+
+    Returns the IDs to emit. An ID is dropped only on definite evidence: exactly one
+    well-formed row for it with ``acked`` true, or no row and a listing in ``missing``. An
+    incomplete or duplicated row, or an ID the reply does not account for, is doubt, and
+    doubt wakes. Rows for IDs that were not asked about are ignored, so they can never
+    stand in for one that was. A reply that is not ok, or answers for another inbox, raises.
+    """
+    reply = client.read_inbox_status(agent, ids, deadline=deadline)
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        raise ValueError("read_inbox_status not ok")
+    if reply.get("agent") != agent:
+        raise ValueError("read_inbox_status answered for a different inbox")
+    rows = reply.get("rows")
+    if not isinstance(rows, list):
+        raise ValueError("read_inbox_status missing rows")
+    asked = set(ids)
+    by_id: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        rid = row.get("id") if isinstance(row, dict) else None
+        if type(rid) is int and rid in asked:
+            by_id.setdefault(rid, []).append(row)
+    missing = reply.get("missing")
+    gone = {i for i in missing if type(i) is int} if isinstance(missing, list) else set()
+    emit: list[int] = []
+    for i in sorted(asked):
+        found = by_id.get(i)
+        if found is None:
+            if i not in gone:
+                emit.append(i)
+        elif not (len(found) == 1 and found[0].get("acked") is True):
+            emit.append(i)
+    return emit
 
 
 def poll_once(
@@ -530,70 +568,66 @@ def poll_once(
     max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
     timeout_s: float | None = None,
     stop_check: Callable[[], bool] | None = None,
+    written: list[str] | None = None,
 ) -> list[str]:
-    """Execute one ID-only poll cycle. Returns the list of ``worklist:`` lines written."""
+    """Execute one ID-only poll cycle. Returns the list of ``worklist:`` lines written.
+
+    One absolute deadline (``timeout_s``, else the client's timeout) bounds the whole
+    cycle: every directed page, its status check, and every broadcast inbox. When the
+    cycle's lines are written, they are also appended to *written* (if given), so a caller
+    can tell whether a failed cycle still wrote, and rotated, the log.
+    """
     inbox_timeout = client.timeout if timeout_s is None else max(0.2, float(timeout_s))
+    cycle_deadline = time.monotonic() + inbox_timeout
     pending_lines: list[str] = []
     errors: list[tuple[str, Exception]] = []
-    new_directed_cursor = state.directed_since_id
     new_broadcast_cursors: dict[str, int] = {}
 
     def _stopped() -> bool:
         return stop_check is not None and stop_check()
 
-    # 1. Directed inbox (read_inbox_ids, optional read_inbox_status confirmation)
-    directed_ids: list[int] = []
+    # 1. Directed inbox. Each ID page is checked (with verify_status) as soon as it arrives,
+    # and the cursor moves past a page only once that page is checked and queued for this
+    # cycle's write. A stop, a timeout or a protocol fault leaves later pages for the next
+    # cycle instead of checkpointing IDs that were never checked or written.
+    directed_emit: list[int] = []
     cursor = state.directed_since_id
-    directed_deadline = time.monotonic() + inbox_timeout
     try:
         for _ in range(_MAX_PAGES):
             if _stopped():
                 break
             reply = client.read_inbox_ids(
-                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=directed_deadline
+                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=cycle_deadline
             )
             if not isinstance(reply, dict) or reply.get("ok") is not True:
                 raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
             if reply.get("agent") != agent:
                 raise ValueError("read_inbox_ids answered for a different inbox")
             page_ids = reply.get("ids")
-            if not isinstance(page_ids, list) or not all(
-                type(i) is int and i > 0 for i in page_ids
+            if (
+                not isinstance(page_ids, list)
+                or len(page_ids) > _PAGE_LIMIT
+                or not all(type(i) is int and i > 0 for i in page_ids)
             ):
                 raise ValueError("read_inbox_ids returned malformed ids")
-            directed_ids.extend(page_ids)
-            prev_cursor = cursor
-            nxt = reply.get("next_since_id")
-            if type(nxt) is int and nxt > cursor:
-                cursor = nxt
-            if len(page_ids) < _PAGE_LIMIT or cursor == prev_cursor:
+            if not page_ids:
+                break
+            page = sorted(set(page_ids))
+            if verify_status:
+                if _stopped():
+                    break
+                page = _unacked_or_doubtful(client, agent, page, deadline=cycle_deadline)
+            directed_emit.extend(page)
+            # Follow the IDs actually returned, never ``next_since_id`` alone: a reply
+            # claiming progress past its own IDs would skip mail nobody saw.
+            cursor = max(cursor, max(page_ids))
+            if len(page_ids) < _PAGE_LIMIT:
                 break
     except Exception as exc:  # noqa: BLE001 -- isolate directed error from broadcasts
         errors.append((agent, exc))
-
-    if directed_ids and not _stopped():
-        try:
-            emit_ids = (
-                _filter_unacked_ids(
-                    client,
-                    agent,
-                    sorted(set(directed_ids)),
-                    deadline=directed_deadline,
-                    stop_check=stop_check,
-                )
-                if verify_status
-                else sorted(set(directed_ids))
-            )
-            if emit_ids:
-                pending_lines.append(
-                    format_worklist_line(agent, emit_ids, delivery="directed")
-                )
-            if cursor > new_directed_cursor:
-                new_directed_cursor = cursor
-        except Exception as exc:  # noqa: BLE001 -- preserve status errors separately
-            errors.append((agent, exc))
-    elif not _stopped() and cursor > new_directed_cursor:
-        new_directed_cursor = cursor
+    if directed_emit:
+        pending_lines.append(format_worklist_line(agent, directed_emit, delivery="directed"))
+    new_directed_cursor = cursor
 
     # 2. Optional urgent broadcast inboxes (read_broadcast_wake_ids — zero text, zero ping)
     for b_inbox in broadcast_inboxes:
@@ -601,16 +635,15 @@ def poll_once(
             break
         b_cursor = state.broadcast_since_ids.get(b_inbox, 0)
         b_ids: list[int] = []
-        b_deadline = time.monotonic() + inbox_timeout
         try:
-            for _ in range(_MAX_PAGES):
+            for _ in range(_MAX_BROADCAST_PAGES):
                 if _stopped():
                     break
                 reply = client.read_broadcast_wake_ids(
                     b_inbox,
                     since_id=b_cursor,
                     limit=_PAGE_LIMIT,
-                    deadline=b_deadline,
+                    deadline=cycle_deadline,
                 )
                 if not isinstance(reply, dict) or reply.get("ok") is not True:
                     raise ValueError(
@@ -664,6 +697,8 @@ def poll_once(
     # Emit the entire cycle's worklist lines in a single write (at most one rotation).
     if pending_lines:
         append_log_lines(log_path, pending_lines, max_bytes=max_log_bytes)
+        if written is not None:
+            written.extend(pending_lines)
 
     state_changed = False
     if new_directed_cursor > state.directed_since_id:
@@ -751,7 +786,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT_S,
-        help=f"Per-poll HTTP deadline in seconds (default: {DEFAULT_TIMEOUT_S:g}).",
+        help=(
+            "Deadline in seconds for one whole poll cycle, all inboxes included "
+            f"(default: {DEFAULT_TIMEOUT_S:g})."
+        ),
     )
     ap.add_argument(
         "--max-log-bytes",
@@ -818,6 +856,10 @@ def main(argv: list[str] | None = None) -> int:
         if default_machine and default_machine not in broadcast_list:
             broadcast_list.append(default_machine)
     broadcast_inboxes = tuple(dict.fromkeys(b.strip() for b in broadcast_list if b.strip()))
+    for b_inbox in broadcast_inboxes:
+        if not _valid_agent_name(b_inbox):
+            print(f"[buspoller] invalid broadcast inbox name: {b_inbox!r}", file=sys.stderr)
+            return EXIT_USAGE
 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     instance_lock_path = str(lock_path) + ".instance"
@@ -849,12 +891,18 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         bearer_token=token,
     )
-    state = PollerState.load(state_path)
+    state = PollerState.load(state_path, bus_url=args.bus_url)
 
     consecutive_failures = 0
     polls = 0
     rc = EXIT_OK
     try:
+        # A durable checkpoint comes first: with no writable state, every restart would
+        # re-emit the same IDs, so refuse to poll rather than replay them.
+        if not state.save(state_path):
+            print(f"[buspoller] poller state {state_path} is not writable", file=sys.stderr)
+            rc = EXIT_USAGE
+            return rc
         # Only daemon runs advertise a watcher liveness lock; --once must not leave behind
         # a dead buswatch-<agent>.lock or clobber a separate daemon's lock.
         if not args.once:
@@ -863,7 +911,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"[buspoller] failed to write watcher liveness lock {lock_path}",
                     file=sys.stderr,
                 )
-                return EXIT_POLL_ERROR
+                rc = EXIT_POLL_ERROR
+                return rc
         # Ensure the log file exists immediately so a newly armed exit-wake waiter sees it.
         log_path.parent.mkdir(parents=True, exist_ok=True)
         if not log_path.exists():
@@ -874,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
                 rc = EXIT_OWNER_GONE
                 break
             polls += 1
+            written: list[str] = []
             try:
                 poll_once(
                     client=client,
@@ -886,6 +936,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_log_bytes=args.max_log_bytes,
                     timeout_s=args.timeout,
                     stop_check=lambda: stop_requested,
+                    written=written,
                 )
                 consecutive_failures = 0
             except Exception as exc:  # noqa: BLE001 -- poll loop reports and retries
@@ -913,7 +964,10 @@ def main(argv: list[str] | None = None) -> int:
                                 "POLL FAILING",
                                 f"agent={args.agent} error={err_name} streak={consecutive_failures}",
                             ),
-                            max_bytes=0,
+                            # Rotate like any write, except after a cycle that already wrote
+                            # (and so may have rotated): a second rotation before the waiter
+                            # reads could overwrite .1 and lose those worklist lines.
+                            max_bytes=0 if written else args.max_log_bytes,
                         )
                     except OSError as log_exc:
                         print(
