@@ -97,12 +97,14 @@ Unkeyed loopback bus (no active keys in `auth_keys.json`):
 claude mcp add --transport http agent-bus http://127.0.0.1:8765/mcp
 ```
 
-Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin`):
+Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin` — single
+quotes keep `${BUS_BEARER_TOKEN}` literal so the shell never exposes the token in process
+argv or writes it into Claude config; Claude Code expands the env var at runtime):
 
 ```bash
 export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
 claude mcp add --transport http agent-bus http://127.0.0.1:8765/mcp \
-  --header "Authorization: Bearer ${BUS_BEARER_TOKEN}"
+  --header 'Authorization: Bearer ${BUS_BEARER_TOKEN}'
 ```
 
 ### Codex CLI
@@ -162,19 +164,21 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | `read_broadcast_wake_ids` | ID-only urgent broadcast surface: returns IDs and timestamps of wake-eligible broadcast rows with zero text. |
 | `read_broadcast_headers` | Read header metadata (`id`, `to_agent`, `ts`, `thread`, `subject` — no body) of a broadcast inbox without modifying presence. |
 
-### External-Agent Facade Tools (`facade` scope — 7 tools, v0.2)
+### External-Agent Facade Tools (`facade` scope — 6 default + 1 opt-in tool, v0.2)
 
-Principals minted with `--scope facade` see only this restricted, schema-validated toolset:
+Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
+A default facade key exposes the first 6 tools; `ack_items` is omitted from `tools/list`
+and refused unless explicitly granted with `--allow-tool ack_items`:
 
 | Tool | Purpose |
 | --- | --- |
 | `whoami` | Return the caller's facade principal identity and allowed channels/recipients. |
 | `list_agents` | Return a coarse list of allowlisted recipient agents (without internal presence telemetry). |
 | `publish` | Publish a message to an allowlisted `channel` (max 16 KiB, credential-checked). |
-| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`. |
+| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`. If a JSON-encoded body exceeds the byte budget, `poll` returns an empty body with `body_truncated=true` and still advances the cursor; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` and replaying the prior cursor). |
 | `send_task` | Submit a directed task to an allowlisted internal agent; returns `task_id` and `status="pending"`. |
 | `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
-| `ack_items` | Record opt-in per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
+| `ack_items` | *(Opt-in; requires `--allow-tool ack_items`)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
 
 ## Authentication
 
