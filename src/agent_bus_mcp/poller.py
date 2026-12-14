@@ -1005,6 +1005,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[buspoller] poller state {state_path} is not writable", file=sys.stderr)
             rc = EXIT_USAGE
             return rc
+        # Open the worklist log for append now (creating it, never truncating it), so a
+        # newly armed waiter sees it and an unwritable --log (a directory, say) fails at
+        # startup instead of on the first cycle with mail (D8Z7_).
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "ab"):
+                pass
+        except OSError as exc:
+            print(f"[buspoller] worklist log {log_path} is not writable: {exc}", file=sys.stderr)
+            rc = EXIT_USAGE
+            return rc
         # Only daemon runs advertise a watcher liveness lock; --once must not leave behind
         # a dead buswatch-<agent>.lock or clobber a separate daemon's lock.
         if not args.once:
@@ -1015,10 +1026,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 rc = EXIT_POLL_ERROR
                 return rc
-        # Ensure the log file exists immediately so a newly armed exit-wake waiter sees it.
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        if not log_path.exists():
-            log_path.touch()
 
         while not stop_requested:
             if args.owner_pid is not None and not _owner_alive(args.owner_pid):

@@ -2212,3 +2212,32 @@ def test_hermes_nit_huge_timeout_is_a_usage_error(
         poller.IdOnlyBusClient(timeout=1e100)
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "at most 3600 seconds" in doc
+
+
+def test_d8z7u_worklist_log_must_be_writable_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D8Z7_: ``--log`` naming a directory passed startup (the existence check skipped
+    opening it), so an idle run reported success and a later run with mail wrote no
+    wake. The log is now opened for append at startup: exit 2 on failure, an existing
+    log keeps its bytes, a missing one is created."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once"]
+    a_dir = tmp_path / "a-directory"
+    a_dir.mkdir()
+    capsys.readouterr()
+    assert poller.main(base + ["--log", str(a_dir)]) == poller.EXIT_USAGE
+    assert str(a_dir) in capsys.readouterr().err
+    kept = tmp_path / "kept.log"
+    kept.write_bytes(b"earlier line\n")
+    assert poller.main(base + ["--log", str(kept)]) == poller.EXIT_OK
+    assert kept.read_bytes() == b"earlier line\n"
+    fresh = tmp_path / "sub" / "fresh.log"
+    assert poller.main(base + ["--log", str(fresh)]) == poller.EXIT_OK
+    assert fresh.is_file()
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "if the worklist log cannot be opened for append at startup" in doc
