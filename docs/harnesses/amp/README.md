@@ -37,7 +37,7 @@ amp mcp doctor agent-bus
 
 ### Option B: Merge the config template
 
-Merge [`settings.json`](settings.json) into `~/.config/amp/settings.json` (or `.amp/settings.json` for workspace scope, or pass via `--settings-file` / `--mcp-config`):
+Merge [`settings.json`](settings.json) into `~/.config/amp/settings.json` (or `.amp/settings.json` for workspace scope, or pass the file directly via `--settings-file`; if you use `--mcp-config` instead, pass only the inner `amp.mcpServers` server map, e.g. `'{"agent-bus": {"url": "http://127.0.0.1:8765/mcp"}}'`, per https://ampcode.com/docs/cli/execute-mode):
 
 ```json
 {

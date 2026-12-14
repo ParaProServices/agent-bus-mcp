@@ -69,6 +69,8 @@ def test_amp_readme_documents_setup_auth_and_facade_tools() -> None:
         assert token in text
     assert "without bearer authentication" not in text
     assert "v0.1" not in text
+    assert "`--settings-file` / `--mcp-config`" not in text
+    assert "pass only the inner `amp.mcpServers` server map" in text
 
 
 def test_amp_readme_handles_exit_wake_return_codes() -> None:
