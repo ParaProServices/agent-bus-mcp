@@ -17,6 +17,7 @@ from __future__ import annotations
 import inspect
 import os
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -210,3 +211,53 @@ def test_join_md_waiter_exit_codes_match_the_code() -> None:
     }
     missing = sorted(c for c in codes if f"`{c}`" not in section)
     assert missing == [], f"JOIN.md's exit-code list is missing {missing}"
+
+
+def test_join_md_states_the_waiters_broadcast_wake_rule() -> None:
+    """Most broadcasts never wake agent-bus-exit-wake, so JOIN.md must say which do and tell
+    the agent to read the broadcast inbox at session end as well as at start."""
+    from agent_bus_mcp import exit_wake
+
+    now = 1_000_000.0
+    assert not exit_wake.broadcast_wakes({"ts": now, "thread": "general", "subject": "hi"}, now)
+    assert exit_wake.broadcast_wakes({"ts": now, "thread": None, "subject": "[x] STOP now"}, now)
+    old = now - exit_wake.BROADCAST_WAKE_MAX_AGE_S - 1
+    for thread in exit_wake.WAKE_THREADS:
+        assert exit_wake.broadcast_wakes({"ts": now, "thread": thread, "subject": "x"}, now)
+        assert not exit_wake.broadcast_wakes({"ts": old, "thread": thread, "subject": "x"}, now)
+    assert exit_wake.BROADCAST_WAKE_MAX_AGE_S == 6 * 3600
+
+    text = _join_md_prose()
+    missing = sorted(t for t in exit_wake.WAKE_THREADS if f"`{t}`" not in text)
+    assert missing == [], f"JOIN.md does not name wake thread(s) {missing}"
+    assert "more than 6 hours old" in text
+    assert "again before you end one" in text
+
+
+def test_waiter_without_a_poller_exits_4_at_start(tmp_path: Path) -> None:
+    """JOIN.md: with no live poller the waiter exits 4 within seconds, so relaunching it
+    alone cannot help. No bus is contacted: no log line ever matches, the exit summary is
+    off, and --bus-url points at a closed local port."""
+    from agent_bus_mcp import exit_wake
+
+    started = time.monotonic()
+    rc = exit_wake.main(
+        [
+            "--seat",
+            "join-pin",
+            "--bus-dir",
+            str(tmp_path),
+            "--max-wait",
+            "60",
+            "--interval",
+            "0.1",
+            "--liveness-grace",
+            "0",
+            "--no-exit-summary",
+            "--bus-url",
+            "http://127.0.0.1:1/mcp",
+        ]
+    )
+    assert rc == exit_wake.EXIT_WATCHER_DEAD == 4
+    assert time.monotonic() - started < 15
+    assert "exits `4` within seconds of starting" in _join_md_prose()

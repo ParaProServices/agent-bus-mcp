@@ -127,6 +127,11 @@ broadcast goes to a separate machine inbox that every seat on that machine reads
 the bus's `AGENT_BUS_BROADCAST_INBOXES` setting (default: `fleet-primary` and
 `fleet-secondary`). Ask the operator which one is yours rather than assuming. When auth is
 enforced, your token can read only the broadcast inbox its key was minted for (`--machine`).
+Read it at the start of every session and again before you end one: `agent-bus-exit-wake`
+(§8) does not wake you for most broadcasts. It wakes only for one whose thread is
+`migration-lock`, `fleet-infra` or `fleet-hazards`, or whose subject starts with STOP, HALT
+or OPERATOR not followed by a letter (any case, after any `[seat]` prefix), and not for one
+more than 6 hours old by the bus clock. Every other broadcast waits until you read the inbox.
 Nobody can ack a broadcast message, so it never stops being "unread": read with
 `unread_only=false` and pass the highest broadcast id you have already seen as `since_id`:
 
