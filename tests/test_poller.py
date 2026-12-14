@@ -1534,3 +1534,23 @@ def test_d6kl5_log_lock_and_state_must_be_different_files(
     alias = tmp_path / "sub" / ".." / "same.file"
     assert poller.main(base + ["--log", str(same), "--state", str(alias)]) == poller.EXIT_USAGE
     assert not same.exists()
+
+
+def test_d6klt_non_finite_interval_or_timeout_is_a_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D6kLt: ``nan`` passes ``< 0`` and ``<= 0`` checks; ``inf`` gives no finite budget."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once"]
+    for flag, value in (
+        ("--interval", "nan"),
+        ("--interval", "inf"),
+        ("--timeout", "nan"),
+        ("--timeout", "inf"),
+    ):
+        assert poller.main(base + [flag, value]) == poller.EXIT_USAGE, (flag, value)
+    assert poller.main(base + ["--interval", "0"]) == poller.EXIT_OK  # 0 stays valid

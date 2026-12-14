@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import signal
@@ -855,8 +856,19 @@ def main(argv: list[str] | None = None) -> int:
     if not _valid_agent_name(args.agent):
         print(f"[buspoller] invalid agent name: {args.agent!r}", file=sys.stderr)
         return EXIT_USAGE
-    if args.interval < 0 or args.timeout <= 0:
-        print("[buspoller] --interval must be >= 0 and --timeout must be > 0", file=sys.stderr)
+    # isfinite first: nan fails every comparison, so it passed both bounds, and an infinite
+    # timeout gives no finite socket budget.
+    if not (
+        math.isfinite(args.interval)
+        and math.isfinite(args.timeout)
+        and args.interval >= 0
+        and args.timeout > 0
+    ):
+        print(
+            "[buspoller] --interval must be a finite number >= 0 and --timeout a finite "
+            "number > 0",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
 
     try:
