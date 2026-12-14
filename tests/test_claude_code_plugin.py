@@ -156,6 +156,9 @@ def _ids_reply(ids: list[int], agent: str = "seat-a") -> dict:
 
 STOP = json.dumps({"hook_event_name": "Stop", "stop_hook_active": False}).encode()
 
+# Settings the hook reads from the environment (bus_hook.load_config, _data_dir).
+_HOOK_ENV_PREFIXES = ("AGENT_BUS_", "CLAUDE_PLUGIN_", "BUSWATCH_")
+
 
 # ---------------------------------------------------------------- Stop guard
 
@@ -557,6 +560,11 @@ def test_token_with_a_line_break_is_refused_and_not_echoed(bus_at):
 
 def test_stop_main_prints_one_json_object_and_exits_0(bus_at, monkeypatch, capsys):
     bus = _Bus(_ids_reply([3]))
+    # main() reads os.environ: drop every setting this shell may carry, such as a token
+    # selector naming an unset variable, so only the fake bus's settings apply.
+    for k in list(os.environ):
+        if k.startswith(_HOOK_ENV_PREFIXES):
+            monkeypatch.delenv(k)
     for k, v in _env(bus_at(bus)).items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(STOP)))
@@ -947,11 +955,7 @@ def live_bus(tmp_path):
     )
     try:
         _wait_ready(port, proc)
-        hook_env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(("AGENT_BUS_", "CLAUDE_PLUGIN_", "BUSWATCH_"))
-        }
+        hook_env = {k: v for k, v in os.environ.items() if not k.startswith(_HOOK_ENV_PREFIXES)}
         hook_env.update(
             AGENT_BUS_SEAT="seat-a",
             BUSWATCH_TETHER_BUS_URL=f"http://127.0.0.1:{port}/mcp",
