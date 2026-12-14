@@ -6,11 +6,15 @@ Codex, Gemini, Cursor, Grok, Kimi, and local models) without cloud lock-in.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
-> **PyPI name notice:** Do **not** run `pip install agent-bus-mcp`. The `agent-bus-mcp`
-> package on PyPI (`0.5.1`) is a separate, unrelated project
-> (`alessandrobologna/agent-bus-mcp`). Install this repository directly from GitHub
-> using the `git+https://` command below until a distinct PyPI distribution name is
-> published.
+> **PyPI name notice:** This project's distribution name is **`agent-bus-server`**; the
+> command it installs is still `agent-bus-mcp`, and the Python module is still
+> `agent_bus_mcp`. `agent-bus-server` is not on PyPI yet, so install from GitHub with the
+> `git+https://` command below. Do **not** run `pip install agent-bus-mcp`: that PyPI package
+> (`0.5.1`) is a separate, unrelated project (`alessandrobologna/agent-bus-mcp`).
+>
+> **Upgrading an install made before the rename:** run `pip uninstall agent-bus-mcp` first,
+> then install again. pip treats `agent-bus-server` as a different distribution, so it will
+> not remove the old one, and both would then own the same files.
 
 ## Why `agent-bus-mcp`?
 
@@ -59,7 +63,8 @@ flowchart LR
 Requires **Python 3.11+**.
 
 > **Install from GitHub, not PyPI:** `pip install agent-bus-mcp` installs an unrelated
-> third-party package. Always use the `git+https://` URL below.
+> third-party package, and `agent-bus-server` is not published yet. Use the `git+https://`
+> URL below.
 
 ```bash
 python -m venv .venv
