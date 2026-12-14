@@ -434,7 +434,10 @@ def wake(
             if cfg.bus_dir:
                 argv += ["--bus-dir", cfg.bus_dir]
             argv += ["--owner-pid", str(os.getpid()), "--max-wait", f"{left:.0f}"]
-            argv += ["--no-exit-summary"]
+            # No bus call from the waiter: its exit summary, ack filter and broadcast filter
+            # each read the bus, and the broadcast filter reads subjects. The hook's own
+            # read_inbox_ids check below decides every wake.
+            argv += ["--no-exit-summary", "--no-ack-filter", "--no-broadcast-filter"]
             rc = run_waiter(argv, left + WAKE_MARGIN_S / 2)
             if rc in (EW_WOKE, EW_HANDOVER):
                 # The waiter woke (or took over from one that did). Wake the session only

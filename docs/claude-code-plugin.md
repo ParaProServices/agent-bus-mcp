@@ -94,7 +94,10 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
 1. takes a per-session lock, so one session runs at most one wake hook at a time (a second
    one exits at once);
 2. runs `agent-bus-exit-wake --seat <seat>` with its output discarded, and with
-   `--owner-pid` set to the hook's own process, so the waiter exits if the hook is killed;
+   `--owner-pid` set to the hook's own process, so the waiter exits if the hook is killed.
+   It also passes `--no-exit-summary`, `--no-ack-filter` and `--no-broadcast-filter`, so
+   the waiter itself makes no bus call (its broadcast filter would read subjects); every
+   wake is decided by the hook's own `read_inbox_ids` check;
 3. when the waiter exits 0 (woke) or 6 (took over from another waiter), asks the bus for the
    unread count. Only if the count is above zero does the hook exit 2, which makes Claude
    Code wake the session and show Claude the count-and-ids notice. Otherwise it waits again.

@@ -494,6 +494,46 @@ def test_waiter_argv_is_accepted_by_the_real_exit_wake_cli(tmp_path):
     assert exit_wake.main([*argv, "--status"]) == exit_wake.EXIT_NOT_ARMED
 
 
+@pytest.mark.parametrize("delivery", ["directed", "broadcast"])
+def test_the_waiter_run_with_the_plugin_argv_makes_no_bus_call(tmp_path, bus_at, delivery):
+    """By default the waiter's ack filter calls read_inbox_status and its broadcast filter
+    calls ping and read_broadcast_headers, which returns subjects. The plugin reads ids
+    only, so it turns both off and the waiter makes no bus call at all."""
+    from agent_bus_mcp import exit_wake
+
+    bus = _Bus(_ids_reply([]))
+    bus_dir = tmp_path / "busdir"
+    bus_dir.mkdir()
+    log = bus_dir / "buswatch-seat-a-tethered.log"
+    log.write_text("", encoding="utf-8")
+    waiter = _Waiter([1])
+    env = {"AGENT_BUS_HOOK_BUS_DIR": str(bus_dir), "BUSWATCH_TETHER_BUS_URL": bus_at(bus)}
+    _wake(tmp_path, waiter, _fetch(), env=env)
+    argv = waiter.argvs[0][1:]
+    # The owner-pid and liveness checks are not under test here; off, the test is portable.
+    i = argv.index("--owner-pid")
+    del argv[i : i + 2]
+    argv += ["--liveness-every", "0", "--max-wait", "20"]
+    rcs: list[int] = []
+    t = threading.Thread(target=lambda: rcs.append(exit_wake.main(argv)), daemon=True)
+    t.start()
+    # The first poll saves a cursor at the end of the log; lines after it are new.
+    cursor = bus_dir / "buswake-seat-a.cursor.json"
+    deadline = time.time() + 15
+    while not cursor.exists():
+        assert time.time() < deadline, "the waiter never saved its first cursor"
+        time.sleep(0.05)
+    # One line per run: a directed line reaches the ack filter, and a broadcast line
+    # alone reaches the broadcast filter (any other line in the batch skips it).
+    inbox = exit_wake.MACHINE_INBOX if delivery == "broadcast" else "seat-a"
+    row = {"count": 1, "delivery": delivery, "inbox": inbox, "message_ids": [7]}
+    with open(log, "a", encoding="utf-8", newline="\n") as f:
+        f.write(f"2026-12-14T00:00:00Z [pid 1] worklist: {json.dumps(row)}\n")
+    t.join(30)
+    assert rcs == [exit_wake.EXIT_WOKE]
+    assert bus.tools == []
+
+
 # ---------------------------------------------------------------- plugin files
 
 
