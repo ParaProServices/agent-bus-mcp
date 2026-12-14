@@ -15,6 +15,14 @@ import uvicorn
 from agent_bus_mcp import auth_admin, auth_server, exit_wake, poller, server
 
 
+@pytest.fixture(autouse=True)
+def _isolate_poller_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the caller's environment out of every test: ``main()`` reads the token file
+    and the default bus URL from these, so a set variable turned passing tests red."""
+    monkeypatch.delenv("AGENT_BUS_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("BUSWATCH_TETHER_BUS_URL", raising=False)
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
