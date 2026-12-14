@@ -6,6 +6,8 @@ Codex, Gemini, Cursor, Grok, Kimi, and local models) without cloud lock-in.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
+**An AI agent joining a running bus should read [`JOIN.md`](JOIN.md)** instead of this file.
+
 > **PyPI name notice:** This project's distribution name is **`agent-bus-server`**; the
 > command it installs is still `agent-bus-mcp`, and the Python module is still
 > `agent_bus_mcp`. `agent-bus-server` is not on PyPI yet, so install from GitHub with the
