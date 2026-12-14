@@ -52,16 +52,21 @@ from agent_bus_mcp._credentials import credential_shape as _credential_shape
 from agent_bus_mcp.auth_server import BROADCAST_WAKE_MAX_AGE_S as BROADCAST_WAKE_MAX_AGE_S
 from agent_bus_mcp.auth_server import BROADCAST_WAKE_THREADS as BROADCAST_WAKE_THREADS
 from agent_bus_mcp.auth_server import (
+    DEFAULT_FACADE_MAX_STORED_BYTES,
+    DEFAULT_FACADE_MAX_STORED_MESSAGES,
     DEFAULT_LOOP_WINDOW_SECONDS,
     DEFAULT_MAX_HOPS,
     DEFAULT_MAX_THREAD_TURNS,
     AuthenticatedBusInstance,
     _broadcast_inboxes_from_env,
+    _facade_max_stored_bytes_from_env,
+    _facade_max_stored_messages_from_env,
     _is_loopback_ip,
     _loop_window_seconds_from_env,
     _max_hops_from_env,
     _max_thread_turns_from_env,
     _read_budget_from_env,
+    _validate_positive_quota,
     resolve_effective_auth_mode,
 )
 from agent_bus_mcp.auth_server import PRESENCE_STATUS_MAX_SECONDS as PRESENCE_STATUS_MAX_SECONDS
@@ -166,6 +171,8 @@ class ServerConfig:
     max_hops: int = DEFAULT_MAX_HOPS
     max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS
     loop_window_seconds: float = DEFAULT_LOOP_WINDOW_SECONDS
+    facade_max_stored_messages: int = DEFAULT_FACADE_MAX_STORED_MESSAGES
+    facade_max_stored_bytes: int = DEFAULT_FACADE_MAX_STORED_BYTES
 
 
 def _is_syntactic_loopback_host(host: str) -> bool:
@@ -495,6 +502,8 @@ def resolve_server_config(
     max_hops: int | None = None,
     max_thread_turns: int | None = None,
     loop_window_seconds: float | None = None,
+    facade_max_stored_messages: int | None = None,
+    facade_max_stored_bytes: int | None = None,
 ) -> ServerConfig:
     """Merge CLI flags over environment variables and validate fail-closed posture."""
     _reject_deleted_allow_non_loopback_env()
@@ -629,6 +638,18 @@ def resolve_server_config(
         eff_loop_window = (
             lw if (lw >= 0.0 and lw < float("inf")) else DEFAULT_LOOP_WINDOW_SECONDS
         )
+    eff_facade_max_messages = (
+        _validate_positive_quota(
+            "facade_max_stored_messages", facade_max_stored_messages
+        )
+        if facade_max_stored_messages is not None
+        else _facade_max_stored_messages_from_env()
+    )
+    eff_facade_max_bytes = (
+        _validate_positive_quota("facade_max_stored_bytes", facade_max_stored_bytes)
+        if facade_max_stored_bytes is not None
+        else _facade_max_stored_bytes_from_env()
+    )
 
     has_active_keys, has_key_history = _probe_key_state(
         eff_keys,
@@ -678,6 +699,8 @@ def resolve_server_config(
         max_hops=eff_max_hops,
         max_thread_turns=eff_max_thread_turns,
         loop_window_seconds=eff_loop_window,
+        facade_max_stored_messages=eff_facade_max_messages,
+        facade_max_stored_bytes=eff_facade_max_bytes,
     )
 
 
@@ -754,6 +777,8 @@ def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
         max_hops=cfg.max_hops,
         max_thread_turns=cfg.max_thread_turns,
         loop_window_seconds=cfg.loop_window_seconds,
+        facade_max_stored_messages=cfg.facade_max_stored_messages,
+        facade_max_stored_bytes=cfg.facade_max_stored_bytes,
         _env_resolved=True,
     )
 
@@ -778,6 +803,8 @@ def build_server_instance(
     max_hops: int | None = None,
     max_thread_turns: int | None = None,
     loop_window_seconds: float | None = None,
+    facade_max_stored_messages: int | None = None,
+    facade_max_stored_bytes: int | None = None,
 ) -> AuthenticatedBusInstance:
     """Build the unified authenticated bus instance used by CLI and module exports."""
     cfg = resolve_server_config(
@@ -799,6 +826,8 @@ def build_server_instance(
         max_hops=max_hops,
         max_thread_turns=max_thread_turns,
         loop_window_seconds=loop_window_seconds,
+        facade_max_stored_messages=facade_max_stored_messages,
+        facade_max_stored_bytes=facade_max_stored_bytes,
     )
     return _build_instance_from_config(cfg)
 
