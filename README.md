@@ -198,19 +198,22 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 ### External-Agent Facade Tools (`facade` scope — 7 default + 1 opt-in tool, v0.2)
 
 Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
-A newly minted default facade key exposes the first 7 tools. Previously minted keys retain
-their recorded `allowed_tools` list, and `agent-bus-admin rotate` preserves those existing
-grants without adding `read_item_chunk`; to grant `read_item_chunk`, mint a replacement key
-with the new defaults or an explicit `--allow-tool` list that includes `read_item_chunk`,
-repeating the old key's `--allow-channel` and `--allow-recipient` flags because `mint` does
-not copy grants from the old record (either revoke the old key first, or pass `--expires-in`
-within the 30-day concurrent-key overlap limit and revoke the old key before that replacement
-expires so future `rotate` calls inherit its grants; a newly minted key only sees messages
-created at or after its own `issued_at`, so it cannot recover earlier bodies). Upgrade both `agent-bus-mcp` and `agent-bus-admin`
-before minting keys with `read_item_chunk`, because older server/CLI versions reject unknown
-tool names when loading `auth_keys.json`. `ack_items` is omitted from `tools/list` and
-refused unless granted via `--allow-tool`. Because `--allow-tool` defines an explicit
-allowlist that replaces the default facade tool set, include the other tools you want
+A newly minted default facade key exposes the first 7 tools (`whoami`, `list_agents`,
+`publish`, `poll`, `read_item_chunk`, `send_task`, and `get_result`) and omits `ack_items`.
+Previously minted keys retain their recorded `allowed_tools` list, and `agent-bus-admin
+rotate` preserves those existing grants without adding `read_item_chunk`. To grant
+`read_item_chunk` to an existing seat, mint a replacement key with an explicit `--allow-tool`
+list that repeats the old key's tools and adds `read_item_chunk` (omitting `--allow-tool`
+applies the 7 defaults, which would silently grant `publish`/`send_task` to a restricted key
+and drop `ack_items`), and repeat the old key's `--allow-channel` and `--allow-recipient`
+flags because `mint` copies nothing from the old record. Either revoke the old key first,
+or pass `--expires-in` within the 30-day concurrent-key overlap limit and revoke the old key
+before that replacement expires so future `rotate` calls inherit its grants; a newly minted
+key only sees messages created at or after its own `issued_at`, so it cannot recover earlier
+bodies. Upgrade both `agent-bus-mcp` and `agent-bus-admin` before minting keys with
+`read_item_chunk`, because older server/CLI versions reject unknown tool names when loading
+`auth_keys.json`. `ack_items` is omitted from `tools/list` and refused unless granted via
+`--allow-tool`. Because `--allow-tool` defines an explicit allowlist that replaces the default facade tool set, include the other tools you want
 alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
 --allow-tool publish --allow-tool poll --allow-tool read_item_chunk --allow-tool send_task
 --allow-tool get_result --allow-tool ack_items`):
