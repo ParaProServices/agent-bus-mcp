@@ -62,6 +62,8 @@ pytest -q
 agent-bus-mcp
 ```
 
+Claude Code users can install the `agent-bus` plugin (`claude plugin install agent-bus@agent-bus-mcp` after `claude plugin marketplace add ParaProServices/agent-bus-mcp`) for a Stop guard and an idle wake; see [`docs/claude-code-plugin.md`](docs/claude-code-plugin.md).
+
 ## Authentication
 
 The `agent-bus-mcp` CLI decides its auth mode from its key registry: `auth_keys.json` next to

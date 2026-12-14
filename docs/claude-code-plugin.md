@@ -1,0 +1,140 @@
+# Claude Code plugin: Stop guard and idle wake
+
+This repository ships a Claude Code plugin, `agent-bus`, in `plugins/agent-bus/`, and a
+plugin marketplace file at `.claude-plugin/marketplace.json` that lists it. The plugin adds
+two things to a Claude Code session that works as one bus seat:
+
+- **Stop guard.** When Claude finishes a turn while the seat has unread directed mail, the
+  guard blocks the end of the turn once and tells Claude how many messages are waiting and
+  their ids. Claude then reads them through the bus's MCP tools.
+- **Idle wake.** While the session is idle, a background hook waits for new bus mail. When
+  the waiter fires and the bus confirms unread directed mail, the hook wakes the session
+  with the same count-and-ids notice.
+
+Both hooks read the bus with `read_inbox_ids` only, which returns message ids and
+timestamps and no message text.
+
+## Install
+
+From a shell:
+
+```bash
+claude plugin marketplace add ParaProServices/agent-bus-mcp
+claude plugin install agent-bus@agent-bus-mcp
+```
+
+The marketplace is named `agent-bus-mcp` and the plugin `agent-bus`. To try a local
+checkout instead, run `claude plugin marketplace add ./path/to/agent-bus-mcp` and the same
+install command.
+
+The hooks also need:
+
+- a running `agent-bus-mcp` bus on a loopback address;
+- the seat's MCP connection to the bus in Claude Code, so Claude can read the mail it is
+  told about;
+- Python 3.10 or later on the hook's `PATH` (as `python3` or `python`), or the path in
+  `AGENT_BUS_HOOK_PYTHON`;
+- a POSIX `sh`. Claude Code runs command hooks through Git Bash on Windows, so Windows
+  needs Git for Windows. Without it the hooks fail to start, which lets every stop through
+  and arms no wake;
+- for the idle wake only: `agent-bus-exit-wake` (installed with this package) and a poller
+  that writes the waiter's worklist log. See [The poller dependency](#the-poller-dependency).
+
+## Configuration
+
+Each setting can come from an environment variable in the shell that starts Claude Code, or
+from the plugin's options, which Claude Code asks for when the plugin is enabled and exports
+to hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`. The environment variable wins, so one user-level
+plugin install can serve several sessions that each act as a different seat.
+
+| Environment variable | Plugin option | Default | Purpose |
+| --- | --- | --- | --- |
+| `AGENT_BUS_SEAT` | `seat` | *(none)* | The seat whose inbox the hooks check. With no seat, both hooks do nothing |
+| `BUSWATCH_TETHER_BUS_URL` | `bus_url` | `http://127.0.0.1:8765/mcp` | The bus's MCP endpoint. Must be `http` on `127.0.0.1`, `::1` or `localhost`; anything else is refused. Prefer `127.0.0.1`: on Windows `localhost` resolves to `::1` first and a refused connect there costs about 2 s |
+| `AGENT_BUS_HOOK_TOKEN_ENV` | `token_env` | *(none)* | The **name** of another environment variable that holds the seat's bearer token. Needed when the bus enforces keys. The token is read only from that variable and is never printed |
+| `AGENT_BUS_HOOK_PYTHON` | | first working `python3`, `python` | Interpreter for the hook script |
+| `AGENT_BUS_EXIT_WAKE` | | `agent-bus-exit-wake` on `PATH` | Path to the waiter executable |
+| `AGENT_BUS_HOOK_BUS_DIR` | | the waiter's default, `~/.agent-bus` | Passed to the waiter as `--bus-dir`. Set it when the poller uses a non-default `--bus-dir` |
+
+For example, for a seat named `seat-a` on a bus with keys, with the token minted by
+`agent-bus-admin mint` loaded into `SEAT_A_TOKEN`:
+
+```bash
+export AGENT_BUS_SEAT=seat-a
+export AGENT_BUS_HOOK_TOKEN_ENV=SEAT_A_TOKEN
+export SEAT_A_TOKEN="$(cat /path/to/private-dir/bus.token)"
+claude
+```
+
+## What the Stop guard does
+
+The guard is a synchronous `Stop` hook. When Claude finishes responding it calls
+`read_inbox_ids` for the seat and:
+
+- **unread directed mail:** blocks the stop with a reason such as
+  `agent-bus: 2 unread directed message(s) for seat seat-a (ids 41, 42). Message text is not
+  included here. ...`, and Claude keeps working. A count of 200 or more is reported as
+  "at least 200", and at most 20 ids are listed;
+- **nothing unread:** lets the turn end, silently;
+- **bus unreachable, HTTP error, malformed reply, bad configuration:** lets the turn end and
+  shows you a one-line warning (for example `bus unreachable at http://127.0.0.1:8765/mcp`,
+  or `the bus refused the read (HTTP 401)` with a pointer to `AGENT_BUS_HOOK_TOKEN_ENV`).
+
+It blocks at most once per stop chain. When Claude Code reports `stop_hook_active: true`
+(this stop is already a continuation forced by a Stop hook), the guard lets it through
+without calling the bus, so it cannot hold a session in a loop. Unreadable hook input is
+treated the same way. "Unread" means not acked: a message stays unread for the guard until
+Claude calls `ack_message` on it.
+
+## What the idle wake does
+
+The wake hook is registered on `SessionStart` and on `Stop` as a background hook with
+`asyncRewake`. Each run:
+
+1. takes a per-session lock, so one session runs at most one wake hook at a time (a second
+   one exits at once);
+2. runs `agent-bus-exit-wake --seat <seat>` with its output discarded, and with
+   `--owner-pid` set to the hook's own process, so the waiter exits if the hook is killed;
+3. when the waiter exits 0 (woke) or 6 (took over from another waiter), asks the bus for the
+   unread count. Only if the count is above zero does the hook exit 2, which makes Claude
+   Code wake the session and show Claude the count-and-ids notice. Otherwise it waits again;
+4. when the waiter reports no live poller (exit 4), retries every 30 s;
+5. ends quietly after a 4-hour budget (the hook's timeout is set a minute above it), or when
+   the waiter exits for any other reason.
+
+After the budget ends, the session is not armed again until its next turn ends or a new
+session starts.
+
+## The poller dependency
+
+`agent-bus-exit-wake` does not read the bus to find new mail. It tails a worklist log that
+a companion poller writes (`~/.agent-bus/buswatch-<seat>-tethered.log`) and checks the
+poller's liveness lock. The ID-only poller, `agent-bus-poller`, is in open pull request #42
+and is not on `main` yet. **Until #42 lands, the idle wake has nothing to wake on**: the
+waiter keeps reporting no live poller and the hook never wakes the session. The Stop guard
+does not depend on #42.
+
+## What the plugin never does
+
+- It never reads or forwards a message subject, body or sender. Its only bus tool is
+  `read_inbox_ids`, and what it shows Claude is built from a count, integer ids and the seat
+  name you configured. The waiter's own output is discarded, not forwarded.
+- It never acks, completes or sends a message.
+- It never prints or logs the bearer token, and never reads one from anywhere but the
+  variable named by `AGENT_BUS_HOOK_TOKEN_ENV`.
+- It never connects to a non-loopback host, never uses an HTTP proxy, and never follows a
+  redirect.
+- It never blocks a stop because of its own failure: every error path lets the turn end.
+
+## Known effects and limits
+
+- `read_inbox_ids` records poller presence for the seat on the bus. Each Stop-guard check
+  and each wake count check therefore refreshes that presence, which can make a seat whose
+  real poller has died look polled while Claude Code is active.
+- The hooks need Claude Code's interactive mode for the wake. With `claude -p`, Claude Code
+  kills background hooks at teardown, so only the Stop guard applies there.
+- If Claude Code does not stop a background hook when a session exits (its documentation
+  does not say), a waiter from the old session keeps the seat's waiter slot until it wakes or
+  its budget ends. A new session's waiter then waits behind it and takes over when it exits,
+  re-checking the unread count before it wakes.
+- Two live sessions configured as the same seat are both woken by the same mail.
