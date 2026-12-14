@@ -334,7 +334,7 @@ Server (`agent-bus-mcp`):
 | `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
 | `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` page |
 | `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
-| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Alert recipients for `auth_server.py` |
+| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent alarms (`forbidden_task`, `forbidden_ack_item`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id`; query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet). `forbidden_read` is currently audit-only (`alarm=False`), so it is recorded in `auth_audit` and `auth-requests.jsonl` rather than `auth_alerts` or `auth-alarms.jsonl` |
 
 Exit-to-wake waiter (`agent-bus-exit-wake`):
 
