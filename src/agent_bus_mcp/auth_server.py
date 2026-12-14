@@ -4504,6 +4504,15 @@ class AuthenticatedBusInstance:
                             continue
 
                         if not msgs:
+                            # This branch always returns exactly one item, so size the
+                            # envelope with the values the reply will actually carry
+                            # rather than the whole-page sample values.
+                            trunc_env_sample["count"] = 1
+                            trunc_env_sample["omitted"] = len(all_msgs) - 1
+                            trunc_env_sample["omitted_count"] = len(all_msgs) - 1
+                            if since_id:
+                                trunc_env_sample["next_since_id"] = item["id"]
+                            trunc_env_bytes = _mcp_json_len(trunc_env_sample)
                             item_budget = max(0, budget - trunc_env_bytes - 4)
                             orig_body = item.get("body")
                             body_is_str = isinstance(orig_body, str)

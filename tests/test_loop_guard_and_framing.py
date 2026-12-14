@@ -592,3 +592,46 @@ def test_read_inbox_drops_optional_content_trust_before_rejecting_fitting_stub(
         assert reply["messages"][0]["oversized"] is True
     finally:
         inst.close()
+
+
+def test_read_inbox_minimal_stub_is_sized_with_real_count_and_omission_values(
+    tmp_path: Path,
+) -> None:
+    """A one-stub reply that fits the budget exactly must not be refused.
+
+    The minimal-stub fallback used to size the envelope with sample values
+    (count=10, omitted=10) instead of the real ones (count=1, omitted=9), so a
+    reply that serializes to exactly 1000 bytes was refused at budget 1000.
+    """
+    inbox = "i" * 730
+    sizes: dict[int, int] = {}
+    for budget in (1003, 1000):
+        inst = server.build_server_instance(
+            db_path=tmp_path / f"stub_real_{budget}.db",
+            mode="off",
+            log_dir=tmp_path / f"logs-{budget}",
+            read_byte_budget=budget,
+        )
+        try:
+            for _ in range(10):
+                assert (
+                    inst.tools["send_message"](
+                        from_agent="s", to_agent=inbox, subject="s", body="x" * 5000
+                    )["ok"]
+                    is True
+                )
+            reply = inst.tools["read_inbox"](
+                agent=inbox, unread_only=True, limit=10, headers_only=False
+            )
+            assert reply["ok"] is True, reply
+            assert reply["count"] == 1
+            assert reply["omitted"] == 9
+            assert [m["id"] for m in reply["messages"]] == [10]
+            assert reply["messages"][0]["oversized"] is True
+            sizes[budget] = len(auth_server._mcp_json_bytes(reply))
+            assert sizes[budget] <= budget
+        finally:
+            inst.close()
+    # The reply at the looser budget is exactly 1000 bytes, so budget 1000 must fit it.
+    assert sizes[1003] == 1000
+    assert sizes[1000] == 1000
