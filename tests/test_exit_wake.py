@@ -641,3 +641,30 @@ def test_failed_flush_leaves_the_cursor_unchanged(tmp_path, monkeypatch, capsys)
     assert rc == ew.EXIT_WOKE
     assert capsys.readouterr().out.splitlines() == ["WAKE now"]
     assert cursor_path.read_bytes() != before
+
+
+def test_agent_flag_aliases_seat(tmp_path, capsys):
+    # --agent should resolve --status identically to --seat.
+    rc_seat = ew.main(["--status", "--seat", "worker-a", "--bus-dir", str(tmp_path)])
+    out_seat = capsys.readouterr().out
+    rc_agent = ew.main(["--status", "--agent", "worker-a", "--bus-dir", str(tmp_path)])
+    out_agent = capsys.readouterr().out
+    assert rc_agent == rc_seat
+    assert out_agent == out_seat
+    assert "worker-a" in out_agent
+    assert "NEVER" in out_agent
+
+
+def test_exit_wake_has_no_internal_fleet_jargon():
+    from pathlib import Path
+
+    src = Path(ew.__file__).read_text(encoding="utf-8")
+    for forbidden in (
+        "ruling orchestrator",
+        "tethered-1",
+        "agent-legal",
+        "Codex P2",
+        "(orch)",
+        "coordination policy",
+    ):
+        assert forbidden not in src, f"unexpected internal jargon {forbidden!r} in exit_wake.py"

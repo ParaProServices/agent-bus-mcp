@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exit-to-wake bus waiter for Claude seats: replaces the re-armed tethered-form Monitor.
+"""Exit-to-wake bus waiter for coding agents: replaces re-armed log-tailing monitors.
 
-THE GAP IT CLOSES. A Claude seat used to watch its tethered watcher's log with a Monitor
-running ``tail -n 0 -F <log> | grep ...`` (the coordination policy, "Tethered form").
-A Monitor expires after about 5 minutes and must be re-armed, which costs the seat a turn
-each time. And because ``tail -n 0`` starts at the END of the file, every line written
-between an expiry and the re-arm was never surfaced. Messages arriving in that window were silently missed.
+THE GAP IT CLOSES. Watching a companion poller's log with ``tail -n 0 -F <log> | grep ...``
+inside a short-lived background monitor expires periodically and costs a turn to re-arm.
+Because ``tail -n 0`` starts at the END of the file, any line written between expiry and
+re-arm is silently missed.
 
 THE DESIGN. The seat runs this script as a background command (``run_in_background``),
 which has no 5-minute expiry and re-invokes the seat when it exits:
@@ -40,10 +39,10 @@ the waiter reads ``buswatch-<seat>.lock`` and checks that the watcher it names i
 the recorded creation time. For a JSON lock record this is the same test as
 the local watcher liveness check, re-implemented stdlib-only because that module imports
 ``mcp`` at load. For a legacy all-digits lock it is WEAKER: the waiter checks only that the
-pid is alive, while ``--tethered-check`` also requires that pid's image to be ``bash``. Every
-runner since ``tethered-1`` writes a record, so a legacy lock means a pre-record watcher. If two consecutive
+pid is alive, while ``--tethered-check`` also requires that pid's image to be ``bash``. Current
+pollers write a JSON lock record, so a legacy all-digits lock means an older watcher. If two consecutive
 reads ``--liveness-grace`` seconds apart both say "not live", it prints ``FAILED: ...`` and
-exits 4. That exit is a wake too: the seat reads its inbox and re-arms.
+exits 4. That exit is a wake too: the agent reads its inbox and re-arms.
 
 Single instance. Two waiters on one cursor both wrote the same ``<cursor>.tmp`` and
 ``os.replace``d it, so one failed (WinError 2 / Errno 13) and the cursor stalled. The waiter now
@@ -58,11 +57,10 @@ orphan may also have consumed a wake nobody read, which is why the handover EXIT
 reads its inbox and relaunches) instead of silently taking over. Each save also writes a
 per-process temp name, so even an unlocked second writer cannot collide on it.
 
-Machine broadcasts (``--seat``, ruling orchestrator ). A broadcast in the
-``fleet-primary`` machine inbox wakes the seat only when its thread is ``migration-lock``,
-``fleet-infra`` or ``fleet-hazards`` (the last added by ruling orchestrator ,
-2026-11-24: low volume, safety-relevant, e.g.  stdlib-shadow hazard), compared as an
-exact name after trimming surrounding whitespace and ignoring case (``Fleet-Infra`` wakes;
+Machine broadcasts (``--seat`` / ``--agent``). A broadcast in the
+``fleet-primary`` broadcast inbox wakes the agent only when its thread is ``migration-lock``,
+``fleet-infra`` or ``fleet-hazards`` (low-volume, safety-relevant operational threads),
+compared as an exact name after trimming surrounding whitespace and ignoring case (``Fleet-Infra`` wakes;
 ``fleet-hazard``, ``fleet-hazards-x``, ``my-fleet-hazards`` and ``fleet`` do not), or its
 subject starts, case-insensitively, with STOP, HALT or OPERATOR not followed by a letter
 (after any ``[seat]`` prefix;
@@ -72,8 +70,8 @@ broadcast wakes. ``--no-broadcast-filter`` turns it off.
 
 Per-seat broadcast delivery. A machine row's ``acked`` flag is set by whichever reader
 acks it first, so it is never this seat's evidence: machine-inbox hits are never ack-checked
-(only seat-inbox hits are), and a broadcast older than 6 h by the bus clock never wakes (rule
-BR-5; it stays readable by the session-start and session-end scan).
+(only seat-inbox hits are), and a broadcast older than 6 h by the bus clock never wakes
+(it stays readable by the session-start and session-end scan).
 
 Exit codes: 0 woke (matching lines printed) | 1 max-wait elapsed, nothing matched |
 2 bad usage | 3 owner pid gone | 4 no live tethered watcher for the seat |
@@ -81,8 +79,8 @@ Exit codes: 0 woke (matching lines printed) | 1 max-wait elapsed, nothing matche
 the same thing to the seat: read the inbox, then relaunch.
 
 Heartbeat and ``--status``. A waiter that exits is a wake, but
-nothing made a waiter that was never RELAUNCHED visible: orchestrator sat deaf for about 3 h
-after a long step it ran between the wake and the relaunch. With ``--seat``, the holder of
+nothing made a waiter that was never RELAUNCHED visible: an agent could sit deaf for hours
+after a long step between a wake and relaunch. With ``--seat`` / ``--agent``, the holder of
 the instance lock writes ``buswake-<seat>.heartbeat.json``: ``state: "armed"`` with its pid
 and creation time at arm, a fresh ``beat_at`` every ``--heartbeat-every`` seconds, and
 ``state: "exited"`` with ``rc`` and ``exited_at`` on every return. A killed waiter cannot
@@ -118,9 +116,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# The tethered-form Monitor's own filter (the coordination policy), so the switch changes
-# how a seat waits, not what wakes it. `pending-overflow` is the writer reporting
-# lines it had to discard, so it wakes the seat to read its inbox; `rotate-deferred` loses
+# Default wake-line pattern shared with companion pollers. `pending-overflow` is the writer reporting
+# lines it had to discard, so it wakes the agent to read its inbox; `rotate-deferred` loses
 # nothing and deliberately does not.
 DEFAULT_PATTERN = (
     r"surfaced:|worklist:|POLL FAILING|REFUSE|ABORT|EXIT|rc=[1-9]|pending-overflow"
@@ -739,8 +736,8 @@ def _hook_stop(a: argparse.Namespace) -> int:
     try:
  # Bytes, decoded as UTF-8: under `python -I` on Windows a text read uses cp1252,
  # and last_assistant_message can hold bytes cp1252 cannot decode, which used to
- # drop stop_hook_active . Strict: invalid UTF-8 raises and fails
- # open below, rather than parsing a replaced payload that could block (orch).
+    # drop stop_hook_active. Strict: invalid UTF-8 raises and fails
+    # open below, rather than parsing a replaced payload that could block.
         buf = getattr(sys.stdin, "buffer", None)
         raw = buf.read() if buf is not None else sys.stdin.read()
         if isinstance(raw, bytes):
@@ -782,9 +779,9 @@ def _hook_stop(a: argparse.Namespace) -> int:
             " It exited 4: no live tethered watcher, so a relaunch alone will exit again."
             " Re-arm the tethered watcher first."
         )
- # Once per disarm event AND at most once per cooldown: a relaunch that keeps failing
- # (exit 4 with the watcher dead) writes a NEW event each time, so the key alone would
- # block every stop (Codex P2 on).
+    # Once per disarm event AND at most once per cooldown: a relaunch that keeps failing
+    # (exit 4 with the watcher dead) writes a NEW event each time, so the key alone would
+    # block every stop.
     cooldown = HOOK_COOLDOWN_S if a.hook_cooldown is None else max(0.0, a.hook_cooldown)
     guard = os.path.join(a.bus_dir, f"buswake-{a.seat}.hookblock.json")
     try:
@@ -798,19 +795,19 @@ def _hook_stop(a: argparse.Namespace) -> int:
         seen, last, seen_event = None, None, None
     now = time.time()
     cooled = not _num(last) or now - float(last) >= cooldown
- # orchestrator: a NEW wake -- the waiter exited EXIT_WOKE for a message after the last
- # block -- blocks even inside a stop chain and inside the cooldown. That is the mid-turn pattern:
- # blocked for wake A, relaunched in the continuation, woke for message B, stopped; both old
- # suppressors fired and the seat was deaf for 8h49m. It cannot loop: each block needs a new
- # disarm key, an EXIT_WOKE key needs a relaunched waiter to read a new worklist line (the cursor
- # never replays one), and the same key is never blocked twice. Every other exit (4 above all)
- # can repeat on each relaunch with no message behind it, so it keeps both suppressors.
- # An UNREADABLE payload still never blocks (orch): the exemption overrides a
- # stop_hook_active the hook actually read, never a payload it could not read.
- #  and only for a wake that was DURABLY consumed and is not the event
- # last blocked. A cursor that could not be saved replays the same lines on every
- # relaunch, each with a new key; such a replay keeps both suppressors. A record from a
- # waiter older than this change carries no wake_consumed and so gets no exemption.
+    # A NEW wake -- the waiter exited EXIT_WOKE for a message after the last
+    # block -- blocks even inside a stop chain and inside the cooldown. That handles the mid-turn
+    # pattern: blocked for wake A, relaunched in the continuation, woke for message B, stopped.
+    # It cannot loop: each block needs a new disarm key, an EXIT_WOKE key needs a relaunched
+    # waiter to read a new worklist line (the cursor never replays one), and the same key is
+    # never blocked twice. Every other exit (exit 4 above all) can repeat on each relaunch with
+    # no message behind it, so it keeps both suppressors.
+    # An UNREADABLE payload still never blocks: the exemption overrides a
+    # stop_hook_active the hook actually read, never a payload it could not read,
+    # and only for a wake that was DURABLY consumed and is not the event
+    # last blocked. A cursor that could not be saved replays the same lines on every
+    # relaunch, each with a new key; such a replay keeps both suppressors. A record from a
+    # waiter older than this change carries no wake_consumed and so gets no exemption.
     woke = (
         r["state"] == "DISARMED"
         and r.get("rc") == EXIT_WOKE
@@ -961,7 +958,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--seat",
-        help="derive --log/--cursor under --bus-dir and enable the liveness check",
+        "--agent",
+        dest="seat",
+        help="agent/seat inbox name: derive --log/--cursor under --bus-dir and enable liveness checks",
     )
     ap.add_argument(
         "--bus-dir", default=os.path.join(os.path.expanduser("~"), ".agent-bus")
@@ -1414,8 +1413,7 @@ def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
     return True, f"skipped worklist ids already acked by the seat ({shown})"
 
 
-#: . The broadcast-only inboxes (the coordination policy section 1); the same set as
-#: the local watcher BROADCAST_INBOXES and bus_client.py BROADCAST_INBOXES.
+#: Broadcast-only inboxes (shared across server, auth_client, and wake waiter).
 def _broadcast_inboxes_from_env() -> frozenset[str]:
     raw = os.environ.get("AGENT_BUS_BROADCAST_INBOXES", "fleet-primary,fleet-secondary")
     names = {part.strip() for part in raw.split(",") if part.strip()}
@@ -1423,10 +1421,9 @@ def _broadcast_inboxes_from_env() -> frozenset[str]:
 
 
 BROADCAST_INBOXES = _broadcast_inboxes_from_env()
-#: rule BR-5. A machine broadcast older than this, by the bus clock, never wakes a seat.
+#: A broadcast older than this, by the bus clock, never wakes an idle agent.
 #: It applies to every thread, migration-lock included; the row stays readable by the
-#: session-start and session-end scan. Mirrors the local watcher BROADCAST_WAKE_MAX_AGE_S and
-#: merge_ready's BUS_STOP_LOOKBACK_S.
+#: session-start and session-end scan.
 BROADCAST_WAKE_MAX_AGE_S = 6 * 3600
 
 
@@ -1489,27 +1486,25 @@ def _server_now(bus_url: str) -> float | None:
     return None
 
 
-# ------------------------------------- machine-broadcast wake allowlist (--seat), #
-# The tethered watcher also polls the machine inbox (--include-machine-inbox,), so every
-# broadcast used to wake every seat, routine claim notices included. Ruling orchestrator
-# (2026-11-24): a machine broadcast wakes a seat only when its thread is in WAKE_THREADS, or its
-# subject starts, case-insensitively and after any "[seat]" prefix, with STOP, HALT or
-# OPERATOR not followed by a letter. Every other broadcast, claims and any unnamed thread included, is pull-only: the
-# seat reads it at session start and end (the coordination policy §3). A directed message
-# always wakes.
+# ------------------------------------- machine-broadcast wake allowlist (--seat / --agent)
+# When the companion poller watches a broadcast inbox, only urgent broadcasts wake an idle
+# agent: threads in WAKE_THREADS, or subjects starting (case-insensitively and after any
+# "[agent]" prefix) with STOP, HALT, or OPERATOR not followed by a letter. Every other
+# broadcast (routine claims or unnamed threads) is pull-only: agents read it at session
+# start and end. Directed messages always wake.
 #
-# The watcher's broadcast worklist row carries ids, ``delivery``, ``inbox`` and, since # round 5, ``judged_clock``: it reads ids, never text (the local watcher,). So the thread and
-# subject are fetched here, with ONE
-# read_broadcast_headers call on the machine inbox: id, to_agent, ts, thread and
-# subject, no body, and no write of any kind, not even presence. Nothing here acks. (Some other reader may ack the row; its shared flag is ignored,
-#, and the row stays readable by every seat's own scan either way.) The subject is
-# used only for the match and is never printed. The waiter keeps waiting only when EVERY hit is
-# a well-formed machine-broadcast worklist line and every one of its ids has a definite,
-# well-formed header row that is pull-only. Anything else, a directed line, a non-worklist
-# line, a malformed line or reply, a failed read, wakes exactly as before.
+# The poller's broadcast worklist row carries ids, ``delivery``, ``inbox``, and
+# ``judged_clock``: it reads ids, never text. So the thread and subject are fetched here
+# with ONE read_broadcast_headers call on the broadcast inbox: id, to_agent, ts, thread and
+# subject, no body, and no write of any kind, not even presence. Nothing here acks. (Some
+# other reader may ack the row; its shared flag is ignored, and the row stays readable by
+# every agent's own scan either way.) The subject is used only for the match and is never
+# printed. The waiter keeps waiting only when EVERY hit is a well-formed broadcast worklist
+# line and every one of its ids has a definite, well-formed header row that is pull-only.
+# Anything else -- a directed line, a non-worklist line, a malformed line or reply, a
+# failed read -- wakes immediately.
 
 MACHINE_INBOX = os.environ.get("AGENT_BUS_MACHINE_INBOX", "fleet-primary")
-# fleet-hazards added by ruling orchestrator, 2026-11-24.
 WAKE_THREADS = frozenset({"migration-lock", "fleet-infra", "fleet-hazards"})
 # The keyword must end the word: a following ASCII letter makes it a longer word
 # (STOPGAP, Halted, Operators, Stopping), which is pull-only . The
@@ -1550,7 +1545,7 @@ def broadcast_judged_clock(line: str) -> object:
 
     Only for a line `broadcast_ids` accepted, so the row is a JSON object. bool is refused
     (type(), not isinstance()), and so are NaN and both infinities, which Python's json reads,
-    and an int beyond the float range (round 6, F3), via `finite_float`."""
+    and an int beyond the float range, via `finite_float`."""
     row = json.loads(_WORKLIST.search(line).group(1))
     if "judged_clock" not in row:
         return _NO_JUDGED_CLOCK
@@ -1562,7 +1557,7 @@ def broadcast_judged_clock(line: str) -> object:
 
 
 def broadcast_wakes(row: dict, now: float | None = None) -> bool:
-    """False only for a well-formed header row that the ruling makes pull-only.
+    """False only for a well-formed header row that the wake allowlist marks pull-only.
 
     With the bus clock ``now``, a row whose ``ts`` is older than
     BROADCAST_WAKE_MAX_AGE_S is pull-only whatever its thread or subject, and a row whose
@@ -1599,7 +1594,7 @@ def broadcast_headers(ids: list[int], bus_url: str, timeout: float) -> object:
 
 
 def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
-    """(True, note) only if every hit is a machine broadcast the ruling makes pull-only.
+    """(True, note) only if every hit is a broadcast that the wake allowlist marks pull-only.
 
     Each id is aged by the clock its line carries (`broadcast_judged_clock`), or by this
     waiter's ping when its line carries none. One id on two lines that disagree is doubt."""
@@ -1669,18 +1664,18 @@ def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
     notes = []
     if quiet:
         notes.append(
-            f"pull-only machine broadcast(s) not woken: {MACHINE_INBOX} {quiet}; "
-            "read them at session start and end (the coordination policy §3)"
+            f"pull-only broadcast(s) not woken: {MACHINE_INBOX} {quiet}; "
+            "read them at session start and end"
         )
     if stale:
         notes.append(
-            f"stale machine broadcast(s) not woken (older than 6h): {MACHINE_INBOX} "
-            f"{stale}; read them at session start and end (the coordination policy §3)"
+            f"stale broadcast(s) not woken (older than 6h): {MACHINE_INBOX} "
+            f"{stale}; read them at session start and end"
         )
     return True, "; ".join(notes)
 
 
-# ------------------------------------------------ exit summary (--seat), agent-legal
+# ------------------------------------------------ exit summary (--seat / --agent)
 #
 # One exit can print several ``worklist:`` lines, each saying ``count: 1``. A seat that read
 # only the last one left 3 directed messages unread for 31-80 min. And a per-line count is
@@ -1845,10 +1840,9 @@ def _wait(
                 woke.extend(hits)
             saved = cursor is not None and save_cursor(cursor_path, cursor) is True
             if hb is not None:
- # review W1 on the Stop hook exempts a wake from its
- # suppressors only if it was durably consumed AND is not the event it
- # last blocked. A cursor that could not be saved means the next arm
- # replays these same lines, and a replay is not a new wake.
+                # The Stop hook exempts a wake from its suppressors only if it was durably
+                # consumed AND is not the event it last blocked. A cursor that could not be
+                # saved means the next arm replays these same lines, and a replay is not a new wake.
                 hb.rec["wake_event"] = hashlib.sha256(
                     "\n".join(hits).encode("utf-8")
                 ).hexdigest()
