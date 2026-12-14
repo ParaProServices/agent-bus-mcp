@@ -653,6 +653,18 @@ def test_no_seat_exits_0_without_starting_a_waiter(tmp_path):
     assert rc == 0 and waiter.argvs == []
 
 
+def test_a_data_dir_that_cannot_hold_the_session_lock_is_not_armed(tmp_path):
+    # CLAUDE_PLUGIN_DATA names a file, so the lock's directory cannot be created.
+    not_a_dir = tmp_path / "a-file"
+    not_a_dir.write_text("", encoding="utf-8")
+    waiter = _Waiter([0])
+    rc, msg = _wake(
+        tmp_path, waiter, _fetch(([1], False)), env={"CLAUDE_PLUGIN_DATA": str(not_a_dir)}
+    )
+    assert rc == 0 and waiter.argvs == []
+    assert "session lock" in msg and "not armed" in msg
+
+
 def test_a_second_wake_hook_in_the_same_session_exits_at_once(tmp_path):
     lock = bh.session_lock_path(str(tmp_path), "seat-a", "sess-1")
     held, fd = bh.try_lock(lock)

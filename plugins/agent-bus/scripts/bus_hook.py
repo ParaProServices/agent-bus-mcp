@@ -421,7 +421,11 @@ def session_lock_path(data_dir: str, seat: str, session_id: str) -> str:
 
 
 def try_lock(path: str) -> tuple[bool, Optional[int]]:
-    """Take an exclusive OS lock on ``path`` without waiting. The OS drops it on exit."""
+    """Take an exclusive OS lock on ``path`` without waiting. The OS drops it on exit.
+
+    (False, None) means another process holds it. Raises OSError when the lock file
+    cannot be created at all.
+    """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -537,7 +541,13 @@ def wake(
         sid = str(_payload(raw).get("session_id") or "no-session")
     except (UnicodeError, ValueError):
         sid = "no-session"
-    held, fd = try_lock(session_lock_path(_data_dir(env), cfg.seat, sid))
+    try:
+        held, fd = try_lock(session_lock_path(_data_dir(env), cfg.seat, sid))
+    except OSError as exc:  # e.g. CLAUDE_PLUGIN_DATA names a file
+        return (
+            0,
+            f"agent-bus wake: cannot create the session lock ({type(exc).__name__}); not armed",
+        )
     if not held:
         return 0, "agent-bus wake: this session already has a wake hook running"
     try:
