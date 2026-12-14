@@ -201,11 +201,12 @@ Principals minted with `--scope facade` see only this restricted, schema-validat
 A newly minted default facade key exposes the first 7 tools. Previously minted keys retain
 their recorded `allowed_tools` list, and `agent-bus-admin rotate` preserves those existing
 grants without adding `read_item_chunk`; to grant `read_item_chunk`, mint a replacement key
-with the new defaults or an explicit `--allow-tool` list that includes `read_item_chunk`
-(either revoke the old key first, or pass `--expires-in` within the 30-day concurrent-key
-overlap limit and revoke the old key before that replacement expires so future `rotate`
-calls inherit its grants; a newly minted key only sees messages created at or after its own
-`issued_at`, so it cannot recover earlier bodies). Upgrade both `agent-bus-mcp` and `agent-bus-admin`
+with the new defaults or an explicit `--allow-tool` list that includes `read_item_chunk`,
+repeating the old key's `--allow-channel` and `--allow-recipient` flags because `mint` does
+not copy grants from the old record (either revoke the old key first, or pass `--expires-in`
+within the 30-day concurrent-key overlap limit and revoke the old key before that replacement
+expires so future `rotate` calls inherit its grants; a newly minted key only sees messages
+created at or after its own `issued_at`, so it cannot recover earlier bodies). Upgrade both `agent-bus-mcp` and `agent-bus-admin`
 before minting keys with `read_item_chunk`, because older server/CLI versions reject unknown
 tool names when loading `auth_keys.json`. `ack_items` is omitted from `tools/list` and
 refused unless granted via `--allow-tool`. Because `--allow-tool` defines an explicit
