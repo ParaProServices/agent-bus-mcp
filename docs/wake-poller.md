@@ -40,6 +40,10 @@ mkdir -p ~/.agent-bus
 # Prime: no poller and no log yet, so the waiter saves cursor (0, 0) and returns at once
 # (rc 1). --liveness-every 0 because no poller liveness lock exists yet.
 agent-bus-exit-wake --seat agent-a --bus-url http://127.0.0.1:8765/mcp --liveness-every 0 --max-wait 0
+# The prime exits 1 whether or not it saved its cursor, so check the file, not the exit
+# code. If it is missing (stderr says "cursor not saved"), fix the directory and prime
+# again before starting the poller.
+ls ~/.agent-bus/buswake-agent-a.cursor.json
 # Then start the ID-only poller daemon for agent-a (with urgent broadcast support).
 agent-bus-poller --agent agent-a --include-broadcast --interval 5
 

@@ -1604,3 +1604,32 @@ def test_d6klx_stop_keeps_completed_broadcast_pages(tmp_path: Path) -> None:
     assert calls == [0]  # no page requested after the stop
     assert _logged_ids(log, "fleet-primary") == [77]
     assert poller.PollerState.load(st).broadcast_since_ids == {"fleet-primary": 200}
+
+
+def test_d6kj6_quickstart_checks_the_prime_saved_its_cursor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D6kJ6: the prime exits 1 whether or not it saved its cursor, so the exit code
+    cannot tell a failed prime from a good one; the Quickstart must check the file."""
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+
+    def prime(bus_dir: Path) -> int:
+        return exit_wake.main(
+            ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
+             "--liveness-every", "0", "--max-wait", "0", "--no-exit-summary"]
+        )
+
+    missing = tmp_path / "missing"
+    good = tmp_path / "good"
+    good.mkdir()
+    rc_missing = prime(missing)
+    err_missing = capsys.readouterr().err
+    rc_good = prime(good)
+    assert rc_missing == rc_good == exit_wake.EXIT_MAX_WAIT  # indistinguishable by rc
+    assert "cursor not saved" in err_missing
+    assert not (missing / "buswake-agent-a.cursor.json").exists()
+    assert (good / "buswake-agent-a.cursor.json").is_file()
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "ls ~/.agent-bus/buswake-agent-a.cursor.json" in doc
+    assert "cursor not saved" in doc
