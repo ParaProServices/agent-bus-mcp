@@ -140,7 +140,16 @@ skips the check for a live poller lock, which a `--once` poller never writes.
 ## Failures and exit codes
 
 A failed poll cycle (the bus refused the connection, timed out, or answered with an
-error) is retried on the next cycle.
+error) is retried on the next cycle. After `--fail-threshold` consecutive failures (3 by
+default) the poller writes a `POLL FAILING` line to the worklist log, and that line
+wakes the waiter. While the failures continue the alert backs off: it is written at the
+threshold, then at 2, 4, 8, 16, 32 and 64 times it, and from then on once every 64
+times the threshold. At the defaults (`--interval 5`, `--fail-threshold 3`) that is one
+wake about every 16 minutes of outage (longer when each cycle waits out `--timeout`),
+not one every 15 seconds; the cap keeps a long outage visible without spending an LLM
+turn every few cycles. A successful cycle resets the count, so the next outage alerts
+at the threshold again. No line is written when the bus recovers: the next mail wakes
+the seat as usual. `--fail-threshold 0` turns the alert off.
 
 Exit codes:
 

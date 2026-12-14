@@ -68,6 +68,13 @@ MIN_TIMEOUT_S = 0.2
 MAX_TIMEOUT_S = 3600.0
 DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
+#: POLL FAILING backs off to once every this many times --fail-threshold (lex-cli-11 S2).
+#: Every alert wakes the seat (it matches exit_wake.DEFAULT_PATTERN), so a flat
+#: re-alert cost one LLM turn per threshold cycles of outage: about 240 per hour at the
+#: defaults. At 64 the steady state is one alert per 192 cycles (about 16 minutes at
+#: the defaults, longer when cycles wait out --timeout): a long outage stays visible
+#: without waking the seat every few cycles.
+POLL_FAILING_MAX_FACTOR = 64
 _PAGE_LIMIT = 200
 _MAX_PAGES = 10
 # Broadcast pages are scanned rows, not hits: a STOP can sit behind thousands of routine
@@ -112,6 +119,20 @@ def _owner_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _poll_failing_due(streak: int, threshold: int) -> bool:
+    """True when a failure streak this long should write a POLL FAILING line.
+
+    At the threshold, then at 2, 4, 8, ... times it up to POLL_FAILING_MAX_FACTOR, and
+    then every POLL_FAILING_MAX_FACTOR times it. A threshold of 0 or less never alerts.
+    """
+    if threshold <= 0 or streak < threshold or streak % threshold:
+        return False
+    factor = streak // threshold
+    if factor >= POLL_FAILING_MAX_FACTOR:
+        return factor % POLL_FAILING_MAX_FACTOR == 0
+    return factor & (factor - 1) == 0
 
 
 def _utc_stamp(now: float | None = None) -> str:
@@ -865,7 +886,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--fail-threshold",
         type=int,
         default=DEFAULT_FAIL_THRESHOLD,
-        help=f"Emit POLL FAILING after this many consecutive errors (default: {DEFAULT_FAIL_THRESHOLD}).",
+        help=(
+            "Write POLL FAILING after this many consecutive errors, then again at 2, 4, "
+            f"... {POLL_FAILING_MAX_FACTOR} times it and every {POLL_FAILING_MAX_FACTOR} "
+            f"times it after that; 0 turns it off (default: {DEFAULT_FAIL_THRESHOLD})."
+        ),
     )
     ap.add_argument(
         "--owner-pid",
@@ -1059,14 +1084,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.once:
                     rc = EXIT_POLL_ERROR
                     break
-                if (
-                    args.fail_threshold > 0
-                    and consecutive_failures >= args.fail_threshold
-                    and (
-                        consecutive_failures == args.fail_threshold
-                        or consecutive_failures % args.fail_threshold == 0
-                    )
-                ):
+                # Backed off, not flat: every alert wakes the seat (S2). The success path
+                # resets the streak, so the next outage alerts at the threshold again.
+                if _poll_failing_due(consecutive_failures, args.fail_threshold):
                     try:
                         append_log_line(
                             log_path,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import socket
 import threading
 import time
@@ -2336,3 +2337,44 @@ def test_s1_bounded_run_whose_final_cycle_failed_exits_poll_error(
     assert poller.main(once) == poller.EXIT_POLL_ERROR
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "`1`: a `--once` or `--max-polls` run whose final cycle failed" in doc
+
+
+@pytest.mark.usefixtures("_ctime_or_stub")
+def test_s2_poll_failing_backs_off_and_resets_after_a_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lex-cli-11 S2: POLL FAILING matches exit_wake's DEFAULT_PATTERN, so every line wakes
+    the seat, and it was written every --fail-threshold cycles (about every 15 s at the
+    defaults). It now backs off: at the threshold, then at threshold x 2, x 4, ... up to
+    x 64, and then every threshold x 64 cycles. A successful cycle still resets the streak,
+    so the next outage alerts at the threshold again."""
+    assert re.search(exit_wake.DEFAULT_PATTERN, "POLL FAILING")
+
+    def _streaks(name: str, outcomes: list[bool], polls: int, threshold: int) -> list[int]:
+        _scripted_inbox(monkeypatch, outcomes)
+        bus_dir = tmp_path / name
+        poller.main(
+            [
+                "--agent",
+                "agent-a",
+                "--bus-dir",
+                str(bus_dir),
+                "--interval",
+                "0",
+                "--fail-threshold",
+                str(threshold),
+                "--max-polls",
+                str(polls),
+                "--max-log-bytes",
+                "0",
+            ]
+        )
+        text = (bus_dir / "buswatch-agent-a-tethered.log").read_text(encoding="utf-8")
+        return [int(m) for m in re.findall(r"POLL FAILING: .* streak=(\d+)", text)]
+
+    assert _streaks("t1", [False], 200, 1) == [1, 2, 4, 8, 16, 32, 64, 128, 192]
+    assert _streaks("t3", [False], 200, 3) == [3, 6, 12, 24, 48, 96, 192]
+    # 5 failures, 1 success, 5 failures: the success resets the schedule.
+    assert _streaks("reset", [False] * 5 + [True] + [False] * 5, 11, 1) == [1, 2, 4, 1, 2, 4]
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "threshold, then at 2, 4, 8, 16, 32 and 64 times it" in doc
