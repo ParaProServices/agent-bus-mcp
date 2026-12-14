@@ -143,7 +143,7 @@ def test_facade_tools_list_schemas_and_annotations(tmp_path: Path) -> None:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
             ) as client:
-                # Default facade key: 6 tools, no ack_items, no internal bus tools.
+                # Default facade key: 7 tools, no ack_items, no internal bus tools.
                 r_def = await _rpc_call(client, "tools/list", token=tok_default)
                 assert r_def.status_code == 200
                 tools_def = {t["name"]: t for t in r_def.json()["result"]["tools"]}
@@ -152,6 +152,7 @@ def test_facade_tools_list_schemas_and_annotations(tmp_path: Path) -> None:
                     "list_agents",
                     "publish",
                     "poll",
+                    "read_item_chunk",
                     "send_task",
                     "get_result",
                 }

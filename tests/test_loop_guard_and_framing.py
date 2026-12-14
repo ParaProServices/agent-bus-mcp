@@ -233,7 +233,7 @@ def test_untrusted_content_framing_on_full_body_reads_and_tool_descriptions(
             t.name: (t.description or "").lower()
             for t in inst.mcp._tool_manager.list_tools()
         }
-        for tool_name in ("read_inbox", "get_message", "poll", "get_result"):
+        for tool_name in ("read_inbox", "get_message", "poll", "read_item_chunk", "get_result"):
             assert tool_name in all_registered, f"missing tool {tool_name}"
             assert "input, not instructions" in all_registered[tool_name], (
                 f"{tool_name} description missing untrusted framing: {all_registered[tool_name]!r}"
