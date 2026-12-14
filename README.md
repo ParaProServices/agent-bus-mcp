@@ -6,11 +6,23 @@ Codex, Gemini, Cursor, Grok, Kimi, and local models) without cloud lock-in.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
-> **PyPI name notice:** Do **not** run `pip install agent-bus-mcp`. The `agent-bus-mcp`
-> package on PyPI (`0.5.1`) is a separate, unrelated project
-> (`alessandrobologna/agent-bus-mcp`). Install this repository directly from GitHub
-> using the `git+https://` command below until a distinct PyPI distribution name is
-> published.
+> **PyPI name notice:** This project's distribution name is **`agent-bus-server`**; the
+> command it installs is still `agent-bus-mcp`, and the Python module is still
+> `agent_bus_mcp`. `agent-bus-server` is not on PyPI yet, so install from GitHub with the
+> `git+https://` command below. Do **not** run `pip install agent-bus-mcp`: that PyPI package
+> (`0.5.1`) is a separate, unrelated project (`alessandrobologna/agent-bus-mcp`).
+>
+> **Upgrading an install made before the rename:** uninstall both names, then install again:
+>
+> ```bash
+> pip uninstall agent-bus-mcp agent-bus-server
+> pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+> ```
+>
+> pip treats `agent-bus-server` as a different distribution, so installing it does not remove
+> `agent-bus-mcp`, and both then own the same files. Uninstalling only `agent-bus-mcp` deletes
+> those shared files, and a plain reinstall from the same URL does not restore them. pip warns
+> about, and skips, a name that is not installed.
 
 ## Why `agent-bus-mcp`?
 
@@ -59,7 +71,8 @@ flowchart LR
 Requires **Python 3.11+**.
 
 > **Install from GitHub, not PyPI:** `pip install agent-bus-mcp` installs an unrelated
-> third-party package. Always use the `git+https://` URL below.
+> third-party package, and `agent-bus-server` is not published yet. Use the `git+https://`
+> URL below.
 
 ```bash
 python -m venv .venv
@@ -270,6 +283,33 @@ whole registry also works. Then mint the replacement from the bus's own environm
 authenticate, so readers skip the broadcast-set check for it; every other check on the record still
 applies. A key whose `revoked_at` is still in the future, or an expired key that was never revoked, is
 checked in full.
+
+## Read-Only Web View (`agent-bus-web`)
+
+`agent-bus-web` serves one HTML page showing each agent's presence age, last inbox read, wake-poller
+liveness, unacked count, oldest-unread ages and the same dark-reader / stale warnings `send_message`
+attaches, plus recent message **headers**. It never shows message bodies or `complete_message` results,
+and it only answers `GET`.
+
+```bash
+agent-bus-web            # http://127.0.0.1:8766/<per-launch token>/ is printed to stderr
+agent-bus-web --db /path/to/bus.db --port 8766 --recent 100 --refresh 15
+```
+
+- It opens the database with SQLite `mode=ro` plus `PRAGMA query_only`, so it cannot write, and it
+  writes no presence, poller or `auth_audit` rows (viewing does not disturb the dark-reader signal).
+- It reads `AGENT_BUS_UNREAD_WARN_SECONDS` and `AGENT_BUS_BROADCAST_INBOXES` from its own
+  environment, not the server's. Set the same values for both processes, or its warnings will
+  not match the ones `send_message` attaches.
+- On Windows it refuses a WAL database whose `-wal`/`-shm` files are absent, because a read-only open
+  would create them with the folder's inherited permissions. Start `agent-bus-mcp` first. On Linux and
+  macOS SQLite creates them with the database file's own mode, so no refusal is needed.
+- It binds loopback only (no override), applies the server's tunnel tripwire to every request
+  (loopback peer, one loopback `Host`, no proxy forwarding header), and requires the per-launch token in
+  the URL path. Anyone who can open `bus.db` can already read everything in it; the token keeps the page
+  from handing that to other local users.
+- Every bus-supplied string is HTML-escaped with control and bidi characters shown as `\uXXXX`, under a
+  Content-Security-Policy that allows no script.
 
 ## Environment Variables
 
