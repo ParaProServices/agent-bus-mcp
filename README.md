@@ -172,6 +172,7 @@ Full config templates (both unkeyed and keyed) and round-trip proofs live in
 - [OpenClaw](docs/harnesses/openclaw/README.md) (`openclaw.json`, `openclaw.keyed.json`)
 - [fx](docs/harnesses/fx/README.md) (`mcp.json`, `mcp.keyed.json`)
 - [omp](docs/harnesses/omp/README.md) (`mcp.json`, `mcp.keyed.json`)
+- [Amp](docs/harnesses/amp/README.md) (`settings.json`, `settings.keyed.json`)
 
 ## MCP Tools
 
