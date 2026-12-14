@@ -75,8 +75,11 @@ acks it first, so it is never this seat's evidence: machine-inbox hits are never
 
 Exit codes: 0 woke (matching lines printed) | 1 max-wait elapsed, nothing matched |
 2 bad usage | 3 owner pid gone | 4 no live tethered watcher for the seat |
-6 handover: another waiter held this cursor and has now exited. Exit code 5 is reserved/unused. Every code means
-the same thing to the seat: read the inbox, then relaunch.
+6 handover: another waiter held this cursor and has now exited. Exit code 5 is reserved/unused.
+Codes 0, 1 and 6 mean: read the inbox, then relaunch. The others need something else
+first, because relaunching alone repeats them. 2: fix the arguments. 3: relaunch only from
+a live owner, with that owner's ``--owner-pid``. 4: restart the tethered watcher (the poller)
+first, then read the inbox and relaunch; the Stop hook says the same.
 
 Heartbeat and ``--status``. A waiter that exits is a wake, but
 nothing made a waiter that was never RELAUNCHED visible: an agent could sit deaf for hours
@@ -175,11 +178,16 @@ class Cursor:
     written before this field existed) falls back to the id alone.
 
     ``ino == 0`` is the sentinel for "the log did not exist yet", which no real file carries.
+    On the sentinel, ``prior`` is the identity (``"<id>:<head>"``) of the rotated copy
+    ``.1`` that already existed when the waiter armed, if any: that copy is pre-arm history.
+    Any other ``.1`` found later was rotated out of a log created after the arm, so it is
+    unseen and is read (Hermes review of #42, blocking #1).
     """
 
     ino: int
     offset: int
     head: str | None = None
+    prior: str | None = None
 
 
 def load_cursor(path: str) -> Cursor | None:
@@ -201,7 +209,15 @@ def load_cursor(path: str) -> Cursor | None:
         and re.fullmatch(r"(?:[0-9a-f]{2})*", head)
     ):
         return None
-    return Cursor(ino, off, head)
+    prior = d.get("prior")
+    if prior is not None and not (
+        ino == 0
+        and isinstance(prior, str)
+        and len(prior) <= 24 + 2 * HEAD_BYTES
+        and re.fullmatch(r"[0-9]+:(?:[0-9a-f]{2})*", prior)
+    ):
+        return None
+    return Cursor(ino, off, head, prior)
 
 
 _SAVE_TRIES = 20
@@ -237,6 +253,8 @@ def save_cursor(
             rec: dict[str, object] = {"ino": c.ino, "offset": c.offset}
             if c.head is not None:
                 rec["head"] = c.head
+            if c.prior is not None:
+                rec["prior"] = c.prior
             json.dump(rec, f)
             f.flush()
             os.fsync(f.fileno())
@@ -409,6 +427,9 @@ class _Snap:
     def cursor(self, offset: int) -> Cursor:
         return Cursor(self.ino, offset, self.head())
 
+    def identity(self) -> str:
+        return f"{self.ino}:{self.head()}"
+
 
 def _snap(path: str) -> _Snap | None:
     """The file as one handle saw it, or None if it does not exist.
@@ -467,7 +488,21 @@ def _step(
 ) -> tuple[list[str], Cursor, str | None]:
     cur = _snap(log)
     if cur is None:
-        return [], cursor or Cursor(0, 0), "log-missing"
+        if cursor is None:
+            # First run before the log exists: remember which .1 (if any) is already
+            # history, so the first arm reads only a .1 rotated out after this point.
+            rot = _snap(log + ".1")
+            cursor = Cursor(0, 0, prior=None if rot is None else rot.identity())
+        elif cursor.ino != 0:
+            rot = _snap(log + ".1")
+            if rot is None or not rot.holds(cursor):
+                # The cursor's file is in neither slot: its log is gone (an earlier
+                # session's cursor, say). Whatever appears at the log path next is new, so
+                # read it from the start, and any .1 too: at-least-once, as in the
+                # double-rotation case below (D8Z7a). A .1 that holds the cursor is a
+                # rotation in progress, whose remainder the next poll reads; keep it.
+                return [], Cursor(0, 0), "log-missing:stale-cursor-reset"
+        return [], cursor, "log-missing"
     if cursor is None:
         return [], cur.cursor(len(cur.data)), "resync:first-run"
     lines: list[str] = []
@@ -476,6 +511,19 @@ def _step(
     if cursor.ino == 0:
  # Armed before the log existed: everything in it is unseen.
         start, note = 0, "log-appeared"
+        rot = _snap(log + ".1")
+        if rot is not None and rot.identity() != cursor.prior:
+            # A log created after the arm was rotated before this poll read it, so .1 is
+            # unseen too. Older generations, if any, were overwritten and are lost.
+            if rot.holds(cur.cursor(len(cur.data))):
+                # Rotated between the two snapshots: both slots show the same generation.
+                return (
+                    _wakes(_lines(rot.data), pat, benign),
+                    rot.cursor(len(rot.data)),
+                    "log-appeared:rotated",
+                )
+            lines += _lines(rot.data)
+            note = "log-appeared:rotated"
     elif cur.holds(cursor):
         if len(cur.data) < cursor.offset:
  # Same file, now shorter: truncated in place. Re-read from the start.
@@ -1172,7 +1220,17 @@ def _rpc_reply(resp, want_id: int) -> dict:
     return msg
 
 
-def _local_opener(deadline: float | None = None):
+def _is_loopback(addr: str) -> bool:
+    """True for an IPv4 127.0.0.0/8 or IPv6 ::1 address string (an IPv6 zone is dropped)."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(addr.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_opener(deadline: float | None = None, pin: dict | None = None):
     """An opener that cannot leave the host: no proxy (ambient HTTP_PROXY is ignored) and no
     redirect (a 3xx raises). The localhost check on the URL covers only the first hop, so
     without this a local server could send the request anywhere .
@@ -1181,9 +1239,19 @@ def _local_opener(deadline: float | None = None):
     is bounded by the time left until it: connect, send, the status line and headers, and
     each body read. A plain ``timeout`` bounds each operation alone, so a server that
     trickled one byte per interval held the call for as long as it liked. Past the deadline
-    the operation raises ``TimeoutError``."""
+    the operation raises ``TimeoutError``.
+
+    With ``deadline``, only loopback addresses are connected to, whatever the name
+    resolved to; a name that resolves to none raises ``OSError``.
+
+    ``pin`` (with ``deadline`` only) is a caller-owned dict that remembers, per (host, port),
+    the address that last connected, and tries it first. ``localhost`` resolves to ``::1``
+    first on Windows, and a refused connect there took 2.05 s; one MCP call is three
+    requests, so without the pin that refusal was paid three times inside one budget."""
     import http.client
+    import ipaddress
     import socket
+    import threading
     import urllib.error
     import urllib.request
 
@@ -1223,15 +1291,48 @@ def _local_opener(deadline: float | None = None):
             arm(self)
             return super().send(*args, **kwargs)
 
+    def resolve_by_deadline(host, port):
+        # getaddrinfo cannot be interrupted, so a stalled resolver would outlast the
+        # deadline. A literal address needs no lookup; a name is resolved on a daemon
+        # thread and abandoned once the deadline passes (Hermes review of #42, S3).
+        try:
+            ipaddress.ip_address(str(host).split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        box: dict = {}
+
+        def run() -> None:
+            try:
+                box["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except OSError as exc:
+                box["err"] = exc
+
+        worker = threading.Thread(target=run, name="bus-resolve", daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            raise TimeoutError(f"resolving {host!r} outlasted the bus call deadline")
+        if "err" in box:
+            raise box["err"]
+        return box["infos"]
+
     def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
         # socket.create_connection gives EVERY resolved address the same timeout, so a
         # dual-stack localhost with both listeners stalled took about twice the time left.
         # Each attempt here gets only what remains, and none starts past the deadline.
         host, port = address
         err: OSError | None = None
-        for family, type_, proto, _canon, sockaddr in socket.getaddrinfo(
-            host, port, 0, socket.SOCK_STREAM
-        ):
+        # The URL check is by spelling ("localhost"), so check where the name resolved
+        # too: a request may carry a bearer token in cleartext and must stay on this host.
+        infos = [info for info in resolve_by_deadline(host, port) if _is_loopback(info[4][0])]
+        if not infos:
+            raise OSError(f"{host!r} resolved to no loopback address; refusing to connect")
+        if pin is not None and (host, port) in pin:
+            good = pin[(host, port)]
+            infos = sorted(infos, key=lambda info: info[4] != good)  # stable: rest keep order
+        for family, type_, proto, _canon, sockaddr in infos:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("bus call deadline passed")
@@ -1244,6 +1345,8 @@ def _local_opener(deadline: float | None = None):
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sockaddr)
+                if pin is not None:
+                    pin[(host, port)] = sockaddr
                 return sock
             except OSError as exc:
                 if sock is not None:
@@ -1386,6 +1489,10 @@ def _acked(reply: object, inbox: str, ids: list[int]) -> bool:
     return seen == set(ids)
 
 
+#: read_inbox_status refuses more ids than this per call (server WAKE_PAGE_MAX).
+_STATUS_MAX_IDS = 200
+
+
 def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
     """(True, note) only if every hit is a worklist line whose every id is acked.
 
@@ -1399,16 +1506,18 @@ def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
         by_inbox.setdefault(parsed[0], set()).update(parsed[1])
     deadline = time.monotonic() + _ACK_CHECK_TIMEOUT_S
     for inbox, ids in sorted(by_inbox.items()):
-        asked = sorted(ids)
-        try:
-            reply = inbox_status(
-                inbox, asked, bus_url, max(0.1, deadline - time.monotonic())
-            )
-        except Exception as exc:  # noqa: BLE001 -- any doubt wakes
-            why = " ".join(str(exc).split())[:120]
-            return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
-        if not _acked(reply, inbox, asked):
-            return False, ""
+        ordered = sorted(ids)
+        # read_inbox_status takes at most _STATUS_MAX_IDS ids per call, and one poller line
+        # can carry several pages of them, so ask in chunks (Hermes review of #42, S4).
+        for i in range(0, len(ordered), _STATUS_MAX_IDS):
+            asked = ordered[i : i + _STATUS_MAX_IDS]
+            try:
+                reply = inbox_status(inbox, asked, bus_url, max(0.1, deadline - time.monotonic()))
+            except Exception as exc:  # noqa: BLE001 -- any doubt wakes
+                why = " ".join(str(exc).split())[:120]
+                return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
+            if not _acked(reply, inbox, asked):
+                return False, ""
     shown = "; ".join(f"{k}: {sorted(v)}" for k, v in sorted(by_inbox.items()))
     return True, f"skipped worklist ids already acked by the seat ({shown})"
 
