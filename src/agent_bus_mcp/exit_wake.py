@@ -1315,11 +1315,7 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
         err: OSError | None = None
         # The URL check is by spelling ("localhost"), so check where the name resolved
         # too: a request may carry a bearer token in cleartext and must stay on this host.
-        infos = [
-            info
-            for info in resolve_by_deadline(host, port)
-            if _is_loopback(info[4][0])
-        ]
+        infos = [info for info in resolve_by_deadline(host, port) if _is_loopback(info[4][0])]
         if not infos:
             raise OSError(f"{host!r} resolved to no loopback address; refusing to connect")
         if pin is not None and (host, port) in pin:
@@ -1505,9 +1501,7 @@ def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
         for i in range(0, len(ordered), _STATUS_MAX_IDS):
             asked = ordered[i : i + _STATUS_MAX_IDS]
             try:
-                reply = inbox_status(
-                    inbox, asked, bus_url, max(0.1, deadline - time.monotonic())
-                )
+                reply = inbox_status(inbox, asked, bus_url, max(0.1, deadline - time.monotonic()))
             except Exception as exc:  # noqa: BLE001 -- any doubt wakes
                 why = " ".join(str(exc).split())[:120]
                 return False, f"ack check failed ({type(exc).__name__}: {why}); waking"

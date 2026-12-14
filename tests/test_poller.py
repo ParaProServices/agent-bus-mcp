@@ -1807,9 +1807,21 @@ def test_d7qh_dash_service_key_needs_the_documented_tool_grants(tmp_path: Path) 
 
         def _run(token: Path, run: str) -> int:
             return poller.main(
-                ["--agent", "agent-keyed", "--bus-dir", str(tmp_path / run), "--bus-url",
-                 live.url, "--token-file", str(token), "--verify-status",
-                 "--include-broadcast", "--once", "--timeout", "3.0"]
+                [
+                    "--agent",
+                    "agent-keyed",
+                    "--bus-dir",
+                    str(tmp_path / run),
+                    "--bus-url",
+                    live.url,
+                    "--token-file",
+                    str(token),
+                    "--verify-status",
+                    "--include-broadcast",
+                    "--once",
+                    "--timeout",
+                    "3.0",
+                ]
             )
 
         assert _run(full, "full") == poller.EXIT_OK
@@ -1831,9 +1843,9 @@ def test_d7qi6_unreadable_checkpoint_is_not_overwritten(
     bus_dir = tmp_path / "bus"
     bus_dir.mkdir()
     st = bus_dir / "buswatch-agent-a.state.json"
-    poller.PollerState(
-        directed_since_id=500, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a"
-    ).save(st)
+    poller.PollerState(directed_since_id=500, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a").save(
+        st
+    )
     before = st.read_bytes()
 
     real_read_text = Path.read_text
@@ -1885,13 +1897,21 @@ def test_d7qjf_a_deep_broadcast_backlog_cannot_starve_the_next_inbox(tmp_path: P
             if agent == "fleet-secondary":
                 fresh = kw["since_id"] < 55
                 return {
-                    "ok": True, "agent": agent, "ids": [55] if fresh else [],
-                    "next_since_id": 55, "scanned": 1 if fresh else 0, "head_id": 55,
+                    "ok": True,
+                    "agent": agent,
+                    "ids": [55] if fresh else [],
+                    "next_since_id": 55,
+                    "scanned": 1 if fresh else 0,
+                    "head_id": 55,
                 }
             time.sleep(0.02)  # an endless backlog of routine rows
             return {
-                "ok": True, "agent": agent, "ids": [], "scanned": poller._PAGE_LIMIT,
-                "next_since_id": kw["since_id"] + poller._PAGE_LIMIT, "head_id": 10**9,
+                "ok": True,
+                "agent": agent,
+                "ids": [],
+                "scanned": poller._PAGE_LIMIT,
+                "next_since_id": kw["since_id"] + poller._PAGE_LIMIT,
+                "head_id": 10**9,
             }
 
     client = _DeepPrimary()
@@ -1899,8 +1919,12 @@ def test_d7qjf_a_deep_broadcast_backlog_cannot_starve_the_next_inbox(tmp_path: P
     log = tmp_path / "jf.log"
     with pytest.raises((TimeoutError, RuntimeError)):
         poller.poll_once(
-            client=client, agent="agent-a", state=state, log_path=log,
-            broadcast_inboxes=("fleet-primary", "fleet-secondary"), timeout_s=1.0,
+            client=client,
+            agent="agent-a",
+            state=state,
+            log_path=log,
+            broadcast_inboxes=("fleet-primary", "fleet-secondary"),
+            timeout_s=1.0,
         )
     assert client.calls.get("fleet-secondary") == 1
     assert _logged_ids(log, "fleet-secondary") == [55]
@@ -1920,8 +1944,19 @@ def test_hermes_b1_rotation_before_the_first_arm_keeps_the_stop(
     dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
 
     def _common(bus_dir: Path) -> list[str]:
-        return ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
-                "--no-exit-summary", "--interval", "0.05", "--liveness-every", "0"]
+        return [
+            "--seat",
+            "agent-a",
+            "--bus-dir",
+            str(bus_dir),
+            "--bus-url",
+            dead_bus,
+            "--no-exit-summary",
+            "--interval",
+            "0.05",
+            "--liveness-every",
+            "0",
+        ]
 
     def _woke(bus_dir: Path) -> list[Any]:
         capsys.readouterr()
@@ -2012,7 +2047,10 @@ def test_hermes_s4_ack_filter_checks_more_than_200_ids(tmp_path: Path) -> None:
     ack filter failed and woke the seat even when every id was acked."""
     port = _free_port()
     inst = server.build_server_instance(
-        db_path=tmp_path / "bus.db", mode="off", host="127.0.0.1", port=port,
+        db_path=tmp_path / "bus.db",
+        mode="off",
+        host="127.0.0.1",
+        port=port,
         log_dir=tmp_path / "logs",
     )
     assert exit_wake._STATUS_MAX_IDS == auth_server.WAKE_PAGE_MAX

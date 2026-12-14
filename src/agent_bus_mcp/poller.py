@@ -980,9 +980,7 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             # Saving a fresh state over a checkpoint we could not read would reset its
             # cursors; refuse instead (D7qI6).
-            print(
-                f"[buspoller] cannot read poller state {state_path}: {exc}", file=sys.stderr
-            )
+            print(f"[buspoller] cannot read poller state {state_path}: {exc}", file=sys.stderr)
             rc = EXIT_USAGE
             return rc
         # A durable checkpoint comes first: with no writable state, every restart would
