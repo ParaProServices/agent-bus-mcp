@@ -778,3 +778,27 @@ def test_relay_recipe_on_oversized_stubs_keeps_the_chain_hop(tmp_path: Path) -> 
         assert "hop" not in zero["messages"][0]
     finally:
         inst.close()
+
+
+def test_headers_only_rows_carry_hop_only_when_nonzero(tmp_path: Path) -> None:
+    """Pins the documented header-row key set: `hop` appears only for nonzero hops."""
+    inst = server.build_server_instance(
+        db_path=tmp_path / "hdr_hop.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+    )
+    try:
+        for h in (0, 3):
+            assert (
+                inst.tools["send_message"](
+                    from_agent="a", to_agent="b", subject=f"h{h}", body="x", hop=h
+                )["ok"]
+                is True
+            )
+        headers = inst.tools["read_inbox"](agent="b", unread_only=True, headers_only=True)
+        by_subject = {m["subject"]: m for m in headers["messages"]}
+        assert "hop" not in by_subject["h0"]
+        assert by_subject["h3"]["hop"] == 3
+        assert set(by_subject["h3"]) - set(by_subject["h0"]) == {"hop"}
+    finally:
+        inst.close()
