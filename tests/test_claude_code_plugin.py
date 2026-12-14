@@ -591,7 +591,7 @@ class _Waiter:
 def _fetch(*answers):
     seq = list(answers)
 
-    def fetch(cfg, timeout=None):
+    def fetch(cfg, timeout=None, since_id=-1):
         a = seq.pop(0) if seq else ([], False)
         if isinstance(a, Exception):
             raise a
@@ -624,7 +624,7 @@ def _wake(
     if "AGENT_BUS_HOOK_BUS_DIR" not in env:
         env["AGENT_BUS_HOOK_BUS_DIR"] = _bus_dir(tmp_path, cursor=cursor)
 
-    def fetch_or_arm(cfg, timeout=None):
+    def fetch_or_arm(cfg, timeout=None, since_id=-1):
         if isinstance(waiter, _Waiter) and not waiter.argvs:
             if isinstance(arm, Exception):
                 raise arm
@@ -675,7 +675,7 @@ def test_count_check_retries_end_when_the_budget_runs_out(tmp_path):
     def sleep(s: float) -> None:
         now[0] += s
 
-    def fetch(cfg, timeout=None):
+    def fetch(cfg, timeout=None, since_id=-1):
         now[0] += 1.0
         raise bh.BusUnavailable("down")
 
@@ -755,16 +755,63 @@ def test_unread_mail_at_arm_wakes_the_session_at_once(tmp_path):
     assert waiter.argvs == []
 
 
+class _SavingWaiter(_Waiter):
+    """A waiter that saves its cursor file on each run, as agent-bus-exit-wake does."""
+
+    def __call__(self, argv: list[str], timeout: float) -> int:
+        bus_dir = next(a.split("=", 1)[1] for a in argv if a.startswith("--bus-dir="))
+        Path(bus_dir, "buswake-seat-a.cursor.json").write_text("{}", encoding="utf-8")
+        return super().__call__(argv, timeout)
+
+
 def test_a_first_arm_without_a_cursor_primes_the_waiter_then_checks(tmp_path):
     # With no cursor yet, the waiter's first poll would start at the log's end and skip a
     # line written just before it. A short first run saves that cursor; the unread check
     # after it covers everything before, and the next waiter everything after.
-    waiter = _Waiter([1, 1])
+    waiter = _SavingWaiter([1, 1])
     rc, msg = _wake(tmp_path, waiter, _fetch(([7], False)), cursor=False)
     assert rc == 2 and "(ids 7)" in msg
     assert len(waiter.argvs) == 1
     argv = waiter.argvs[0]
     assert argv[argv.index("--max-wait") + 1] == str(bh.ARM_PRIME_S)
+
+
+def test_priming_repeats_until_the_waiter_has_saved_a_cursor(tmp_path):
+    # A waiter that could not save its cursor (a storage error) would start the next run
+    # at the log's end too, so one short run is not enough: priming repeats, up to
+    # PRIME_TRIES runs, and only then does the hook check and wait without a cursor.
+    waiter = _Waiter([1] * (bh.PRIME_TRIES + 1))
+    rc, msg = _wake(tmp_path, waiter, _fetch(([7], False)), cursor=False)
+    assert rc == 2 and "(ids 7)" in msg
+    assert len(waiter.argvs) == bh.PRIME_TRIES
+    for argv in waiter.argvs:
+        assert argv[argv.index("--max-wait") + 1] == str(bh.ARM_PRIME_S)
+
+
+def test_the_arm_check_sees_new_mail_past_a_full_page_of_told_ids(tmp_path):
+    # The bus pages oldest first (PAGE_LIMIT ids). With ids 1..PAGE_LIMIT already told
+    # and still unacked, a check that reads the oldest page never sees a newer id; the
+    # check asks for the ids above the told mark instead.
+    told = bh.told_mark_path(str(tmp_path), "seat-a", "sess-1")
+    bh.record_told(told, list(range(1, bh.PAGE_LIMIT + 1)))
+    unread = list(range(1, bh.PAGE_LIMIT + 2))  # one newer id past the first page
+    seen = []
+
+    def server(cfg, timeout=None, since_id=-1):
+        seen.append(since_id)
+        page = [i for i in unread if i > since_id][: bh.PAGE_LIMIT]
+        return page, len(page) >= bh.PAGE_LIMIT
+
+    waiter = _Waiter([1])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
+    }
+    rc, msg = bh.wake(WAKE_IN, env, 100.0, run_waiter=waiter, fetch=server, sleep=lambda s: None)
+    assert rc == 2 and f"(ids {bh.PAGE_LIMIT + 1})" in msg
+    assert seen == [bh.PAGE_LIMIT] and waiter.argvs == []
 
 
 def test_mail_the_session_was_already_told_about_does_not_wake_it_again(tmp_path):

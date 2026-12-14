@@ -128,9 +128,11 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
 1. takes a per-session lock, so one session runs at most one wake hook at a time (a second
    one exits at once);
 2. checks for mail that was already unread when it armed. Unread directed mail wakes the
-   session at least once per message: the hook calls `read_inbox_ids` and exits 2 at once
-   if any unread id is above the highest id this session has already been told about, by
-   an earlier wake or by a Stop-guard block. It keeps that id per session in
+   session at least once per message: the hook calls `read_inbox_ids` for the unread ids
+   above the highest id this session has already been told about, by an earlier wake or
+   by a Stop-guard block, and exits 2 at once if there are any. Asking only for ids above
+   that mark matters because the bus pages oldest first: a full page of ids the session
+   was already told about would otherwise hide a newer one. It keeps that id per session in
    `told-<seat>-<hash>.json` in the plugin's data directory. Mail the session was told about
    and left unacked does not wake it again: waking on every unread id would wake an idle
    session at every stop for as long as one message stays unacked, a loop. If the bus does
@@ -139,7 +141,9 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
    When the waiter has no cursor yet (the seat's first run), the hook
    first runs it for 2 s so that it saves one, and checks after that: the waiter's first
    look starts at the end of its log, so mail logged just before it would otherwise fall
-   between the check and the wait;
+   between the check and the wait. It repeats that short run, up to 3 times, until the
+   cursor file exists. If the waiter still cannot save one (a storage error), the hook
+   goes on without it, and mail logged in that gap is reported at the next stop;
 3. runs `agent-bus-exit-wake --seat <seat>` with its output discarded, and with
    `--owner-pid` set to the hook's own process, so the waiter exits if the hook is killed.
    It also passes `--no-exit-summary`, `--no-ack-filter` and `--no-broadcast-filter`, so

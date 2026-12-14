@@ -53,6 +53,7 @@ WAKE_MARGIN_S = 10.0  # the waiter must return this long before the budget ends
 CONFIRM_RETRY_FIRST_S = 1.0  # first pause before re-asking a bus that failed the count check
 CONFIRM_RETRY_MAX_S = 30.0  # the pause doubles up to this
 ARM_PRIME_S = 2  # first waiter run when it has no cursor yet: long enough to save one
+PRIME_TRIES = 3  # priming runs before going on without a saved cursor
 
 # agent-bus-exit-wake exit codes (src/agent_bus_mcp/exit_wake.py)
 EW_WOKE, EW_MAX_WAIT, EW_WATCHER_DEAD, EW_HANDOVER = 0, 1, 4, 6
@@ -335,14 +336,20 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
     return out
 
 
-def unread_ids(cfg: Config, timeout: float = BUS_TIMEOUT_S) -> tuple[list[int], bool]:
-    """The seat's unacked directed message ids (oldest first) and whether the page was full.
+def unread_ids(
+    cfg: Config, timeout: float = BUS_TIMEOUT_S, since_id: int = -1
+) -> tuple[list[int], bool]:
+    """The seat's unacked directed message ids above ``since_id`` (oldest first) and
+    whether the page was full.
 
     ``read_inbox_ids`` returns ids and timestamps only. Raises BusUnavailable or
     BusReplyError; never returns anything the bus sent other than integers.
     """
     out = call_tool(
-        cfg, "read_inbox_ids", {"agent": cfg.seat, "since_id": -1, "limit": PAGE_LIMIT}, timeout
+        cfg,
+        "read_inbox_ids",
+        {"agent": cfg.seat, "since_id": since_id, "limit": PAGE_LIMIT},
+        timeout,
     )
     if out.get("ok") is not True:
         raise BusReplyError("read_inbox_ids did not return ok")
@@ -622,7 +629,9 @@ def wake(
     # poll starts at the end of the log and skips a line written just before it. So when
     # there is no cursor, a short first run saves one, and the check runs after it; the
     # check covers what came before the cursor and the waiter what comes after.
-    primed = os.path.exists(_waiter_cursor_path(cfg))
+    cursor_path = _waiter_cursor_path(cfg)
+    primed = os.path.exists(cursor_path)
+    prime_runs = 0
     checked = False
     try:
         while True:
@@ -631,11 +640,15 @@ def wake(
                 return 0, "agent-bus wake: budget spent; not armed until the next stop"
             if primed and not checked:
                 checked = True
+                mark = read_told_mark(told)
                 try:
-                    ids, truncated = fetch(cfg)
+                    # Only ids above the mark: the server pages oldest first, so a full
+                    # page of ids the session was already told about would hide a newer one.
+                    ids, truncated = fetch(cfg, since_id=mark)
                 except (BusUnavailable, BusReplyError):
                     ids, truncated = [], False  # the waiter and the Stop guard still cover it
-                if any(i > read_told_mark(told) for i in ids):
+                ids = [i for i in ids if i > mark]
+                if ids:
                     return wake_session(ids, truncated)
             priming = not primed
             wait_s = min(left, ARM_PRIME_S) if priming else left
@@ -649,7 +662,12 @@ def wake(
             # read_inbox_ids check below decides every wake.
             argv += ["--no-exit-summary", "--no-ack-filter", "--no-broadcast-filter"]
             rc = run_waiter(argv, wait_s + WAKE_MARGIN_S / 2)
-            primed = True  # one priming run at most, whatever it returned
+            if priming:
+                # Done only once the waiter has saved a cursor: a waiter that could not
+                # save one (a storage error) would start the next run at the log's end too.
+                # After PRIME_TRIES runs, go on anyway; the Stop guard still reports mail.
+                prime_runs += 1
+                primed = os.path.exists(cursor_path) or prime_runs >= PRIME_TRIES
             if rc in (EW_WOKE, EW_HANDOVER):
                 # The waiter woke (or took over from one that did). Wake the session only
                 # when the bus confirms unread directed mail; otherwise keep waiting.
