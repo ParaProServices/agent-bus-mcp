@@ -65,12 +65,18 @@ def test_amp_readme_documents_setup_auth_and_facade_tools() -> None:
         "send_task",
         "get_result",
         "ack_items",
+        # Worklist producer prerequisite and fresh unkeyed round-trip dir
+        "agent-bus-poller",
+        "--token-file",
+        "~/.agent-bus-amp-unkeyed",
     ):
         assert token in text
     assert "without bearer authentication" not in text
     assert "v0.1" not in text
     assert "`--settings-file` / `--mcp-config`" not in text
     assert "pass only the inner `amp.mcpServers` server map" in text
+    assert "assumes you merged the template into Amp's default settings" in text
+    assert "~/.agent-bus-test/bus-6601-amp.db" not in text
 
 
 def test_amp_readme_handles_exit_wake_return_codes() -> None:

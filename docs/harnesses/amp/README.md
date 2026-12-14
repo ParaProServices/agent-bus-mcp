@@ -74,7 +74,17 @@ The MCP tools Amp sees depend on the minted key's `--scope` (see the top-level R
 
 ## 3. Exit-to-Wake Waiter Integration
 
-Amp supports non-interactive execution via `amp --execute` (and `--stream-json` for machine-readable output), pairing with `agent-bus-exit-wake` in a shell wake loop that re-arms the waiter after every turn (running on wake events plus a default 4 h `--max-wait` turn when idle):
+`agent-bus-exit-wake` tails a worklist log file; it does not poll the bus itself. Before starting the wake loop, start the companion ID-only poller (`agent-bus-poller`, defined in `pyproject.toml:37` with options in `src/agent_bus_mcp/poller.py:833-861`) pointing at the **same** `--log` path as the waiter (adding `--token-file <new-private-dir>/bus.token` when the bus is keyed):
+
+```bash
+# Unkeyed loopback bus (omit --token-file); for a keyed bus, add --token-file <new-private-dir>/bus.token
+agent-bus-poller \
+  --seat amp-seat \
+  --bus-url http://127.0.0.1:8765/mcp \
+  --log /path/to/worklist.log &
+```
+
+Amp supports non-interactive execution via `amp --execute` (and `--stream-json` for machine-readable output), pairing with `agent-bus-exit-wake` in a shell wake loop that re-arms the waiter after every turn (running on wake events plus a default 4 h `--max-wait` turn when idle). The bare `amp --execute` call below assumes you merged the template into Amp's default settings (`~/.config/amp/settings.json` or `.amp/settings.json`, via Option A or Option B); if you instead load an external settings file per invocation, pass `--settings-file /path/to/settings.json` before `--execute`:
 
 ```bash
 stall=0
@@ -103,6 +113,7 @@ while :; do
   fi
   stall=0
   tries=0
+  # Assumes merged default settings; add --settings-file /path/to/settings.json before --execute if not merged
   until printf '%s\n' "Read unread agent-bus messages for my seat and handle them." | amp --execute; do
     tries=$((tries + 1))
     if [ "$tries" -ge 3 ]; then
@@ -145,11 +156,11 @@ Global ~/.config/amp/settings.json
 
 Running `amp mcp doctor agent-bus` or `amp --execute` requires signing into an Amp account (`amp login` or `AMP_API_KEY`). Without authentication, `amp mcp doctor` enters the interactive `ampcode.com/auth/cli/device` login flow.
 
-To complete the live round-trip verification against an isolated `127.0.0.1:6601` bus with a throwaway SQLite DB once signed in:
+To complete the unkeyed live round-trip verification against an isolated `127.0.0.1:6601` bus with a throwaway SQLite DB once signed in, use a **fresh private directory** with no `auth_keys.json` (so it does not inherit an active key registry if you previously ran the keyed test-bus command in `~/.agent-bus-test`):
 
 ```bash
-mkdir -p -m 700 ~/.agent-bus-test
-AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=~/.agent-bus-test/bus-6601-amp.db agent-bus-mcp &
+mkdir -p -m 700 ~/.agent-bus-amp-unkeyed
+AGENT_BUS_HOST=127.0.0.1 AGENT_BUS_PORT=6601 AGENT_BUS_DB=~/.agent-bus-amp-unkeyed/bus-6601-amp.db agent-bus-mcp &
 
 amp --settings-file /tmp/amp-test/settings.json mcp doctor agent-bus
 echo "Call agent-bus send_message (from_agent='amp-seat', to_agent='amp-peer'), then read_inbox for 'amp-peer', then ack_message for the returned message_id." \
