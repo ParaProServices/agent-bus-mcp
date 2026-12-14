@@ -98,6 +98,7 @@ urgent broadcast (a STOP) reaches the log.
 inboxes are polled, directed reads may use at most 60% of it, so a slow directed read
 cannot starve the urgent broadcast reads. Each broadcast inbox then gets an equal share of
 the time left when its turn starts, so a deep backlog on one inbox cannot starve the next.
+`--timeout` must be at least 0.2 seconds; a smaller value exits with code 2.
 
 Cursor state is saved in `<bus-dir>/buswatch-<agent>.state.json` together with the bus
 URL and the seat. A state file saved against a different `--bus-url` or `--agent` is

@@ -60,6 +60,9 @@ ALLOWED_POLLER_TOOLS: frozenset[str] = frozenset(
 DEFAULT_BUS_URL = "http://127.0.0.1:8765/mcp"
 DEFAULT_INTERVAL_S = 5.0
 DEFAULT_TIMEOUT_S = 5.0
+#: Smallest accepted --timeout (one poll cycle's budget), in seconds. Below it a cycle
+#: cannot finish even one loopback call, so it is rejected rather than raised (D8Z70).
+MIN_TIMEOUT_S = 0.2
 DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
 _PAGE_LIMIT = 200
@@ -189,6 +192,13 @@ def validate_localhost_url(bus_url: str) -> str:
     return bus_url
 
 
+def _checked_timeout(value: float) -> float:
+    timeout = float(value)
+    if not timeout >= MIN_TIMEOUT_S:
+        raise ValueError(f"timeout must be at least {MIN_TIMEOUT_S:g} s, got {value!r}")
+    return timeout
+
+
 class IdOnlyBusClient:
     """Stdlib-only MCP Streamable HTTP client restricted to ID-only wake tools."""
 
@@ -200,7 +210,7 @@ class IdOnlyBusClient:
         bearer_token: str | None = None,
     ) -> None:
         self.bus_url = validate_localhost_url(bus_url)
-        self.timeout = max(0.2, float(timeout))
+        self.timeout = _checked_timeout(timeout)
         self._bearer_token = bearer_token
         self._session_id: str | None = None
         self._req_id = 0
@@ -610,7 +620,7 @@ def poll_once(
     cycle's lines are written, they are also appended to *written* (if given), so a caller
     can tell whether a failed cycle still wrote, and rotated, the log.
     """
-    inbox_timeout = client.timeout if timeout_s is None else max(0.2, float(timeout_s))
+    inbox_timeout = client.timeout if timeout_s is None else _checked_timeout(timeout_s)
     start = time.monotonic()
     cycle_deadline = start + inbox_timeout
     directed_deadline = (
@@ -890,10 +900,11 @@ def main(argv: list[str] | None = None) -> int:
         math.isfinite(args.interval)
         and math.isfinite(args.timeout)
         and args.interval >= 0
-        and args.timeout > 0
+        and args.timeout >= MIN_TIMEOUT_S
     ):
         print(
-            "[buspoller] --interval must be a finite number >= 0 and --timeout a finite number > 0",
+            "[buspoller] --interval must be a finite number >= 0 and --timeout a finite "
+            f"number >= {MIN_TIMEOUT_S:g}",
             file=sys.stderr,
         )
         return EXIT_USAGE

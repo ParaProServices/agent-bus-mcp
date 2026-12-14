@@ -2162,3 +2162,28 @@ def test_d8z7l_sec_docs_state_the_same_host_bearer_exposure() -> None:
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "binds the bus port while the bus is down" in doc
     assert "agent-bus-admin revoke" in doc
+
+
+def test_d8z70_timeout_below_the_minimum_is_rejected_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D8Z70: ``--timeout 0.05`` was accepted and then silently raised to 0.2 in two
+    places (the client constructor and poll_once). One behaviour now: values below the
+    minimum are rejected, at the CLI (exit 2) and at both library sites (ValueError)."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once"]
+    assert poller.main(base + ["--timeout", "0.05"]) == poller.EXIT_USAGE
+    assert poller.main(base + ["--timeout", str(poller.MIN_TIMEOUT_S)]) == poller.EXIT_OK
+    with pytest.raises(ValueError):
+        poller.IdOnlyBusClient(timeout=0.1)
+    with pytest.raises(ValueError):
+        poller.poll_once(
+            client=poller.IdOnlyBusClient(), agent="agent-a", state=poller.PollerState(),
+            log_path=tmp_path / "x.log", timeout_s=0.1,
+        )
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "`--timeout` must be at least 0.2 seconds" in doc
