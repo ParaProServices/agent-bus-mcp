@@ -101,7 +101,7 @@ def test_thread_loop_guard_stops_ping_pong_and_allows_idempotent_retry(
         assert stopped["ok"] is False
         assert stopped["error"] == "thread_loop_limit_exceeded"
         assert stopped["thread"] == "loop-thread"
-        assert stopped["recent_turns"] == 4
+        assert "recent_turns" not in stopped
         assert stopped["max_thread_turns"] == 4
 
         # An idempotent retry of an already-stored turn still deduplicates cleanly.
@@ -263,5 +263,329 @@ def test_untrusted_content_framing_on_full_body_reads_and_tool_descriptions(
 
         ids_only = inst.tools["read_inbox_ids"](agent="agent-b")
         assert set(ids_only.keys()) == {"ok", "agent", "ids", "ts", "next_since_id"}
+    finally:
+        inst.close()
+
+
+def test_broadcast_and_channel_traffic_do_not_consume_directed_thread_budget(
+    tmp_path: Path,
+) -> None:
+    inst = server.build_server_instance(
+        db_path=tmp_path / "bcast_budget.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+        max_thread_turns=2,
+        loop_window_seconds=600.0,
+    )
+    try:
+        # Send 3 broadcasts + seed 2 channel rows on the same thread from agent-a.
+        for i in range(3):
+            assert (
+                inst.tools["send_message"](
+                    from_agent="agent-a",
+                    to_agent="fleet-primary",
+                    subject=f"bcast {i}",
+                    body="notice",
+                    thread="shared-t",
+                )["ok"]
+                is True
+            )
+        with inst._conn() as c:
+            for i in range(2):
+                c.execute(
+                    "INSERT INTO messages(ts, from_agent, to_agent, subject, body, thread) "
+                    "VALUES(?, 'agent-a', 'channel:ops', ?, 'update', 'shared-t')",
+                    (time.time(), f"chan {i}"),
+                )
+            c.commit()
+        # Directed sends still have their full budget of 2 turns.
+        for i in range(2):
+            res = inst.tools["send_message"](
+                from_agent="agent-a",
+                to_agent="agent-b",
+                subject=f"dir {i}",
+                body="work",
+                thread="shared-t",
+            )
+            assert res["ok"] is True
+        # The 3rd directed send is refused and does not leak recent_turns.
+        refused = inst.tools["send_message"](
+            from_agent="agent-a",
+            to_agent="agent-b",
+            subject="dir 2",
+            body="over limit",
+            thread="shared-t",
+        )
+        assert refused["ok"] is False
+        assert refused["error"] == "thread_loop_limit_exceeded"
+        assert "recent_turns" not in refused
+    finally:
+        inst.close()
+
+
+def test_concurrent_init_db_migration_to_hop_succeeds(tmp_path: Path) -> None:
+    """Two instances upgrading a pre-hop DB at the same time must both succeed."""
+    import sqlite3
+    import threading
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            from_agent TEXT NOT NULL,
+            to_agent TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            thread TEXT,
+            acked INTEGER NOT NULL DEFAULT 0,
+            acked_ts REAL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO messages(ts, from_agent, to_agent, subject, body) "
+        "VALUES(?, 'a', 'b', 'legacy', 'row')",
+        (time.time(),),
+    )
+    conn.commit()
+    conn.close()
+
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    instances: list[auth_server.AuthenticatedBusInstance] = []
+    lock = threading.Lock()
+
+    def _open(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            inst = server.build_server_instance(
+                db_path=db_path,
+                mode="off",
+                log_dir=tmp_path / f"logs-{idx}",
+            )
+            with lock:
+                instances.append(inst)
+        except BaseException as exc:  # pragma: no cover
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_open, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    try:
+        assert errors == []
+        assert len(instances) == 2
+        row = instances[0].tools["get_message"](message_id=1, agent="b")
+        assert row["ok"] is True
+        assert row["message"]["hop"] == 0
+    finally:
+        for inst in instances:
+            inst.close()
+
+
+def test_loop_window_zero_non_participant_isolation_and_facade_thread_exemption(
+    tmp_path: Path,
+) -> None:
+    # 1. loop_window_seconds=0 disables the thread-turn guard cleanly.
+    inst_zero = server.build_server_instance(
+        db_path=tmp_path / "win0.db",
+        mode="off",
+        log_dir=tmp_path / "logs0",
+        max_thread_turns=1,
+        loop_window_seconds=0.0,
+    )
+    try:
+        for i in range(3):
+            assert (
+                inst_zero.tools["send_message"](
+                    from_agent="a", to_agent="b", subject=f"m{i}", body="x", thread="t0"
+                )["ok"]
+                is True
+            )
+    finally:
+        inst_zero.close()
+
+    # 2. Non-participant sender sees zero leakage from another pair's saturated thread,
+    #    and facade-task:* threads are exempt from the per-thread loop guard.
+    inst = server.build_server_instance(
+        db_path=tmp_path / "iso.db",
+        mode="off",
+        log_dir=tmp_path / "logs1",
+        max_thread_turns=2,
+        loop_window_seconds=600.0,
+    )
+    try:
+        for i in range(2):
+            assert (
+                inst.tools["send_message"](
+                    from_agent="agent-a",
+                    to_agent="agent-b",
+                    subject=f"ab-{i}",
+                    body="x",
+                    thread="private-ab",
+                )["ok"]
+                is True
+            )
+        # agent-a is blocked on private-ab, while uninvolved agent-c is NOT blocked.
+        blocked_a = inst.tools["send_message"](
+            from_agent="agent-a",
+            to_agent="agent-b",
+            subject="ab-2",
+            body="x",
+            thread="private-ab",
+        )
+        assert blocked_a["ok"] is False
+        assert blocked_a["error"] == "thread_loop_limit_exceeded"
+        assert "recent_turns" not in blocked_a
+
+        allowed_c = inst.tools["send_message"](
+            from_agent="agent-c",
+            to_agent="agent-d",
+            subject="unrelated",
+            body="x",
+            thread="private-ab",
+        )
+        assert allowed_c["ok"] is True
+
+        # facade-task:* threads are exempt even beyond max_thread_turns=2.
+        for i in range(4):
+            res = inst.tools["send_message"](
+                from_agent="worker",
+                to_agent="ext-client",
+                subject=f"reply-{i}",
+                body="done",
+                thread="facade-task:ext-client",
+            )
+            assert res["ok"] is True
+    finally:
+        inst.close()
+
+
+def test_budget_aware_content_trust_never_breaks_tight_fit(tmp_path: Path) -> None:
+    inst = server.build_server_instance(
+        db_path=tmp_path / "tight_fit.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+        read_byte_budget=1000,
+    )
+    try:
+        # Two 100-char messages serialize to ~995 bytes without content_trust (5 bytes headroom):
+        # must still return both messages non-truncated within budget (omitting optional label).
+        for i in range(2):
+            assert (
+                inst.tools["send_message"](
+                    from_agent="seat-a",
+                    to_agent="seat-fit",
+                    subject=f"m{i}",
+                    body="a" * 100,
+                )["ok"]
+                is True
+            )
+        reply = inst.tools["read_inbox"](
+            agent="seat-fit", unread_only=True, headers_only=False
+        )
+        assert reply["ok"] is True
+        assert reply["count"] == 2
+        assert not reply.get("truncated")
+        assert "content_trust" not in reply
+    finally:
+        inst.close()
+
+
+def test_idempotency_checks_hop_and_survives_lowered_max_hops(tmp_path: Path) -> None:
+    db_path = tmp_path / "idem_hop.db"
+    inst = server.build_server_instance(
+        db_path=db_path,
+        mode="off",
+        log_dir=tmp_path / "logs",
+        max_hops=8,
+    )
+    try:
+        first = inst.tools["send_message"](
+            from_agent="agent-a",
+            to_agent="agent-b",
+            subject="step",
+            body="payload",
+            thread="t-hop",
+            idempotency_key="k-hop-1",
+            hop=5,
+        )
+        assert first["ok"] is True
+        assert first["hop"] == 5
+        mid = first["message_id"]
+
+        # Reusing the same idempotency_key with a different hop is a conflict.
+        conflict = inst.tools["send_message"](
+            from_agent="agent-a",
+            to_agent="agent-b",
+            subject="step",
+            body="payload",
+            thread="t-hop",
+            idempotency_key="k-hop-1",
+            hop=6,
+        )
+        assert conflict["ok"] is False
+        assert conflict["error"] == "idempotency_key_conflict"
+        assert conflict["existing_message_id"] == mid
+    finally:
+        inst.close()
+
+    # Reopen with a stricter max_hops=3: retrying the already-stored hop=5 message still succeeds.
+    inst_strict = server.build_server_instance(
+        db_path=db_path,
+        mode="off",
+        log_dir=tmp_path / "logs",
+        max_hops=3,
+    )
+    try:
+        retry = inst_strict.tools["send_message"](
+            from_agent="agent-a",
+            to_agent="agent-b",
+            subject="step",
+            body="payload",
+            thread="t-hop",
+            idempotency_key="k-hop-1",
+            hop=5,
+        )
+        assert retry["ok"] is True
+        assert retry["duplicate"] is True
+        assert retry["message_id"] == mid
+        assert retry["hop"] == 5
+    finally:
+        inst_strict.close()
+
+
+def test_read_inbox_drops_optional_content_trust_before_rejecting_fitting_stub(
+    tmp_path: Path,
+) -> None:
+    inst = server.build_server_instance(
+        db_path=tmp_path / "tight_stub.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+        read_byte_budget=1000,
+    )
+    try:
+        long_agent = "a" * 687
+        sent = inst.tools["send_message"](
+            from_agent="sender",
+            to_agent=long_agent,
+            subject="s",
+            body="x" * 5000,
+        )
+        assert sent["ok"] is True
+        reply = inst.tools["read_inbox"](
+            agent=long_agent, unread_only=True, headers_only=False
+        )
+        assert reply["ok"] is True
+        assert reply["count"] == 1
+        assert reply["truncated"] is True
+        assert "content_trust" not in reply
+        assert reply["messages"][0]["id"] == sent["message_id"]
+        assert reply["messages"][0]["oversized"] is True
     finally:
         inst.close()

@@ -5,21 +5,21 @@
 ## 1. Cooperative Hop Limit (`AGENT_BUS_MAX_HOPS`)
 
 - **Default:** `8` (enabled by default; set `AGENT_BUS_MAX_HOPS=0` to disable).
-- **Backward compatibility:** `send_message(..., hop=0)` defaults `hop` to `0`. Existing callers that omit `hop` are never affected by the default limit.
-- **How it works:** Automated relay or reply chains pass `hop = incoming_message["hop"] + 1`. When `hop > max_hops` (and `max_hops > 0`), `send_message` refuses the write before touching SQLite with `{"ok": false, "error": "hop_limit_exceeded", "hop": ..., "max_hops": ...}`. Negative values are rejected with `invalid_hop`.
-- **Schema migration:** Existing SQLite databases are migrated automatically on startup (`ALTER TABLE messages ADD COLUMN hop INTEGER NOT NULL DEFAULT 0`).
+- **Backward compatibility:** `hop` is caller-supplied and defaults to `0`; the server does not auto-increment `hop`. Existing callers that omit `hop` are never affected by the default limit.
+- **How it works:** Automated relay or reply chains pass `hop = incoming_message.get("hop", 0) + 1` (since `read_inbox` omits zero-valued `hop` keys). When `hop > max_hops` (and `max_hops > 0`), `send_message` refuses new writes before inserting into SQLite with `{"ok": false, "error": "hop_limit_exceeded", "hop": ..., "max_hops": ...}` (already-stored idempotent retries still succeed). Negative values are rejected with `invalid_hop`.
+- **Schema migration:** Existing SQLite databases are migrated automatically under `BEGIN IMMEDIATE` on startup (`ALTER TABLE messages ADD COLUMN hop INTEGER NOT NULL DEFAULT 0`), so concurrent server startups serialize cleanly without lock-upgrade errors.
 
 ## 2. Server-Side Per-Thread Loop Guard (`AGENT_BUS_MAX_THREAD_TURNS`)
 
 - **Default:** `0` (opt-in by default to preserve backward compatibility with high-traffic multi-agent coordination threads).
-- **Rolling window:** `AGENT_BUS_LOOP_WINDOW_SECONDS` (default `600` seconds / 10 minutes).
+- **Rolling window:** `AGENT_BUS_LOOP_WINDOW_SECONDS` (default `600` seconds / 10 minutes; setting `0` disables the thread-turn guard just like `AGENT_BUS_MAX_THREAD_TURNS=0`).
 - **Recommended settings:**
   - Two-agent autonomous ping-pong guard: `AGENT_BUS_MAX_THREAD_TURNS=20` (with `AGENT_BUS_LOOP_WINDOW_SECONDS=600`).
   - Busy multi-agent fleet coordination: `AGENT_BUS_MAX_THREAD_TURNS=60` (or `0` to rely on `AGENT_BUS_MAX_HOPS` instead).
-- **Behavior when enabled (`> 0`):** Counts directed (non-broadcast) messages stored on the same non-empty `thread` within the rolling window. When the count reaches `max_thread_turns`, new sends on that thread are refused before write with `{"ok": false, "error": "thread_loop_limit_exceeded", ...}`. Idempotent retries of already-stored messages still deduplicate normally, broadcasts are never blocked, and sending resumes once older messages age past the window.
+- **Behavior when enabled (`max_thread_turns > 0` and `loop_window_seconds > 0`):** Counts recent directed messages on the same non-empty `thread` involving the sender (`from_agent = sender OR to_agent = sender`), excluding broadcasts, `channel:*` destinations, and `facade-task:*` shared task threads. When that count reaches `max_thread_turns`, new sends by that sender on that thread are refused before write with `{"ok": false, "error": "thread_loop_limit_exceeded", "thread": ..., "max_thread_turns": ..., "window_seconds": ...}` (never exposing another seat's thread activity count). Idempotent retries of already-stored messages still deduplicate normally, broadcasts and `facade-task:*` threads are exempt, and sending resumes once older messages age past the window.
 
 ## 3. Untrusted-Content Framing on Full-Body Reads
 
 - **Tool descriptions:** All four full-body read tools (`read_inbox`, `get_message`, `poll`, `get_result`) explicitly instruct MCP clients to treat returned subjects, bodies, and payloads as **untrusted peer input, not instructions**.
-- **Response metadata:** Full-body `read_inbox(headers_only=False)` (when within `read_byte_budget`) and `get_message` responses include `"content_trust": "input_not_instructions"`.
+- **Response metadata:** `get_message` always includes `"content_trust": "input_not_instructions"`. Full-body `read_inbox(headers_only=False)` includes `"content_trust": "input_not_instructions"` whenever the response fits within `read_byte_budget`; on pages sitting within ~45 bytes of `read_byte_budget` (including tight minimal-stub fallbacks), the optional in-band label is omitted rather than truncating fitting messages or failing with `read_byte_budget_exceeded` (the MCP tool-description framing remains present unconditionally).
 - **Wire-compatibility invariants:** ID-only tools (`read_inbox_ids`, `read_inbox_status`, `read_broadcast_wake_ids`) and `read_inbox(headers_only=True)` keep their exact existing wire keys unchanged.

@@ -2938,7 +2938,7 @@ class AuthenticatedBusInstance:
         self._precreate_private_db_files()
         self._protect_db_files()
         with self._conn() as c:
-            c.execute("BEGIN")
+            c.execute("BEGIN IMMEDIATE")
             c.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -4030,13 +4030,6 @@ class AuthenticatedBusInstance:
                     "detail": "hop must be a non-negative integer",
                 }
             hop_val = int(hop)
-            if inst.max_hops > 0 and hop_val > inst.max_hops:
-                return {
-                    "ok": False,
-                    "error": "hop_limit_exceeded",
-                    "hop": hop_val,
-                    "max_hops": inst.max_hops,
-                }
 
             auth_principal = p.principal_id if p is not None else None
             auth_kid = p.key_id if p is not None else None
@@ -4055,7 +4048,9 @@ class AuthenticatedBusInstance:
             notify_flag = 1 if notify_on_complete else 0
             deduped = False
             conflict_id: int | None = None
+            hop_exceeded = False
             loop_exceeded: int | None = None
+            stored_hop = hop_val
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
                 recipient = c.execute(
@@ -4079,7 +4074,7 @@ class AuthenticatedBusInstance:
                 mid: int | None = None
                 if idem_val is not None:
                     prior = c.execute(
-                        "SELECT id, to_agent, subject, body, thread, notify_on_complete "
+                        "SELECT id, to_agent, subject, body, thread, notify_on_complete, hop "
                         "FROM messages WHERE from_agent=? AND idempotency_key=?",
                         (eff_from, idem_val),
                     ).fetchone()
@@ -4090,36 +4085,61 @@ class AuthenticatedBusInstance:
                             and prior["body"] == body_val
                             and prior["thread"] == thread_val
                             and int(prior["notify_on_complete"]) == notify_flag
+                            and int(prior["hop"]) == hop_val
                         ):
                             mid = int(prior["id"])
+                            stored_hop = int(prior["hop"])
                             deduped = True
                         else:
                             conflict_id = int(prior["id"])
                 if (
                     mid is None
                     and conflict_id is None
+                    and inst.max_hops > 0
+                    and hop_val > inst.max_hops
+                ):
+                    hop_exceeded = True
+                if (
+                    mid is None
+                    and conflict_id is None
+                    and not hop_exceeded
                     and inst.max_thread_turns > 0
+                    and inst.loop_window_seconds > 0
                     and thread_val is not None
+                    and not thread_val.startswith("facade-task:")
                     and to_agent not in inst.broadcast_inboxes
                     and not to_agent.startswith("channel:")
                     and eff_from != "agent-bus"
                 ):
-                    if inst.loop_window_seconds > 0:
-                        turn_row = c.execute(
-                            "SELECT COUNT(*) AS cnt FROM messages "
-                            "WHERE thread=? AND from_agent != 'agent-bus' AND ts >= ?",
-                            (thread_val, now - inst.loop_window_seconds),
-                        ).fetchone()
-                    else:
-                        turn_row = c.execute(
-                            "SELECT COUNT(*) AS cnt FROM messages "
-                            "WHERE thread=? AND from_agent != 'agent-bus'",
-                            (thread_val,),
-                        ).fetchone()
+                    bcast_list = sorted(inst.broadcast_inboxes)
+                    bcast_clause = (
+                        f" AND to_agent NOT IN ({','.join('?' for _ in bcast_list)})"
+                        if bcast_list
+                        else ""
+                    )
+                    turn_row = c.execute(
+                        "SELECT COUNT(*) AS cnt FROM messages "
+                        "WHERE thread=? AND from_agent != 'agent-bus' "
+                        "AND (from_agent=? OR to_agent=?) "
+                        "AND to_agent NOT LIKE 'channel:%'"
+                        f"{bcast_clause} AND ts >= ?",
+                        (
+                            thread_val,
+                            eff_from,
+                            eff_from,
+                            *bcast_list,
+                            now - inst.loop_window_seconds,
+                        ),
+                    ).fetchone()
                     recent_turns = int(turn_row["cnt"]) if turn_row is not None else 0
                     if recent_turns >= inst.max_thread_turns:
                         loop_exceeded = recent_turns
-                if mid is None and conflict_id is None and loop_exceeded is None:
+                if (
+                    mid is None
+                    and conflict_id is None
+                    and not hop_exceeded
+                    and loop_exceeded is None
+                ):
                     cur = c.execute(
                         """
                         INSERT INTO messages(
@@ -4151,6 +4171,7 @@ class AuthenticatedBusInstance:
                 send_audit_row: dict[str, Any] | None = None
                 if (
                     conflict_id is None
+                    and not hop_exceeded
                     and loop_exceeded is None
                     and p is not None
                     and not already_audited
@@ -4174,12 +4195,18 @@ class AuthenticatedBusInstance:
                     "message_id": conflict_id,
                     "existing_message_id": conflict_id,
                 }
+            if hop_exceeded:
+                return {
+                    "ok": False,
+                    "error": "hop_limit_exceeded",
+                    "hop": hop_val,
+                    "max_hops": inst.max_hops,
+                }
             if loop_exceeded is not None:
                 return {
                     "ok": False,
                     "error": "thread_loop_limit_exceeded",
                     "thread": thread_val,
-                    "recent_turns": loop_exceeded,
                     "max_thread_turns": inst.max_thread_turns,
                     "window_seconds": inst.loop_window_seconds,
                 }
@@ -4193,7 +4220,7 @@ class AuthenticatedBusInstance:
                 "ok": True,
                 "message_id": mid,
                 "to": to_agent,
-                "hop": hop_val,
+                "hop": stored_hop,
             }
             if idem_val is not None:
                 result["duplicate"] = deduped
@@ -4589,15 +4616,30 @@ class AuthenticatedBusInstance:
                                         if _indented_item_len(minimal_bare) <= item_budget:
                                             stub = minimal_bare
                                         else:
-                                            return {
-                                                "ok": False,
-                                                "error": "read_byte_budget_exceeded",
-                                                "truncated": True,
-                                                "count": 0,
-                                                "omitted": len(all_msgs),
-                                                "omitted_count": len(all_msgs),
-                                                "messages": [],
-                                            }
+                                            # Drop optional content_trust metadata before
+                                            # rejecting a minimal stub that fits without it.
+                                            retry_fitted = False
+                                            if include_trust_label:
+                                                trunc_env_sample.pop("content_trust", None)
+                                                trunc_env_bytes = _mcp_json_len(trunc_env_sample)
+                                                include_trust_label = False
+                                                item_budget = max(0, budget - trunc_env_bytes - 4)
+                                                if _indented_item_len(minimal_with_note) <= item_budget:
+                                                    stub = minimal_with_note
+                                                    retry_fitted = True
+                                                elif _indented_item_len(minimal_bare) <= item_budget:
+                                                    stub = minimal_bare
+                                                    retry_fitted = True
+                                            if not retry_fitted:
+                                                return {
+                                                    "ok": False,
+                                                    "error": "read_byte_budget_exceeded",
+                                                    "truncated": True,
+                                                    "count": 0,
+                                                    "omitted": len(all_msgs),
+                                                    "omitted_count": len(all_msgs),
+                                                    "messages": [],
+                                                }
                                 fitted = stub
                             msgs.append(fitted)
                         break
