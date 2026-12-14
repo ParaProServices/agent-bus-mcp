@@ -77,8 +77,11 @@ BR-5; it stays readable by the session-start and session-end scan).
 
 Exit codes: 0 woke (matching lines printed) | 1 max-wait elapsed, nothing matched |
 2 bad usage | 3 owner pid gone | 4 no live tethered watcher for the seat |
-6 handover: another waiter held this cursor and has now exited. Exit code 5 is reserved/unused. Every code means
-the same thing to the seat: read the inbox, then relaunch.
+6 handover: another waiter held this cursor and has now exited. Exit code 5 is reserved/unused.
+Codes 0, 1 and 6 mean: read the inbox, then relaunch. The others need something else
+first, because relaunching alone repeats them. 2: fix the arguments. 3: relaunch only from
+a live owner, with that owner's ``--owner-pid``. 4: restart the tethered watcher (the poller)
+first, then read the inbox and relaunch; the Stop hook says the same.
 
 Heartbeat and ``--status``. A waiter that exits is a wake, but
 nothing made a waiter that was never RELAUNCHED visible: orchestrator sat deaf for about 3 h

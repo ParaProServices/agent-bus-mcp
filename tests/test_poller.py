@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import socket
 import threading
@@ -2241,3 +2242,17 @@ def test_d8z7u_worklist_log_must_be_writable_at_startup(
     assert fresh.is_file()
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "if the worklist log cannot be opened for append at startup" in doc
+
+
+def test_review46_exit_code_docstring_matches_what_a_relaunch_can_fix() -> None:
+    """#46 review: the module docstring said every exit code means "read the inbox, then
+    relaunch". A relaunch cannot fix 2 (the same arguments fail again), 3 (the owner the
+    waiter was tethered to is gone) or 4 (the hook's own text, exit_wake.py, says a
+    relaunch alone exits 4 again until the tethered watcher is re-armed)."""
+    doc = " ".join((exit_wake.__doc__ or "").split())
+    assert "Every code means the same thing" not in doc
+    assert "Codes 0, 1 and 6 mean: read the inbox, then relaunch." in doc
+    assert "2: fix the arguments" in doc
+    assert "3: relaunch only from a live owner" in doc
+    assert "4: restart the tethered watcher (the poller) first" in doc
+    assert "a relaunch alone will exit again" in inspect.getsource(exit_wake._hook_stop)
