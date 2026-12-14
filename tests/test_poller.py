@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import time
@@ -116,7 +117,30 @@ def test_worklist_line_roundtrips_through_exit_wake_parsers() -> None:
     assert exit_wake.broadcast_judged_clock(bcast) == 1797228000.5
 
 
+def _native_ctime() -> bool:
+    """True where exit_wake can read process creation times (Linux /proc, Windows).
+
+    macOS/BSD have neither, so the daemon cannot write its liveness lock there (docs
+    platform note). Tests that are not about liveness then pair the waiter with
+    ``--liveness-every 0``, as the docs do on that platform (D7qJg)."""
+    return exit_wake._proc_ctime(os.getpid()) is not None
+
+
+def _liveness_args() -> list[str]:
+    return [] if _native_ctime() else ["--liveness-every", "0"]
+
+
+@pytest.fixture
+def _ctime_or_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daemon-mode poller runs must write their liveness lock to reach the behaviour
+    under test; without a native creation time, stub it (D7qJg)."""
+    if not _native_ctime():
+        monkeypatch.setattr(exit_wake, "_proc_ctime", lambda pid: 1 if pid > 0 else None)
+
+
 def test_watcher_lock_is_recognized_live_by_exit_wake(tmp_path: Path) -> None:
+    if not _native_ctime():
+        pytest.skip("no process creation time on this platform (macOS/BSD)")
     lock_path = tmp_path / "buswatch-agent-alpha.lock"
     assert poller.write_watcher_lock(lock_path, "agent-alpha") is True
     live, detail = exit_wake.watcher_live(str(lock_path), "agent-alpha")
@@ -267,6 +291,7 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
                     "--max-wait",
                     "5.0",
                     "--no-exit-summary",
+                    *_liveness_args(),
                 ]
             )
             assert rc == exit_wake.EXIT_WOKE
@@ -287,7 +312,7 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
         # Verify both message IDs were surfaced and ZERO message text leaked into disk files.
         log_text = log_path.read_text(encoding="utf-8")
         state_text = state_path.read_text(encoding="utf-8")
-        lock_text = lock_path.read_text(encoding="utf-8")
+        lock_text = lock_path.read_text(encoding="utf-8") if lock_path.exists() else ""
         combined = log_text + state_text + lock_text
         # Parse the lines: a bare str(id) also matches the timestamp ("2026-..."), so the
         # old substring check passed with broadcast emission removed (review #13).
@@ -397,6 +422,7 @@ def test_poller_cli_once_with_enforce_mode_bearer_token(tmp_path: Path) -> None:
     assert raw_token not in log_text
 
 
+@pytest.mark.usefixtures("_ctime_or_stub")
 def test_poller_cli_emits_poll_failing_after_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1132,6 +1158,7 @@ def test_12_one_deadline_bounds_the_whole_poll_cycle(tmp_path: Path) -> None:
     assert max(deadlines) <= start + 0.4 + 0.05
 
 
+@pytest.mark.usefixtures("_ctime_or_stub")
 def test_n5_poll_failing_lines_rotate_the_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1214,7 +1241,8 @@ def test_2_documented_startup_primes_the_waiter_before_the_drain(tmp_path: Path)
     bus_dir = tmp_path / "prime"
     bus_dir.mkdir()
     log = bus_dir / "buswatch-agent-a-tethered.log"
-    assert poller.write_watcher_lock(bus_dir / "buswatch-agent-a.lock", "agent-a")
+    if _native_ctime():
+        assert poller.write_watcher_lock(bus_dir / "buswatch-agent-a.lock", "agent-a")
     poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [1])])
     dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
     common = [
@@ -1227,6 +1255,7 @@ def test_2_documented_startup_primes_the_waiter_before_the_drain(tmp_path: Path)
         "--no-exit-summary",
         "--interval",
         "0.05",
+        *_liveness_args(),
     ]
 
     # 1. prime: saves the cursor at EOF and returns without waking on old line 1.
@@ -1355,6 +1384,7 @@ def test_dqvbq_first_startup_primes_before_the_poller_so_a_stop_is_not_lost(
             "--no-exit-summary",
             "--interval",
             "0.05",
+            *_liveness_args(),
         ]
 
     # Documented order: mkdir, prime (no poller, no log, no lock), start poller, arm.
@@ -1363,7 +1393,8 @@ def test_dqvbq_first_startup_primes_before_the_poller_so_a_stop_is_not_lost(
     prime_argv = _common(new) + ["--liveness-every", "0", "--max-wait", "0"]
     assert exit_wake.main(prime_argv) == exit_wake.EXIT_MAX_WAIT
     assert exit_wake.load_cursor(str(new / "buswake-agent-a.cursor.json")) == exit_wake.Cursor(0, 0)
-    assert poller.write_watcher_lock(new / "buswatch-agent-a.lock", "agent-a")
+    if _native_ctime():
+        assert poller.write_watcher_lock(new / "buswatch-agent-a.lock", "agent-a")
     poller.append_log_lines(new / "buswatch-agent-a-tethered.log", [_stop_line(41)])
     capsys.readouterr()
     assert exit_wake.main(_common(new) + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
@@ -1375,7 +1406,8 @@ def test_dqvbq_first_startup_primes_before_the_poller_so_a_stop_is_not_lost(
     # Control, the old order: poller first, so the prime's EOF seek skips the STOP.
     old = tmp_path / "old"
     old.mkdir()
-    assert poller.write_watcher_lock(old / "buswatch-agent-a.lock", "agent-a")
+    if _native_ctime():
+        assert poller.write_watcher_lock(old / "buswatch-agent-a.lock", "agent-a")
     poller.append_log_lines(old / "buswatch-agent-a-tethered.log", [_stop_line(41)])
     assert exit_wake.main(_common(old) + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
     assert exit_wake.main(_common(old) + ["--max-wait", "0.3"]) == exit_wake.EXIT_MAX_WAIT
