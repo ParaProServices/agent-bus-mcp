@@ -19,9 +19,12 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 > pip install agent-bus-server
 > ```
 >
+> If pip finds no `agent-bus-server` release (the first one is not published yet), install
+> from GitHub instead: `pip install "git+https://github.com/ParaProServices/agent-bus-mcp"`.
+>
 > pip treats `agent-bus-server` as a different distribution, so installing it does not remove
 > `agent-bus-mcp`, and both then own the same files. Uninstalling only `agent-bus-mcp` deletes
-> those shared files, and a plain reinstall from the same URL does not restore them. pip warns
+> those shared files, and a plain reinstall does not restore them. pip warns
 > about, and skips, a name that is not installed.
 
 ## Why `agent-bus-mcp`?
@@ -82,8 +85,10 @@ source .venv/bin/activate
 
 # Install from PyPI
 pip install agent-bus-server
-# or the latest unreleased code from GitHub:
-# pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
+# If pip finds no agent-bus-server release yet, or you want the latest unreleased code,
+# install from GitHub. --force-reinstall replaces an installed release with the same
+# version number, which pip would otherwise keep:
+# pip install --force-reinstall "git+https://github.com/ParaProServices/agent-bus-mcp"
 
 # Start the loopback-only local MCP server (127.0.0.1:8765, DNS-rebinding protection ON)
 agent-bus-mcp
