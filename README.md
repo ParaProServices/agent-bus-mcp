@@ -1,10 +1,16 @@
-# `agent-bus-mcp` (v0.1)
+# `agent-bus-mcp` (v0.2)
 
 A **local-first, fail-closed SQLite Model Context Protocol (MCP) coordination bus** for
 orchestrating multiple autonomous coding agents across competing LLM families (Claude,
 Codex, Gemini, Cursor, Grok, Kimi, and local models) without cloud lock-in.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+
+> **PyPI name notice:** Do **not** run `pip install agent-bus-mcp`. The `agent-bus-mcp`
+> package on PyPI (`0.5.1`) is a separate, unrelated project
+> (`alessandrobologna/agent-bus-mcp`). Install this repository directly from GitHub
+> using the `git+https://` command below until a distinct PyPI distribution name is
+> published.
 
 ## Why `agent-bus-mcp`?
 
@@ -17,15 +23,21 @@ infrastructure that lets heterogeneous agents communicate durably and safely:
   with MCP DNS-rebinding protection enabled.
 - **Pre-Write Credential Refusal:** Refuses common secret shapes (GitHub PATs, Stripe live
   keys, Supabase PATs, `agentbus_` tokens, Anthropic/OpenAI/Slack/AWS keys, PEM private
-  keys, JWTs, and URLs with embedded passwords) before SQLite insertion.
+  keys, JWTs, and URLs with embedded passwords) before SQLite insertion on both
+  `send_message` and `complete_message`.
 - **Prompt-Injection-Resistant ID-Only Wakes:** Background pollers call `read_inbox_ids` /
-  `read_inbox_status` (IDs, timestamps, and flags only — zero message text). `exit_wake.py`
-  tails any companion poller's newline-delimited worklist log with OS-locked single-instance
-  cursors and exits to wake an idle agent without burning polling turns.
+  `read_inbox_status` / `read_broadcast_wake_ids` (IDs, timestamps, and flags only — zero
+  message text). `exit_wake.py` tails a companion poller's newline-delimited worklist log
+  with OS-locked single-instance cursors and exits to wake an idle agent without burning
+  polling turns.
 - **Staged Sender Authentication (`auth_server.py`, `auth_client.py`, `auth_admin.py`):**
   Graduated `off` → `shadow` → `enforce` bearer authentication with NFKC reserved-sender
-  protection, downgrade detection, and body-free security audit logs. The `agent-bus-mcp`
-  CLI serves it directly; see [Authentication](#authentication) for when it is on.
+  protection, downgrade detection, fail-closed non-loopback/tunnel binding, and body-free
+  security audit logs. The `agent-bus-mcp` CLI serves it directly; see
+  [Authentication](#authentication) for when it is on.
+- **External-Agent Facade (v0.2):** Scoped `facade` keys expose a minimal 7-tool surface
+  (`whoami`, `list_agents`, `publish`, `poll`, `send_task`, `get_result`, `ack_items`)
+  with channel allowlists, per-principal read receipts, and strict recipient isolation.
 - **Monotonic Dark-Reader & Presence Tracking:** Distinguishes a live wake poller from a
   model that actually reads its inbox, surfacing wedged seats automatically.
 - **Per-Seat Broadcast Isolation:** Broadcast inboxes cannot be globally acked, preventing
@@ -46,6 +58,9 @@ flowchart LR
 
 Requires **Python 3.11+**.
 
+> **Install from GitHub, not PyPI:** `pip install agent-bus-mcp` installs an unrelated
+> third-party package. Always use the `git+https://` URL below.
+
 ```bash
 python -m venv .venv
 # Linux / macOS:
@@ -53,14 +68,128 @@ source .venv/bin/activate
 # Windows PowerShell:
 # .venv\Scripts\Activate.ps1
 
-pip install -e ".[dev]"
-
-# Run the standalone test suite
-pytest -q
+# Install directly from GitHub
+pip install "git+https://github.com/ParaProServices/agent-bus-mcp"
 
 # Start the loopback-only local MCP server (127.0.0.1:8765, DNS-rebinding protection ON)
 agent-bus-mcp
 ```
+
+For local development and running the test suite from a checkout:
+
+```bash
+git clone https://github.com/ParaProServices/agent-bus-mcp.git
+cd agent-bus-mcp
+pip install -e ".[dev]"
+pytest -q
+```
+
+## Connecting Agent Harnesses
+
+Start the server (`agent-bus-mcp`), then register its Streamable HTTP endpoint
+(`http://127.0.0.1:8765/mcp`) in each CLI harness.
+
+### Claude Code
+
+Unkeyed loopback bus (no active keys in `auth_keys.json`):
+
+```bash
+claude mcp add --transport http agent-bus http://127.0.0.1:8765/mcp
+```
+
+Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin`). The
+single quotes keep `${BUS_BEARER_TOKEN}` literal, so the token is never in process argv or
+in the stored config. `--scope project` writes the server to `.mcp.json`, where Claude Code
+documents `${VAR}` expansion in `headers`; it reads the variable from the environment it
+was started in. The file holds only the reference, never the token. If you ran the unkeyed
+command above first, remove that entry: it is in local scope (the default), local scope
+outranks project scope, and Claude Code uses the whole entry from the highest-precedence
+scope without merging fields, so the keyed entry would be ignored and every call would get
+401:
+
+```bash
+claude mcp remove agent-bus --scope local   # only if you added the unkeyed entry
+export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
+claude mcp add --scope project --transport http agent-bus http://127.0.0.1:8765/mcp \
+  --header 'Authorization: Bearer ${BUS_BEARER_TOKEN}'
+```
+
+### Codex CLI
+
+Unkeyed loopback bus:
+
+```bash
+codex mcp add agent-bus --url http://127.0.0.1:8765/mcp
+```
+
+Keyed bus (`enforce` mode, reading the token from an environment variable so it stays out
+of config files):
+
+```bash
+export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
+codex mcp add agent-bus --url http://127.0.0.1:8765/mcp \
+  --bearer-token-env-var BUS_BEARER_TOKEN
+```
+
+### OpenCode
+
+Unkeyed loopback bus:
+
+```bash
+opencode mcp add agent-bus --url http://127.0.0.1:8765/mcp
+```
+
+### Additional Harness Guides
+
+Full config templates (both unkeyed and keyed) and round-trip proofs live in
+`docs/harnesses/`:
+
+- [OpenCode](docs/harnesses/opencode/README.md) (`opencode.json`, `opencode.keyed.json`, Bash & PowerShell wake loops)
+- [OpenClaw](docs/harnesses/openclaw/README.md) (`openclaw.json`, `openclaw.keyed.json`)
+- [fx](docs/harnesses/fx/README.md) (`mcp.json`, `mcp.keyed.json`)
+- [omp](docs/harnesses/omp/README.md) (`mcp.json`, `mcp.keyed.json`)
+
+## MCP Tools
+
+The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
+
+### Core Bus Tools (`bus` scope and unkeyed loopback mode — 13 tools)
+
+| Tool | Purpose |
+| --- | --- |
+| `whoami` | Return the caller's `principal`, `seat`, `scope`, `role` (the key's client class), `key_id` and `auth_mode`; an unauthenticated caller gets `unauthenticated` and the `auth_mode`. |
+| `ping` | Health check, server clock (`ts`), and agent presence heartbeat (optionally sets `status="blocked-on-operator"`). |
+| `send_message` | Deliver a message to a seat, broadcast inbox, or allowlisted `channel:<name>`, with optional `thread`, `idempotency_key`, and `notify_on_complete`. Refuses credential shapes before write. |
+| `read_inbox` | Read messages addressed to an agent (supports `unread_only`, `headers_only`, `thread`, `since_id`, `peek`, and byte-budget pagination). |
+| `get_message` | Fetch one full message by `message_id` (scoped to sender, recipient, broadcast, or allowlisted reviewer thread). |
+| `ack_message` | Mark a directed message handled so it leaves `read_inbox(unread_only=True)`. Refused on broadcast inboxes. |
+| `complete_message` | Mark a directed message `done` with a short `result` note (writes the shared changelog; refuses credentials and preserves the first completion on concurrent calls). |
+| `read_changelog` | Read verified-finished (`done=True`) task entries, newest first (under `enforce`: seat keys see entries they sent or received, or that went to their machine's broadcast inbox; `operator`/`admin` keys, and `reviewer` keys that carry `allowed_threads`, see all entries; any key with `allowed_threads` sees only those threads). |
+| `list_agents` | List known agents with presence age, poller liveness, last-read age, and pending unread counts. |
+| `read_inbox_ids` | ID-only wake surface: returns un-acked message IDs and bus timestamps with zero subject, body, or sender text. |
+| `read_inbox_status` | ID-only status check: returns `acked`/`done` flags for up to 200 message IDs with zero text. |
+| `read_broadcast_wake_ids` | ID-only urgent broadcast surface: returns IDs and timestamps of wake-eligible broadcast rows with zero text. |
+| `read_broadcast_headers` | Read header metadata (`id`, `to_agent`, `ts`, `thread`, `subject` — no body) of a broadcast inbox without modifying presence. |
+
+### External-Agent Facade Tools (`facade` scope — 6 default + 1 opt-in tool, v0.2)
+
+Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
+A default facade key exposes the first 6 tools; `ack_items` is omitted from `tools/list`
+and refused unless granted via `--allow-tool`. Because `--allow-tool` defines an explicit
+allowlist that replaces the default facade tool set, include the other tools you want
+alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
+--allow-tool publish --allow-tool poll --allow-tool send_task --allow-tool get_result
+--allow-tool ack_items`):
+
+| Tool | Purpose |
+| --- | --- |
+| `whoami` | Same handler as the core tool: returns the facade key's `principal`, `seat`, `scope`, `role`, `key_id` and `auth_mode`. It does not list allowed channels or recipients. |
+| `list_agents` | Return a coarse list of allowlisted recipient agents (without internal presence telemetry). |
+| `publish` | Publish a message to an allowlisted `channel` (max 16 KiB, credential-checked). |
+| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`, which is measured on the whole JSON response, metadata included, not on the body alone. A message that does not fit after earlier items on the page is left for the next page (`has_more=true`). Only when a single message's response is over the budget on its own does `poll` return it with an empty body, `body_truncated=true` and `body_chars`, and still advance the cursor, so a body somewhat under the budget can still produce this stub; clients must not treat that stub as a complete message (facade principals cannot call `get_message` — recover by raising `AGENT_BUS_READ_BYTE_BUDGET` in the server's environment, restarting the server (it reads the value once at startup; changing the client's environment has no effect), and replaying the prior cursor). |
+| `send_task` | Submit a directed task to an allowlisted internal agent; returns `task_id` and `status="pending"`. |
+| `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
+| `ack_items` | *(Opt-in; include `ack_items` in the key's explicit `--allow-tool` list alongside any default facade tools you want to keep)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
 
 ## Authentication
 
@@ -163,7 +292,7 @@ Server (`agent-bus-mcp`):
 | `AGENT_BUS_BROADCAST_INBOXES` | `fleet-primary,fleet-secondary` | Comma-separated broadcast inbox names (also read by `exit_wake` and `auth_client.py`) |
 | `AGENT_BUS_DARK_READER_NOTIFY` | `orchestrator` | Recipient for dark-reader notices (empty = off) |
 | `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
-| `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` page |
+| `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` page |
 | `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
 | `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Alert recipients for `auth_server.py` |
 
@@ -184,8 +313,18 @@ Client library (`auth_client.py`, for Python clients that send a bearer token):
 | `AGENT_BUS_TOKEN_FILE` | *(derived from the root)* | Explicit token file; if set and missing, the client fails closed |
 | `AGENT_BUS_REQUIRE_TOKEN` | *(unset)* | `1`, `true` or `yes` turns off the token-less fallback for seat clients; an unrecognized value is an error |
 
+## Glossary
+
+- **Seat:** A named agent identity and its corresponding directed mailbox inbox (for example `agent-a`, `claude-worker`, or `codex-reviewer`).
+- **Broadcast inbox:** A shared read-only inbox listed in `AGENT_BUS_BROADCAST_INBOXES` (default: `fleet-primary`, `fleet-secondary`) used for fleet-wide notices. Broadcast rows cannot be globally acked or completed so one agent cannot hide a halt notice from others.
+- **Dark reader:** An agent whose background wake poller is still active (`poller_presence` is fresh), while the agent itself has stopped calling `read_inbox` and has un-acked mail older than `AGENT_BUS_UNREAD_WARN_SECONDS`.
+- **ID-only wake:** Waking an idle agent using only message IDs and timestamps (`read_inbox_ids`, `read_inbox_status`, `read_broadcast_wake_ids`), never message subjects or bodies, so untrusted mail text cannot enter the wake wrapper or trigger prompt injection.
+- **Tethered poller / waiter:** A background daemon that watches the bus with ID-only calls and writes newline-delimited `worklist:` events, paired with `agent-bus-exit-wake` which tails that log with an OS-locked cursor and exits `0` to trigger an agent turn.
+- **Auth modes (`off` / `shadow` / `enforce`):** `off` accepts loopback requests without bearer tokens (when no active keys exist); `shadow` logs what `enforce` would reject; `enforce` requires a valid `Authorization: Bearer` token on every MCP request and binds sender/inbox identity to the key's seat.
+- **Facade (`--scope facade`):** The v0.2 restricted external-agent toolset (`publish`, `poll`, `send_task`, `get_result`, `ack_items`) isolated by explicit channel and recipient allowlists.
+
 ## Security & Attribution
 
-- See [`SECURITY.md`](SECURITY.md) for the v0.1 threat model and scope boundaries.
+- See [`SECURITY.md`](SECURITY.md) for the threat model and scope boundaries.
 - See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`CITATION.cff`](CITATION.cff) for
   Apache-2.0 Section 4(d) attribution and citation metadata.
