@@ -1438,3 +1438,57 @@ def test_dqr_l_scheduled_waiter_keeps_seat_mode_without_the_lock_check(
         for ln in capsys.readouterr().out.splitlines()
     )
     assert (bus_dir / "buswake-agent-a.heartbeat.json").is_file()  # seat-mode heartbeat
+
+
+def test_d6kk7_bearer_request_never_connects_to_a_non_loopback_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D6kK7: ``localhost`` is checked by spelling only, so a resolver that maps it to a
+    non-loopback address must not receive the plaintext bearer request."""
+    port = _free_port()
+    inst = server.build_server_instance(
+        db_path=tmp_path / "bus.db",
+        mode="off",
+        host="127.0.0.1",
+        port=port,
+        log_dir=tmp_path / "logs",
+    )
+    with _LiveBusServer(inst, port):
+        sent = inst.tools["send_message"](
+            from_agent="peer", to_agent="agent-a", subject="s", body="b", thread="t"
+        )
+        connects: list[str] = []
+        real_socket = socket.socket
+        real_gai = socket.getaddrinfo
+
+        class _Recording(real_socket):  # type: ignore[misc,valid-type]
+            def connect(self, address: Any) -> None:
+                connects.append(address[0])
+                if address[0] == "192.0.2.10":  # TEST-NET-1: refuse at once, never route
+                    raise ConnectionRefusedError(10061, "refused (simulated LAN host)")
+                return super().connect(address)
+
+        def _gai(host: Any, port_: Any, *args: Any, **kwargs: Any) -> Any:
+            if host == "localhost":
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", port_)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_)),
+                ]
+            if host == "only-lan.invalid":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", port_))]
+            return real_gai(host, port_, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "socket", _Recording)
+        monkeypatch.setattr(socket, "getaddrinfo", _gai)
+        client = poller.IdOnlyBusClient(
+            f"http://localhost:{port}/mcp", timeout=3.0, bearer_token="secret-token"
+        )
+        reply = client.read_inbox_ids("agent-a", since_id=0)
+        # A name that resolves only off-host gets no connection at all.
+        opener = exit_wake._local_opener(time.monotonic() + 2.0)
+        with pytest.raises(OSError, match="loopback"):
+            opener.open(f"http://only-lan.invalid:{port}/mcp", data=b"{}", timeout=2.0)
+        monkeypatch.undo()
+    assert reply["ids"] == [sent["message_id"]]
+    assert "192.0.2.10" not in connects
+    assert connects and set(connects) == {"127.0.0.1"}

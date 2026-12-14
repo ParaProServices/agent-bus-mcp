@@ -1173,6 +1173,16 @@ def _rpc_reply(resp, want_id: int) -> dict:
     return msg
 
 
+def _is_loopback(addr: str) -> bool:
+    """True for an IPv4 127.0.0.0/8 or IPv6 ::1 address string (an IPv6 zone is dropped)."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(addr.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
 def _local_opener(deadline: float | None = None, pin: dict | None = None):
     """An opener that cannot leave the host: no proxy (ambient HTTP_PROXY is ignored) and no
     redirect (a 3xx raises). The localhost check on the URL covers only the first hop, so
@@ -1183,6 +1193,9 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
     each body read. A plain ``timeout`` bounds each operation alone, so a server that
     trickled one byte per interval held the call for as long as it liked. Past the deadline
     the operation raises ``TimeoutError``.
+
+    With ``deadline``, only loopback addresses are connected to, whatever the name
+    resolved to; a name that resolves to none raises ``OSError``.
 
     ``pin`` (with ``deadline`` only) is a caller-owned dict that remembers, per (host, port),
     the address that last connected, and tries it first. ``localhost`` resolves to ``::1``
@@ -1235,7 +1248,15 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
         # Each attempt here gets only what remains, and none starts past the deadline.
         host, port = address
         err: OSError | None = None
-        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        # The URL check is by spelling ("localhost"), so check where the name resolved
+        # too: a request may carry a bearer token in cleartext and must stay on this host.
+        infos = [
+            info
+            for info in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            if _is_loopback(info[4][0])
+        ]
+        if not infos:
+            raise OSError(f"{host!r} resolved to no loopback address; refusing to connect")
         if pin is not None and (host, port) in pin:
             good = pin[(host, port)]
             infos = sorted(infos, key=lambda info: info[4] != good)  # stable: rest keep order

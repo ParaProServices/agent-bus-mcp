@@ -14,7 +14,9 @@ the one header read the waiter makes.
    (so polling under a seat key never mutates `presence.last_seen`). The default endpoint
    is `http://127.0.0.1:8765/mcp`, the address the bus binds by default. Prefer it to
    `localhost`: on Windows `localhost` resolves to `::1` first, and a refused connect
-   there cost about 2 s of each call's budget.
+   there cost about 2 s of each call's budget. Whatever a host name resolves to, only
+   loopback addresses (127.0.0.0/8, `::1`) are connected to, so a bearer token sent over
+   this plain-HTTP connection never leaves the host.
 2. Whenever new un-acked IDs arrive, it appends newline-delimited `worklist:` JSON lines
    to `<bus-dir>/buswatch-<agent>-tethered.log` in a single cycle write (rotating to `.1`
    at most once per cycle when the log reaches `--max-log-bytes`).
