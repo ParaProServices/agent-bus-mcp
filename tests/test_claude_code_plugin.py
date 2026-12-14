@@ -603,12 +603,35 @@ def _fetch(*answers):
 WAKE_IN = json.dumps({"hook_event_name": "Stop", "session_id": "sess-1"}).encode()
 
 
-def _wake(tmp_path, waiter, fetch, *, budget=100.0, env=None, raw=WAKE_IN):
+def _bus_dir(tmp_path, *, cursor: bool = True) -> str:
+    """A bus dir for the waiter; with ``cursor``, the waiter has run there before."""
+    d = tmp_path / "busdir"
+    d.mkdir(exist_ok=True)
+    if cursor:
+        (d / "buswake-seat-a.cursor.json").write_text("{}", encoding="utf-8")
+    return str(d)
+
+
+def _wake(
+    tmp_path, waiter, fetch, *, budget=100.0, env=None, raw=WAKE_IN, arm=([], False), cursor=True
+):
+    """wake() with stand-ins. ``arm`` answers the unread check made before any waiter run
+    (the check on arm); ``fetch`` answers every check after a waiter run."""
     env = dict(env or {})
     env.setdefault("AGENT_BUS_SEAT", "seat-a")
     env.setdefault("AGENT_BUS_EXIT_WAKE", "/opt/fake/agent-bus-exit-wake")
     env.setdefault("CLAUDE_PLUGIN_DATA", str(tmp_path))
-    return bh.wake(raw, env, budget, run_waiter=waiter, fetch=fetch, sleep=lambda s: None)
+    if "AGENT_BUS_HOOK_BUS_DIR" not in env:
+        env["AGENT_BUS_HOOK_BUS_DIR"] = _bus_dir(tmp_path, cursor=cursor)
+
+    def fetch_or_arm(cfg, timeout=None):
+        if isinstance(waiter, _Waiter) and not waiter.argvs:
+            if isinstance(arm, Exception):
+                raise arm
+            return arm
+        return fetch(cfg, timeout)
+
+    return bh.wake(raw, env, budget, run_waiter=waiter, fetch=fetch_or_arm, sleep=lambda s: None)
 
 
 def test_wake_on_mail_exits_2_with_counts_and_ids_only(tmp_path):
@@ -661,6 +684,7 @@ def test_count_check_retries_end_when_the_budget_runs_out(tmp_path):
         "AGENT_BUS_SEAT": "seat-a",
         "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
         "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
     }
     rc, msg = bh.wake(
         WAKE_IN, env, 100.0, run_waiter=waiter, fetch=fetch, sleep=sleep, clock=lambda: now[0]
@@ -688,6 +712,7 @@ def _clocked_wake(tmp_path, waiter, fetch, budget: float):
         "AGENT_BUS_SEAT": "seat-a",
         "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
         "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
     }
     rc, msg = bh.wake(
         WAKE_IN,
@@ -718,6 +743,57 @@ def test_the_pause_after_an_empty_check_stops_at_the_budget(tmp_path):
 
     rc, _, t = _clocked_wake(tmp_path, waiter, _fetch(([], False)), 100.0)
     assert rc == 0 and t <= 100.0
+
+
+# ---- unread mail that already exists when the hook arms (at-least-once, once per id)
+
+
+def test_unread_mail_at_arm_wakes_the_session_at_once(tmp_path):
+    waiter = _Waiter([1])
+    rc, msg = _wake(tmp_path, waiter, _fetch(), arm=([7], False))
+    assert rc == 2 and "(ids 7)" in msg
+    assert waiter.argvs == []
+
+
+def test_a_first_arm_without_a_cursor_primes_the_waiter_then_checks(tmp_path):
+    # With no cursor yet, the waiter's first poll would start at the log's end and skip a
+    # line written just before it. A short first run saves that cursor; the unread check
+    # after it covers everything before, and the next waiter everything after.
+    waiter = _Waiter([1, 1])
+    rc, msg = _wake(tmp_path, waiter, _fetch(([7], False)), cursor=False)
+    assert rc == 2 and "(ids 7)" in msg
+    assert len(waiter.argvs) == 1
+    argv = waiter.argvs[0]
+    assert argv[argv.index("--max-wait") + 1] == str(bh.ARM_PRIME_S)
+
+
+def test_mail_the_session_was_already_told_about_does_not_wake_it_again(tmp_path):
+    rc, _ = _wake(tmp_path, _Waiter([0]), _fetch(([7], False)))
+    assert rc == 2
+    # Left unacked, id 7 must not wake the session at every later arm: that is a loop.
+    waiter = _Waiter([1])
+    rc, _ = _wake(tmp_path, waiter, _fetch(), arm=([7], False))
+    assert rc == 0 and len(waiter.argvs) == 1
+    # A new id does wake it.
+    rc, msg = _wake(tmp_path, _Waiter([1]), _fetch(), arm=([7, 9], False))
+    assert rc == 2 and "9" in msg
+
+
+def test_ids_the_stop_guard_reported_do_not_wake_the_session_again(tmp_path, bus_at):
+    raw = json.dumps({"hook_event_name": "Stop", "stop_hook_active": False, "session_id": "sess-1"})
+    env = _env(bus_at(_Bus(_ids_reply([5]))), CLAUDE_PLUGIN_DATA=str(tmp_path))
+    assert bh.stop_guard(raw.encode(), env)["decision"] == "block"
+    waiter = _Waiter([1])
+    rc, _ = _wake(tmp_path, waiter, _fetch(), arm=([5], False))
+    assert rc == 0 and len(waiter.argvs) == 1
+    rc, msg = _wake(tmp_path, _Waiter([1]), _fetch(), arm=([5, 6], False))
+    assert rc == 2 and "6" in msg
+
+
+def test_a_failed_check_on_arm_still_arms_the_waiter(tmp_path):
+    waiter = _Waiter([0])
+    rc, msg = _wake(tmp_path, waiter, _fetch(([3], False)), arm=bh.BusUnavailable("down"))
+    assert rc == 2 and "(ids 3)" in msg and len(waiter.argvs) == 1
 
 
 def test_max_wait_elapsed_exits_0_quietly(tmp_path):
@@ -1105,3 +1181,55 @@ def test_live_bus_wake_hook_exits_2_through_the_real_waiter(live_bus, tmp_path):
     assert out == b""
     assert str(mid) in err.decode() and b"1 unread" in err
     _no_leak(out + err, live_bus)
+
+
+@pytest.mark.skipif(_exit_wake_exe() is None, reason="agent-bus-exit-wake not installed here")
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
+def test_live_bus_wake_hook_wakes_for_mail_that_arrived_before_it_armed(live_bus, tmp_path):
+    """The message and its worklist line exist before the hook starts, and the waiter has no
+    cursor yet, so its first poll starts past that line. The check on arm still wakes."""
+    from agent_bus_mcp import exit_wake
+
+    bus_dir = tmp_path / "busdir"
+    bus_dir.mkdir()
+    (bus_dir / "buswatch-seat-a.lock").write_text(
+        json.dumps(
+            {
+                "seat": "seat-a",
+                "watcher_pid": os.getpid(),
+                "watcher_ctime": exit_wake._proc_ctime(os.getpid()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    mid = _send_marked(live_bus)
+    row = {"count": 1, "delivery": "directed", "inbox": "seat-a", "message_ids": [mid]}
+    (bus_dir / "buswatch-seat-a-tethered.log").write_text(
+        f"2026-12-14T00:00:00Z [pid 1] worklist: {json.dumps(row)}\n", encoding="utf-8"
+    )
+    assert not (bus_dir / "buswake-seat-a.cursor.json").exists()
+    env = dict(live_bus["hook_env"])
+    env.update(
+        AGENT_BUS_HOOK_BUS_DIR=str(bus_dir),
+        AGENT_BUS_EXIT_WAKE=_exit_wake_exe(),
+        CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data"),
+        PYTHONPATH=str(ROOT / "src"),
+    )
+    hook_input = tmp_path / "hook-input.json"
+    hook_input.write_text(json.dumps({"session_id": "live-backlog"}), encoding="utf-8")
+    t0 = time.monotonic()
+    with open(hook_input, "rb") as stdin_file:
+        p = subprocess.run(
+            [sys.executable, str(SCRIPT), "wake", "--budget", "40"],
+            stdin=stdin_file,
+            capture_output=True,
+            env=env,
+            timeout=90,
+        )
+    assert p.returncode == 2, p.stderr
+    assert time.monotonic() - t0 < 25, "woke only at the end of the budget, not on arm"
+    assert p.stdout == b""
+    assert str(mid) in p.stderr.decode() and b"1 unread" in p.stderr
+    _no_leak(p.stdout + p.stderr, live_bus)

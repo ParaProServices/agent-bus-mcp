@@ -94,12 +94,25 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
 
 1. takes a per-session lock, so one session runs at most one wake hook at a time (a second
    one exits at once);
-2. runs `agent-bus-exit-wake --seat <seat>` with its output discarded, and with
+2. checks for mail that was already unread when it armed. Unread directed mail wakes the
+   session at least once per message: the hook calls `read_inbox_ids` and exits 2 at once
+   if any unread id is above the highest id this session has already been told about, by
+   an earlier wake or by a Stop-guard block. It keeps that id per session in
+   `told-<seat>-<hash>.json` in the plugin's data directory. Mail the session was told about
+   and left unacked does not wake it again: waking on every unread id would wake an idle
+   session at every stop for as long as one message stays unacked, a loop. If the bus does
+   not answer this check, the hook goes on to wait, and that mail is reported at the
+   session's next stop, which an idle session does not reach until you send it something.
+   When the waiter has no cursor yet (the seat's first run), the hook
+   first runs it for 2 s so that it saves one, and checks after that: the waiter's first
+   look starts at the end of its log, so mail logged just before it would otherwise fall
+   between the check and the wait;
+3. runs `agent-bus-exit-wake --seat <seat>` with its output discarded, and with
    `--owner-pid` set to the hook's own process, so the waiter exits if the hook is killed.
    It also passes `--no-exit-summary`, `--no-ack-filter` and `--no-broadcast-filter`, so
    the waiter itself makes no bus call (its broadcast filter would read subjects); every
    wake is decided by the hook's own `read_inbox_ids` check;
-3. when the waiter exits 0 (woke) or 6 (took over from another waiter), asks the bus for the
+4. when the waiter exits 0 (woke) or 6 (took over from another waiter), asks the bus for the
    unread count. Only if the count is above zero does the hook exit 2, which makes Claude
    Code wake the session and show Claude the count-and-ids notice. Otherwise it waits again.
    If the bus does not answer that check, the hook asks again with a growing pause (1 s,
@@ -109,9 +122,9 @@ The wake hook is registered on `SessionStart` and on `Stop` as a background hook
    on unread mail the bus has confirmed. That mail then stays unread, with no wake, until
    the session's next stop (where the Stop guard reports it) or a new session starts, and
    an idle session has no next stop until you send it something;
-4. when the waiter reports no live poller (exit 4), retries every 30 s. No pause runs into the
+5. when the waiter reports no live poller (exit 4), retries every 30 s. No pause runs into the
    last 10 s of the budget, so the hook always ends before it;
-5. ends quietly after a 4-hour budget (the hook's timeout is set a minute above it), or when
+6. ends quietly after a 4-hour budget (the hook's timeout is set a minute above it), or when
    the waiter exits for any other reason.
 
 After the budget ends, the session is not armed again until its next turn ends or a new
@@ -154,6 +167,9 @@ does not depend on #42.
   only if its own unread check still sees the mail, so if the first session acks it before
   the second checks, the second keeps waiting. Sharing a seat does not guarantee that both
   sessions are told.
+- One message can be announced twice. The Stop guard and the wake hook both run when a turn
+  ends; if the wake hook's check on arm reads the unread ids before the guard has recorded
+  them, Claude is told by both. The wake is at least once per message, never at most once.
 - The idle wake needs Windows or Linux. `agent-bus-exit-wake` checks process liveness
   through Windows process times or Linux's `/proc`; on macOS and other systems without
   `/proc` it reads every process as gone, so the waiter exits at once and the wake hook

@@ -52,6 +52,7 @@ NO_POLLER_PAUSE_S = 30.0  # after the waiter reports no live poller (exit 4)
 WAKE_MARGIN_S = 10.0  # the waiter must return this long before the budget ends
 CONFIRM_RETRY_FIRST_S = 1.0  # first pause before re-asking a bus that failed the count check
 CONFIRM_RETRY_MAX_S = 30.0  # the pause doubles up to this
+ARM_PRIME_S = 2  # first waiter run when it has no cursor yet: long enough to save one
 
 # agent-bus-exit-wake exit codes (src/agent_bus_mcp/exit_wake.py)
 EW_WOKE, EW_MAX_WAIT, EW_WATCHER_DEAD, EW_HANDOVER = 0, 1, 4, 6
@@ -416,15 +417,52 @@ def stop_guard(raw: bytes, env: Mapping[str, str], fetch: Fetch = unread_ids) ->
         return _note(f"unexpected reply from the bus ({exc})")
     if not ids:
         return None
+    sid = payload.get("session_id")
+    if isinstance(sid, str) and sid:
+        # So the wake hook's check on arm does not announce these same ids again.
+        record_told(told_mark_path(_data_dir(env), cfg.seat, sid), ids)
     return {"decision": "block", "reason": describe(cfg.seat, ids, truncated)}
 
 
 # ---------------------------------------------------------------- wake (asyncRewake)
 
 
+def _sid_key(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+
+
 def session_lock_path(data_dir: str, seat: str, session_id: str) -> str:
-    sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-    return os.path.join(data_dir, f"wake-{seat}-{sid}.lock")
+    return os.path.join(data_dir, f"wake-{seat}-{_sid_key(session_id)}.lock")
+
+
+def told_mark_path(data_dir: str, seat: str, session_id: str) -> str:
+    """The highest message id this session has been told about, by a wake or a block."""
+    return os.path.join(data_dir, f"told-{seat}-{_sid_key(session_id)}.json")
+
+
+def read_told_mark(path: str) -> int:
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f).get("max_id")
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return 0
+    return value if type(value) is int and value > 0 else 0
+
+
+def record_told(path: str, ids: list[int]) -> None:
+    """Raise the session's told mark to max(ids). Best effort: a failed write only means
+    the next arm may repeat a notice once."""
+    if not ids:
+        return
+    try:
+        mark = max(max(ids), read_told_mark(path))
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"max_id": mark}, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def try_lock(path: str) -> tuple[bool, Optional[int]]:
@@ -483,6 +521,12 @@ def run_waiter(argv: list[str], timeout: float) -> int:
         return EW_MAX_WAIT
     except OSError:
         return -1
+
+
+def _waiter_cursor_path(cfg: Config) -> str:
+    """The waiter's cursor file, as agent-bus-exit-wake derives it from --seat/--bus-dir."""
+    bus_dir = cfg.bus_dir or os.path.join(os.path.expanduser("~"), ".agent-bus")
+    return os.path.join(bus_dir, f"buswake-{cfg.seat}.cursor.json")
 
 
 def _data_dir(env: Mapping[str, str]) -> str:
@@ -565,21 +609,47 @@ def wake(
         if room > 0:
             sleep(min(seconds, room))
 
+    told = told_mark_path(_data_dir(env), cfg.seat, sid)
+
+    def wake_session(ids: list[int], truncated: bool) -> tuple[int, str]:
+        record_told(told, ids)
+        return 2, describe(cfg.seat, ids, truncated)
+
+    # Mail already unread when the hook arms wakes the session at least once per id: the
+    # check below wakes on any unread id above this session's told mark. It does not wake
+    # on every unread id, because mail the session leaves unacked would then wake it at
+    # every stop, a loop. The waiter cannot cover this mail: with no cursor yet, its first
+    # poll starts at the end of the log and skips a line written just before it. So when
+    # there is no cursor, a short first run saves one, and the check runs after it; the
+    # check covers what came before the cursor and the waiter what comes after.
+    primed = os.path.exists(_waiter_cursor_path(cfg))
+    checked = False
     try:
         while True:
             left = end - clock() - WAKE_MARGIN_S
             if left <= 1:
                 return 0, "agent-bus wake: budget spent; not armed until the next stop"
+            if primed and not checked:
+                checked = True
+                try:
+                    ids, truncated = fetch(cfg)
+                except (BusUnavailable, BusReplyError):
+                    ids, truncated = [], False  # the waiter and the Stop guard still cover it
+                if any(i > read_told_mark(told) for i in ids):
+                    return wake_session(ids, truncated)
+            priming = not primed
+            wait_s = min(left, ARM_PRIME_S) if priming else left
             argv = [exe, "--seat", cfg.seat, "--bus-url", cfg.bus_url]
             if cfg.bus_dir:
                 # One token: a separate value that starts with "-" would parse as an option.
                 argv += [f"--bus-dir={cfg.bus_dir}"]
-            argv += ["--owner-pid", str(os.getpid()), "--max-wait", f"{left:.0f}"]
+            argv += ["--owner-pid", str(os.getpid()), "--max-wait", f"{wait_s:.0f}"]
             # No bus call from the waiter: its exit summary, ack filter and broadcast filter
             # each read the bus, and the broadcast filter reads subjects. The hook's own
             # read_inbox_ids check below decides every wake.
             argv += ["--no-exit-summary", "--no-ack-filter", "--no-broadcast-filter"]
-            rc = run_waiter(argv, left + WAKE_MARGIN_S / 2)
+            rc = run_waiter(argv, wait_s + WAKE_MARGIN_S / 2)
+            primed = True  # one priming run at most, whatever it returned
             if rc in (EW_WOKE, EW_HANDOVER):
                 # The waiter woke (or took over from one that did). Wake the session only
                 # when the bus confirms unread directed mail; otherwise keep waiting.
@@ -590,12 +660,15 @@ def wake(
                         "unread check before the budget ran out; not armed until the next stop"
                     )
                 ids, truncated = answer
+                checked = True  # this check also covered any mail there was at arm
                 if ids:
-                    return 2, describe(cfg.seat, ids, truncated)
+                    return wake_session(ids, truncated)
                 pause(WAKE_RETRY_PAUSE_S)
             elif rc == EW_WATCHER_DEAD:
                 pause(NO_POLLER_PAUSE_S)  # no live poller yet; it may start later
             elif rc == EW_MAX_WAIT:
+                if priming:
+                    continue  # the cursor is saved; now the check on arm, then the real wait
                 return 0, "agent-bus wake: max wait elapsed; not armed until the next stop"
             else:
                 return 0, f"agent-bus wake: agent-bus-exit-wake exited {rc}; not armed"
