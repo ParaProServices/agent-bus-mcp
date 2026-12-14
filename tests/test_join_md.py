@@ -185,3 +185,28 @@ def test_auth_off_ack_is_not_recipient_checked(inst) -> None:
     out = inst.tools["ack_message"](message_id=mid, agent="seat-c")
     assert out == {"ok": True, "message_id": mid, "newly_acked": 1}
     assert "any caller can ack any non-broadcast message" in _join_md_prose()
+
+
+def test_join_md_seat_rules_match_the_code() -> None:
+    from agent_bus_mcp import auth_server, exit_wake
+
+    text = _join_md_text()
+    assert auth_server.SEAT_NAME_RE.pattern in text
+    assert exit_wake._SEAT_RE in text
+
+
+def test_join_md_waiter_exit_codes_match_the_code() -> None:
+    from agent_bus_mcp import exit_wake
+
+    text = _join_md_text()
+    section = text[text.index("Exit codes") :]
+    codes = {
+        exit_wake.EXIT_WOKE,
+        exit_wake.EXIT_MAX_WAIT,
+        exit_wake.EXIT_USAGE,
+        exit_wake.EXIT_OWNER_GONE,
+        exit_wake.EXIT_WATCHER_DEAD,
+        exit_wake.EXIT_HANDOVER,
+    }
+    missing = sorted(c for c in codes if f"`{c}`" not in section)
+    assert missing == [], f"JOIN.md's exit-code list is missing {missing}"
