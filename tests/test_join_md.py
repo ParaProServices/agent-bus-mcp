@@ -180,6 +180,29 @@ def test_read_inbox_ordering_matches_join_md(inst) -> None:
     assert "oldest first" in text, "JOIN.md must say since_id / read_inbox_ids page oldest first"
 
 
+def test_first_broadcast_read_needs_an_oldest_first_catch_up(inst) -> None:
+    """Broadcasts are never acked, so a first read with no cursor returns only the newest
+    page; saving its highest id would skip every older broadcast. read_inbox_ids walks the
+    broadcast inbox oldest first from the start, so JOIN.md must give that catch-up step."""
+    tools = inst.tools
+    ids = [_send(inst, "fleet-primary") for _ in range(3)]
+    first = tools["read_inbox"](agent="fleet-primary", unread_only=False, limit=2)
+    assert [m["id"] for m in first["messages"]] == ids[:0:-1]  # newest two only
+    walked = tools["read_inbox_ids"](agent="fleet-primary")
+    assert walked["ids"] == ids  # every broadcast, oldest first
+
+    text = _join_md_prose()
+    assert "no last-seen broadcast id" in text, "JOIN.md must cover the first broadcast read"
+    assert 'read_inbox_ids(agent="<broadcast-inbox>")' in text
+
+
+def test_join_md_requires_encrypted_transport_for_a_remote_token() -> None:
+    """The bus serves plain HTTP (no TLS settings in server.py's uvicorn.Config), so a token
+    sent to a non-loopback http:// address crosses the network in cleartext."""
+    text = _join_md_prose()
+    assert "never plain `http://`" in text, "JOIN.md must forbid sending a token over plain HTTP"
+
+
 def test_auth_off_ack_is_not_recipient_checked(inst) -> None:
     """With auth off, ack_message updates by id alone; JOIN.md must not promise more."""
     mid = _send(inst, "seat-a")

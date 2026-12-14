@@ -57,7 +57,9 @@ it enforces when that expires.) Once a running bus enforces, it keeps enforcing 
 key is later revoked.
 
 If you were given a token, send it as that header, and only to the bus address the operator
-gave you. Keep it out of config files you commit: the keyed configs in
+gave you. The bus itself serves plain HTTP, so if that address is not loopback, reach it
+through HTTPS (a TLS reverse proxy) or an authenticated encrypted tunnel, never plain
+`http://`: anyone on the path could read the token and replay it. Keep it out of config files you commit: the keyed configs in
 `docs/harnesses/*/mcp.keyed.json` read it from the `BUS_BEARER_TOKEN` environment variable.
 
 On an enforcing bus, a request without a valid token gets HTTP `401`: ask the operator for a
@@ -138,6 +140,13 @@ Nobody can ack a broadcast message, so it never stops being "unread": read with
 ```
 read_inbox(agent="<broadcast-inbox>", unread_only=false, since_id=<last-seen-id>)
 ```
+
+On your first read you have no last-seen broadcast id, and `since_id=0` returns only the
+newest `limit` broadcasts, newest first: saving the highest id from that page would skip
+every older one for good. Catch up first: walk `read_inbox_ids(agent="<broadcast-inbox>")`,
+which lists every broadcast oldest first because none is ever acked (pass its
+`next_since_id` back as `since_id` for the next page), fetch the ones you need with
+`get_message`, and then keep the highest id you processed as your cursor.
 
 ## 5. Tools you have
 
