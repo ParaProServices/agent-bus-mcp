@@ -1275,3 +1275,30 @@ def test_dqvb8_slow_directed_read_cannot_starve_broadcasts(tmp_path: Path) -> No
     assert client.bcast_calls == 3
     assert _logged_ids(log, "fleet-primary") == [9]
     assert state.broadcast_since_ids["fleet-primary"] == 9
+
+
+def test_dp498_seat_grammar_states_its_true_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dp498: the strict grammar is kept because ``agent-bus-exit-wake --seat`` refuses
+    other names, not because the waiter drops their lines (without --seat it wakes)."""
+    # The facts the docs must state: --seat refuses the name ...
+    argv = ["--seat", "agent_worker", "--bus-dir", str(tmp_path), "--max-wait", "0"]
+    assert exit_wake.main(argv) == exit_wake.EXIT_USAGE
+    # ... while a --log/--cursor waiter does wake on such a line.
+    log, cur = tmp_path / "w.log", tmp_path / "w.cursor.json"
+    log.touch()
+    plain = ["--log", str(log), "--cursor", str(cur), "--interval", "0.05"]
+    assert exit_wake.main(plain + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
+    poller.append_log_lines(log, [poller.format_worklist_line("agent_worker", [7])])
+    assert exit_wake.main(plain + ["--max-wait", "2"]) == exit_wake.EXIT_WOKE
+    capsys.readouterr()
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "would drop every line" not in doc
+    assert "`agent-bus-exit-wake --seat` refuses" in doc
+    monkeypatch.setenv("COLUMNS", "300")  # argparse wraps at hyphens on a narrow terminal
+    with pytest.raises(SystemExit):
+        poller._parse_args(["--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "agent-bus-exit-wake --seat" in help_text

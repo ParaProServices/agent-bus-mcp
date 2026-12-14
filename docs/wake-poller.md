@@ -50,10 +50,15 @@ Draining before the first prime leaves a gap: an ID that arrives between the dra
 the first arm is written before the waiter's EOF seek, so the waiter skips it. Priming
 first closes it; an ID the drain also read may then wake the agent once more.
 
-Seat and broadcast inbox names must match the grammar `agent-bus-exit-wake` accepts:
-lowercase letters, digits and hyphens, starting with a letter or digit, 2 to 41
-characters. The poller refuses any other name at startup (exit code 2), because the waiter
-would drop every line written for it.
+Seat and broadcast inbox names must match the grammar `agent-bus-exit-wake --seat`
+accepts: lowercase letters, digits and hyphens, starting with a letter or digit, 2 to 41
+characters. The poller refuses any other name at startup (exit code 2). The bus itself
+accepts a wider set (`.` and `_`, up to 64 characters), but `agent-bus-exit-wake --seat`
+refuses such a seat name (exit code 2), and the poller is built to be paired with
+`--seat`: its liveness lock, ack filter, broadcast filter and heartbeat. A line for an
+inbox outside this grammar is not dropped: a waiter without `--seat`, or a `--seat`
+waiter reading a broadcast line for such an inbox, wakes on it unfiltered. The check is
+the conservative choice, not a delivery requirement.
 
 Single-shot mode (useful for smoke checks or cron/systemd timers):
 

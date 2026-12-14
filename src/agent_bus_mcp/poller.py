@@ -81,8 +81,12 @@ EXIT_ALREADY_RUNNING = 5
 
 
 def _valid_agent_name(name: str) -> bool:
-    """True only for a name ``agent-bus-exit-wake`` accepts, as ``--seat`` and as a worklist
-    ``inbox``: the poller writes lines for that waiter, which drops any other name."""
+    """True only for a name ``agent-bus-exit-wake --seat`` accepts (its ``_SEAT_RE``).
+
+    The poller is built to pair with a ``--seat`` waiter (lock, ack and broadcast filters,
+    heartbeat), which refuses any other seat name. A line for such a name is not dropped:
+    the waiter's filters cannot parse it, so it wakes unfiltered. Refusing at startup is the
+    conservative choice."""
     return re.fullmatch(exit_wake._SEAT_RE, name) is not None
 
 
@@ -752,7 +756,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--seat",
         dest="agent",
         required=True,
-        help="Agent/seat inbox name to poll (canonical bus seat name).",
+        help=(
+            "Agent/seat inbox name to poll. Must be a name agent-bus-exit-wake --seat "
+            "accepts (lowercase letters, digits and hyphens, 2-41 characters), because the "
+            "poller is built to pair with that waiter."
+        ),
     )
     ap.add_argument(
         "--bus-dir",
