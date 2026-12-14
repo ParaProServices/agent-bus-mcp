@@ -51,6 +51,19 @@ if TYPE_CHECKING:
 from agent_bus_mcp._credentials import credential_shape as _credential_shape
 from agent_bus_mcp.auth_server import BROADCAST_WAKE_MAX_AGE_S as BROADCAST_WAKE_MAX_AGE_S
 from agent_bus_mcp.auth_server import BROADCAST_WAKE_THREADS as BROADCAST_WAKE_THREADS
+from agent_bus_mcp.auth_server import (
+    DEFAULT_LOOP_WINDOW_SECONDS,
+    DEFAULT_MAX_HOPS,
+    DEFAULT_MAX_THREAD_TURNS,
+    AuthenticatedBusInstance,
+    _broadcast_inboxes_from_env,
+    _is_loopback_ip,
+    _loop_window_seconds_from_env,
+    _max_hops_from_env,
+    _max_thread_turns_from_env,
+    _read_budget_from_env,
+    resolve_effective_auth_mode,
+)
 from agent_bus_mcp.auth_server import PRESENCE_STATUS_MAX_SECONDS as PRESENCE_STATUS_MAX_SECONDS
 from agent_bus_mcp.auth_server import PRESENCE_STATUSES as PRESENCE_STATUSES
 from agent_bus_mcp.auth_server import PROXY_FORWARDING_HEADERS as PROXY_FORWARDING_HEADERS
@@ -58,13 +71,6 @@ from agent_bus_mcp.auth_server import STALE_RECIPIENT_WARN_SECONDS as STALE_RECI
 from agent_bus_mcp.auth_server import UNREAD_RECIPIENT_WARN_SECONDS as UNREAD_RECIPIENT_WARN_SECONDS
 from agent_bus_mcp.auth_server import VALID_TUNNEL_MODES as VALID_TUNNEL_MODES
 from agent_bus_mcp.auth_server import WAKE_PAGE_MAX as WAKE_PAGE_MAX
-from agent_bus_mcp.auth_server import (
-    AuthenticatedBusInstance,
-    _broadcast_inboxes_from_env,
-    _is_loopback_ip,
-    _read_budget_from_env,
-    resolve_effective_auth_mode,
-)
 from agent_bus_mcp.auth_server import _broadcast_row_wakes as _broadcast_row_wakes
 
 __all__ = [
@@ -157,6 +163,9 @@ class ServerConfig:
     has_active_keys: bool
     broadcast_inboxes: frozenset[str] = frozenset({"fleet-primary", "fleet-secondary"})
     read_byte_budget: int = 24_000
+    max_hops: int = DEFAULT_MAX_HOPS
+    max_thread_turns: int = DEFAULT_MAX_THREAD_TURNS
+    loop_window_seconds: float = DEFAULT_LOOP_WINDOW_SECONDS
 
 
 def _is_syntactic_loopback_host(host: str) -> bool:
@@ -483,6 +492,9 @@ def resolve_server_config(
     check_key_file_perms: bool = True,
     broadcast_inboxes: Iterable[str] | None = None,
     read_byte_budget: int | None = None,
+    max_hops: int | None = None,
+    max_thread_turns: int | None = None,
+    loop_window_seconds: float | None = None,
 ) -> ServerConfig:
     """Merge CLI flags over environment variables and validate fail-closed posture."""
     _reject_deleted_allow_non_loopback_env()
@@ -602,6 +614,21 @@ def resolve_server_config(
         if read_byte_budget is not None
         else _read_budget_from_env()
     )
+    eff_max_hops = (
+        max(0, int(max_hops)) if max_hops is not None else _max_hops_from_env()
+    )
+    eff_max_thread_turns = (
+        max(0, int(max_thread_turns))
+        if max_thread_turns is not None
+        else _max_thread_turns_from_env()
+    )
+    if loop_window_seconds is None:
+        eff_loop_window = _loop_window_seconds_from_env()
+    else:
+        lw = float(loop_window_seconds)
+        eff_loop_window = (
+            lw if (lw >= 0.0 and lw < float("inf")) else DEFAULT_LOOP_WINDOW_SECONDS
+        )
 
     has_active_keys, has_key_history = _probe_key_state(
         eff_keys,
@@ -648,6 +675,9 @@ def resolve_server_config(
         has_active_keys=has_active_keys,
         broadcast_inboxes=eff_broadcast_inboxes,
         read_byte_budget=eff_read_byte_budget,
+        max_hops=eff_max_hops,
+        max_thread_turns=eff_max_thread_turns,
+        loop_window_seconds=eff_loop_window,
     )
 
 
@@ -721,6 +751,9 @@ def _build_instance_from_config(cfg: ServerConfig) -> AuthenticatedBusInstance:
         port=cfg.port,
         broadcast_inboxes=cfg.broadcast_inboxes,
         read_byte_budget=cfg.read_byte_budget,
+        max_hops=cfg.max_hops,
+        max_thread_turns=cfg.max_thread_turns,
+        loop_window_seconds=cfg.loop_window_seconds,
         _env_resolved=True,
     )
 
@@ -742,6 +775,9 @@ def build_server_instance(
     check_key_file_perms: bool = True,
     broadcast_inboxes: Iterable[str] | None = None,
     read_byte_budget: int | None = None,
+    max_hops: int | None = None,
+    max_thread_turns: int | None = None,
+    loop_window_seconds: float | None = None,
 ) -> AuthenticatedBusInstance:
     """Build the unified authenticated bus instance used by CLI and module exports."""
     cfg = resolve_server_config(
@@ -760,6 +796,9 @@ def build_server_instance(
         check_key_file_perms=check_key_file_perms,
         broadcast_inboxes=broadcast_inboxes,
         read_byte_budget=read_byte_budget,
+        max_hops=max_hops,
+        max_thread_turns=max_thread_turns,
+        loop_window_seconds=loop_window_seconds,
     )
     return _build_instance_from_config(cfg)
 
