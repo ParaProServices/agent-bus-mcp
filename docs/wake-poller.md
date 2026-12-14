@@ -63,7 +63,10 @@ reads every line the poller writes, including an urgent broadcast (a STOP) that 
 on the bus at startup. The drain reads only the seat's own inbox, never the machine
 broadcast inbox, so priming after the poller had started would seek past such a broadcast
 and nothing would ever read it. If a log is left over from an earlier session, the prime
-seeks to its end, which is equally safe while the poller is not yet running. The first arm
+seeks to its end, which is equally safe while the poller is not yet running. A cursor
+file left over without its log is not reused: the prime resets it so the first arm reads
+the new log (and any `.1`) from the start, and says so on stderr
+(`log-missing:stale-cursor-reset`); an extra wake is possible, a skipped one is not. The first arm
 may also wake on directed IDs the drain already read; once the agent has acked all of
 them, the waiter's ack filter skips them.
 

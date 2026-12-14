@@ -2103,3 +2103,52 @@ def test_d8z7l_first_arm_survives_one_rotation_and_docs_state_the_two_rotation_l
 
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "more than twice `--max-log-bytes`" in doc
+
+
+def test_d8z7a_stale_cursor_from_a_removed_log_does_not_skip_the_new_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D8Z7a: a cursor file left by an earlier session whose log was removed passed the
+    Quickstart's ``ls`` check, and the prime kept it. The poller's new log is a different
+    file, so the first arm took the lost-cursor path and seeked past it, STOP included."""
+    dead_bus = f"http://127.0.0.1:{_free_port()}/mcp"
+    bus_dir = tmp_path / "stale"
+    bus_dir.mkdir()
+    log = bus_dir / "buswatch-agent-a-tethered.log"
+    cpath = bus_dir / "buswake-agent-a.cursor.json"
+    # The earlier session's log, read to its end, then removed with its cursor left behind.
+    poller.append_log_lines(log, [poller.format_worklist_line("agent-a", [1])])
+    old = exit_wake._snap(str(log))
+    assert old is not None
+    assert exit_wake.save_cursor(str(cpath), old.cursor(len(old.data)))
+    log.unlink()
+    common = ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
+              "--no-exit-summary", "--interval", "0.05", "--liveness-every", "0"]
+    capsys.readouterr()
+    assert exit_wake.main(common + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT  # prime
+    assert "stale-cursor-reset" in capsys.readouterr().err
+    poller.append_log_lines(log, [_stop_line(41)])  # the new session's poller
+    assert exit_wake.main(common + ["--max-wait", "3"]) == exit_wake.EXIT_WOKE
+    woke = [exit_wake.worklist_ids(ln) for ln in capsys.readouterr().out.splitlines()]
+    assert ("fleet-primary", [41]) in woke
+
+    # Control: mid-rotation (log moved to .1, new log not written yet) keeps the cursor,
+    # so the rest of the rotated file is still read.
+    mid = tmp_path / "mid"
+    mid.mkdir()
+    mlog = mid / "w.log"
+    poller.append_log_lines(mlog, [poller.format_worklist_line("agent-a", [2])])
+    snap = exit_wake._snap(str(mlog))
+    assert snap is not None
+    cur = snap.cursor(len(snap.data))
+    poller.append_log_lines(mlog, [poller.format_worklist_line("agent-a", [3])])
+    os.replace(mlog, str(mlog) + ".1")
+    pat = exit_wake.re.compile(exit_wake.DEFAULT_PATTERN)
+    hits, kept, note = exit_wake.step(str(mlog), cur, pat)
+    assert (hits, kept, note) == ([], cur, "log-missing")
+    poller.append_log_lines(mlog, [poller.format_worklist_line("agent-a", [4])])
+    hits, _, _ = exit_wake.step(str(mlog), kept, pat)
+    assert [exit_wake.worklist_ids(h) for h in hits] == [("agent-a", [3]), ("agent-a", [4])]
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "stale-cursor-reset" in doc

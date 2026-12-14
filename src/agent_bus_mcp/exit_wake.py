@@ -493,6 +493,15 @@ def _step(
             # history, so the first arm reads only a .1 rotated out after this point.
             rot = _snap(log + ".1")
             cursor = Cursor(0, 0, prior=None if rot is None else rot.identity())
+        elif cursor.ino != 0:
+            rot = _snap(log + ".1")
+            if rot is None or not rot.holds(cursor):
+                # The cursor's file is in neither slot: its log is gone (an earlier
+                # session's cursor, say). Whatever appears at the log path next is new, so
+                # read it from the start, and any .1 too: at-least-once, as in the
+                # double-rotation case below (D8Z7a). A .1 that holds the cursor is a
+                # rotation in progress, whose remainder the next poll reads; keep it.
+                return [], Cursor(0, 0), "log-missing:stale-cursor-reset"
         return [], cursor, "log-missing"
     if cursor is None:
         return [], cur.cursor(len(cur.data)), "resync:first-run"
