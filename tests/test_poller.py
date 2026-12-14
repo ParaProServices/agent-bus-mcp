@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import uvicorn
 
-from agent_bus_mcp import auth_admin, auth_server, exit_wake, poller, server
+from agent_bus_mcp import auth_admin, auth_client, auth_server, exit_wake, poller, server
 
 
 @pytest.fixture(autouse=True)
@@ -21,11 +21,17 @@ def _isolate_poller_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the caller's environment out of every test: ``main()`` reads the token file,
     the default bus URL and the machine inbox from these, so a set variable turned passing
     tests red. ``exit_wake.MACHINE_INBOX`` is read from the environment at import, so
-    clearing the variable now cannot reset it; pin the constant instead."""
+    clearing the variable now cannot reset it; pin the constant instead. The broadcast
+    inbox set is read the same way by four modules, so it is pinned in each (Hermes
+    review of #42, S5)."""
     monkeypatch.delenv("AGENT_BUS_TOKEN_FILE", raising=False)
     monkeypatch.delenv("BUSWATCH_TETHER_BUS_URL", raising=False)
     monkeypatch.delenv("AGENT_BUS_MACHINE_INBOX", raising=False)
     monkeypatch.setattr(exit_wake, "MACHINE_INBOX", "fleet-primary")
+    monkeypatch.delenv("AGENT_BUS_BROADCAST_INBOXES", raising=False)
+    default_broadcasts = frozenset({"fleet-primary", "fleet-secondary"})
+    for module in (exit_wake, server, auth_server, auth_client):
+        monkeypatch.setattr(module, "BROADCAST_INBOXES", default_broadcasts)
 
 
 def _free_port() -> int:
