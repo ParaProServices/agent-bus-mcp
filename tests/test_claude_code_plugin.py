@@ -349,6 +349,18 @@ def test_non_loopback_bus_url_is_refused_without_a_request(url):
     assert "loopback" in out["systemMessage"]
 
 
+def test_a_malformed_bus_url_is_a_config_error_in_both_hooks(tmp_path):
+    # urlsplit raises ValueError on an unclosed IPv6 bracket; both hooks catch only
+    # ConfigError from load_config.
+    env = _env("http://[::1")
+    out = bh.stop_guard(STOP, env)
+    assert out is not None and "decision" not in out
+    assert "not blocking" in out["systemMessage"]
+    waiter = _Waiter([0])
+    rc, msg = _wake(tmp_path, waiter, _fetch(([1], False)), env=env)
+    assert rc == 0 and "not armed" in msg and waiter.argvs == []
+
+
 def test_bad_seat_name_is_refused(bus_at):
     bus = _Bus(_ids_reply([7]))
     out = bh.stop_guard(STOP, _env(bus_at(bus), AGENT_BUS_SEAT="Seat A\n"))

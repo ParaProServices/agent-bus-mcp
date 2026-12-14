@@ -94,7 +94,10 @@ def load_config(env: Mapping[str, str]) -> Optional[Config]:
     if not SEAT_RE.fullmatch(seat):
         raise ConfigError("the configured seat name is not a valid bus seat name")
     url = _get(env, "BUSWATCH_TETHER_BUS_URL", "CLAUDE_PLUGIN_OPTION_BUS_URL") or DEFAULT_BUS_URL
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:  # an unclosed IPv6 bracket, for one
+        raise ConfigError("the bus URL is not a valid URL") from None
     if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS:
         raise ConfigError("the bus URL must be http on a loopback host (127.0.0.1, ::1)")
     token = None
