@@ -144,6 +144,14 @@ def test_every_join_md_argument_is_a_real_parameter(inst) -> None:
     assert bad == [], f"JOIN.md shows argument(s) the tool does not take: {sorted(set(bad))}"
 
 
+def test_join_md_names_send_message_required_args(inst) -> None:
+    params = inspect.signature(inst.tools["send_message"]).parameters
+    required = [n for n, p in params.items() if p.default is inspect.Parameter.empty]
+    assert required, "send_message has no required parameters?"
+    phrase = ", ".join(f"`{n}`" for n in required[:-1]) + f" and `{required[-1]}` are required"
+    assert phrase in _join_md_prose(), f"JOIN.md should say: {phrase}"
+
+
 def test_join_md_names_the_default_broadcast_inboxes(monkeypatch) -> None:
     monkeypatch.delenv("AGENT_BUS_BROADCAST_INBOXES", raising=False)
     from agent_bus_mcp import auth_server
