@@ -230,6 +230,36 @@ def test_a_trickling_reply_is_cut_off_at_the_overall_deadline():
         srv.server_close()
 
 
+def _bad_status_line(h) -> None:
+    h.wfile.write(b"NOT-HTTP garbage\r\n\r\n")
+
+
+def _short_body(h) -> None:
+    # A chunked body that ends inside its first chunk: http.client's read(amt) raises
+    # IncompleteRead here (a short Content-Length body just reads short).
+    h.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+    h.wfile.write(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    h.wfile.write(b'64\r\n{"jsonrpc"')
+    h.wfile.flush()
+    h.close_connection = True
+
+
+@pytest.mark.parametrize(
+    "respond", [_bad_status_line, _short_body], ids=["bad-status-line", "incomplete-read"]
+)
+def test_a_broken_http_reply_allows_and_says_so(respond):
+    # http.client raises BadStatusLine and IncompleteRead, which are HTTPException, not
+    # OSError: neither may escape the hook as a traceback.
+    srv = _raw_server(respond)
+    try:
+        out = bh.stop_guard(STOP, _env(f"http://127.0.0.1:{srv.server_port}/mcp"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert out is not None and "decision" not in out
+    assert "not blocking" in out["systemMessage"]
+
+
 @pytest.mark.parametrize(
     "bus",
     [

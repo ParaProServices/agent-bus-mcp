@@ -257,7 +257,9 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
                 ctype = resp.headers.get("Content-Type") or ""
         except urllib.error.HTTPError as exc:
             raise BusUnavailable(f"HTTP {exc.code}") from None
-        except (OSError, ValueError) as exc:  # URLError, timeouts, resets
+        # URLError, timeouts, resets; and http.client's BadStatusLine and IncompleteRead,
+        # which are HTTPException and not OSError.
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise BusUnavailable(type(exc).__name__) from None
         try:
             return _rpc_result(body, ctype, payload["id"])
