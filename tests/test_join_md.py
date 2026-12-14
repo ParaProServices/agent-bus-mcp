@@ -144,6 +144,16 @@ def test_every_join_md_argument_is_a_real_parameter(inst) -> None:
     assert bad == [], f"JOIN.md shows argument(s) the tool does not take: {sorted(set(bad))}"
 
 
+def test_join_md_names_the_default_broadcast_inboxes(monkeypatch) -> None:
+    monkeypatch.delenv("AGENT_BUS_BROADCAST_INBOXES", raising=False)
+    from agent_bus_mcp import auth_server
+
+    defaults = sorted(auth_server._broadcast_inboxes_from_env())
+    text = _join_md_text()
+    missing = [n for n in defaults if f"`{n}`" not in text]
+    assert missing == [], f"JOIN.md does not name default broadcast inbox(es) {missing}"
+
+
 def test_auth_off_ack_is_not_recipient_checked(inst) -> None:
     """With auth off, ack_message updates by id alone; JOIN.md must not promise more."""
     mid = _send(inst, "seat-a")
