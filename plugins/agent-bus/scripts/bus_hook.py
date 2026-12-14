@@ -1,0 +1,466 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Claude Code hooks for agent-bus-mcp: a Stop guard and an idle-session wake.
+
+``bus_hook.py stop``  A synchronous Stop hook. When the seat has unread directed mail it
+                      blocks the end of the turn once, with a reason that names only a count
+                      and message ids. It allows the stop in every other case: nothing
+                      unread, the hook is already inside a stop-hook continuation, no seat
+                      configured, bus unreachable, any malformed reply.
+``bus_hook.py wake --budget S``  An ``asyncRewake`` hook. It runs ``agent-bus-exit-wake``
+                      for the seat and exits 2 only when the waiter has woken AND the bus
+                      confirms unread directed mail; Claude Code then wakes the idle session
+                      and shows this script's stderr (counts and ids only) to Claude.
+
+Every bus read is ``read_inbox_ids``, which returns ids and timestamps and no message text.
+Nothing here calls a tool that returns a subject, body or sender. The bearer token is read
+only from the environment variable that ``AGENT_BUS_HOOK_TOKEN_ENV`` names and is never
+printed. The bus URL must be plain http on a loopback host.
+
+Standard library only; runs on Windows and POSIX with Python 3.10 or later.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Callable, Mapping, Optional
+
+DEFAULT_BUS_URL = "http://127.0.0.1:8765/mcp"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+SEAT_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+PAGE_LIMIT = 200  # the server's WAKE_PAGE_MAX: read_inbox_ids returns at most this many
+MAX_LISTED_IDS = 20  # ids named in one message; the count is always exact up to PAGE_LIMIT
+BUS_TIMEOUT_S = 5.0
+WAKE_RETRY_PAUSE_S = 2.0  # between waiter runs that did not end in a wake
+NO_POLLER_PAUSE_S = 30.0  # after the waiter reports no live poller (exit 4)
+WAKE_MARGIN_S = 10.0  # the waiter must return this long before the budget ends
+
+# agent-bus-exit-wake exit codes (src/agent_bus_mcp/exit_wake.py)
+EW_WOKE, EW_MAX_WAIT, EW_WATCHER_DEAD, EW_HANDOVER = 0, 1, 4, 6
+
+
+class ConfigError(Exception):
+    """The plugin is configured in a way it refuses to act on."""
+
+
+class BusUnavailable(Exception):
+    """The bus could not be reached, or refused the request."""
+
+
+class BusReplyError(Exception):
+    """The bus answered, but not with a well-formed read_inbox_ids reply."""
+
+
+@dataclass(frozen=True)
+class Config:
+    seat: str
+    bus_url: str
+    token: Optional[str]
+    bus_dir: Optional[str]
+
+
+def _get(env: Mapping[str, str], *names: str) -> str:
+    for name in names:
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def load_config(env: Mapping[str, str]) -> Optional[Config]:
+    """The hook's settings, or None when no seat is configured.
+
+    Each setting is read from the shell environment first and then from the plugin's
+    ``userConfig`` option, which Claude Code exports as ``CLAUDE_PLUGIN_OPTION_<KEY>``.
+    """
+    seat = _get(env, "AGENT_BUS_SEAT", "CLAUDE_PLUGIN_OPTION_SEAT")
+    if not seat:
+        return None
+    if not SEAT_RE.fullmatch(seat):
+        raise ConfigError("the configured seat name is not a valid bus seat name")
+    url = _get(env, "BUSWATCH_TETHER_BUS_URL", "CLAUDE_PLUGIN_OPTION_BUS_URL") or DEFAULT_BUS_URL
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS:
+        raise ConfigError("the bus URL must be http on a loopback host (127.0.0.1, ::1)")
+    token = None
+    token_env = _get(env, "AGENT_BUS_HOOK_TOKEN_ENV", "CLAUDE_PLUGIN_OPTION_TOKEN_ENV")
+    if token_env:
+        if not ENV_NAME_RE.fullmatch(token_env):
+            raise ConfigError("AGENT_BUS_HOOK_TOKEN_ENV is not a valid variable name")
+        token = (env.get(token_env) or "").strip()
+        if not token:
+            raise ConfigError(f"AGENT_BUS_HOOK_TOKEN_ENV names {token_env}, which is not set")
+        if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in token):
+            raise ConfigError(f"the value of {token_env} is not a valid bearer token")
+    bus_dir = _get(env, "AGENT_BUS_HOOK_BUS_DIR") or None
+    return Config(seat=seat, bus_url=url, token=token, bus_dir=bus_dir)
+
+
+# ---------------------------------------------------------------- bus client
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+def _opener():
+    # No proxy (an ambient HTTP_PROXY would carry the token off the host) and no redirect.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def _rpc_result(body: bytes, content_type: str, want_id: int) -> dict:
+    text = body.decode("utf-8")
+    if content_type.startswith("text/event-stream"):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        for chunk in text.split("\n\n"):
+            data = "".join(ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:"))
+            if data:
+                msg = json.loads(data)
+                if isinstance(msg, dict) and msg.get("id") == want_id:
+                    break
+        else:
+            raise BusReplyError("no response in the event stream")
+    else:
+        msg = json.loads(text)
+    if not isinstance(msg, dict) or type(msg.get("id")) is not int or msg["id"] != want_id:
+        raise BusReplyError("reply is not a JSON-RPC response to this request")
+    if "error" in msg or not isinstance(msg.get("result"), dict):
+        raise BusReplyError("the bus returned a JSON-RPC error")
+    return msg["result"]
+
+
+def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIMEOUT_S) -> dict:
+    """One MCP ``tools/call`` over Streamable HTTP, bounded by ``timeout`` overall."""
+    deadline = time.monotonic() + timeout
+    opener = _opener()
+    session: Optional[str] = None
+
+    def post(payload: dict) -> Optional[dict]:
+        nonlocal session
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise BusUnavailable("timed out")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if cfg.token:
+            headers["Authorization"] = f"Bearer {cfg.token}"
+        if session:
+            headers["Mcp-Session-Id"] = session
+        req = urllib.request.Request(  # noqa: S310 -- loopback http only, checked in load_config
+            cfg.bus_url, data=json.dumps(payload).encode(), headers=headers, method="POST"
+        )
+        try:
+            with opener.open(req, timeout=left) as resp:
+                session = session or resp.headers.get("Mcp-Session-Id")
+                if "id" not in payload:
+                    return None
+                body = resp.read(1 << 20)
+                ctype = resp.headers.get("Content-Type") or ""
+        except urllib.error.HTTPError as exc:
+            raise BusUnavailable(f"HTTP {exc.code}") from None
+        except (OSError, ValueError) as exc:  # URLError, timeouts, resets
+            raise BusUnavailable(type(exc).__name__) from None
+        try:
+            return _rpc_result(body, ctype, payload["id"])
+        except (UnicodeError, ValueError) as exc:
+            if isinstance(exc, BusReplyError):
+                raise
+            raise BusReplyError("the reply is not valid JSON") from None
+
+    post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "agent-bus-claude-code-plugin", "version": "1"},
+            },
+        }
+    )
+    post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    result = post(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    )
+    assert result is not None
+    if result.get("isError"):
+        raise BusReplyError("the tool call failed")
+    out = result.get("structuredContent")
+    if isinstance(out, dict) and "ok" not in out and isinstance(out.get("result"), dict):
+        out = out["result"]
+    if not isinstance(out, dict):
+        try:
+            out = json.loads((result.get("content") or [{}])[0].get("text", ""))
+        except (AttributeError, IndexError, TypeError, ValueError):
+            raise BusReplyError("the tool result is not an object") from None
+    if not isinstance(out, dict):
+        raise BusReplyError("the tool result is not an object")
+    return out
+
+
+def unread_ids(cfg: Config, timeout: float = BUS_TIMEOUT_S) -> tuple[list[int], bool]:
+    """The seat's unacked directed message ids (oldest first) and whether the page was full.
+
+    ``read_inbox_ids`` returns ids and timestamps only. Raises BusUnavailable or
+    BusReplyError; never returns anything the bus sent other than integers.
+    """
+    out = call_tool(
+        cfg, "read_inbox_ids", {"agent": cfg.seat, "since_id": -1, "limit": PAGE_LIMIT}, timeout
+    )
+    if out.get("ok") is not True:
+        raise BusReplyError("read_inbox_ids did not return ok")
+    ids = out.get("ids")
+    if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
+        raise BusReplyError("read_inbox_ids returned ids that are not positive integers")
+    return ids, len(ids) >= PAGE_LIMIT
+
+
+def describe(seat: str, ids: list[int], truncated: bool) -> str:
+    """A count and ids, and the instruction to read them. Nothing the bus wrote."""
+    count = f"at least {len(ids)}" if truncated else str(len(ids))
+    shown = ", ".join(str(i) for i in ids[:MAX_LISTED_IDS])
+    if len(ids) > MAX_LISTED_IDS:
+        shown += ", ..."
+    return (
+        f"agent-bus: {count} unread directed message(s) for seat {seat} (ids {shown}). "
+        "Message text is not included here. Read them with "
+        f'read_inbox(agent="{seat}", headers_only=True), use get_message(id) for the ones '
+        "you act on, and ack_message each one you have handled."
+    )
+
+
+# ---------------------------------------------------------------- Stop guard
+
+
+def _payload(raw: bytes) -> dict:
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("hook input is not a JSON object")
+    return payload
+
+
+def _note(text: str) -> dict:
+    return {"systemMessage": f"agent-bus stop guard: {text}; not blocking."}
+
+
+Fetch = Callable[..., "tuple[list[int], bool]"]
+
+
+def stop_guard(raw: bytes, env: Mapping[str, str], fetch: Fetch = unread_ids) -> Optional[dict]:
+    """The JSON object to print for a Stop event, or None to allow the stop silently.
+
+    Blocks at most once per stop chain: when ``stop_hook_active`` is true this stop is
+    already a continuation forced by a Stop hook, so it is allowed without a bus call.
+    """
+    try:
+        payload = _payload(raw)
+    except (UnicodeError, ValueError):
+        return None  # cannot tell whether this is a continuation: never block
+    if payload.get("stop_hook_active") is not False:
+        return None
+    try:
+        cfg = load_config(env)
+    except ConfigError as exc:
+        return _note(str(exc))
+    if cfg is None:
+        return None
+    try:
+        ids, truncated = fetch(cfg)
+    except BusUnavailable as exc:
+        detail = str(exc)
+        if detail in ("HTTP 401", "HTTP 403"):
+            return _note(
+                f"the bus refused the read ({detail}); if it enforces keys, set "
+                "AGENT_BUS_HOOK_TOKEN_ENV to the name of a variable holding this seat's token"
+            )
+        return _note(f"bus unreachable at {cfg.bus_url} ({detail})")
+    except BusReplyError as exc:
+        return _note(f"unexpected reply from the bus ({exc})")
+    if not ids:
+        return None
+    return {"decision": "block", "reason": describe(cfg.seat, ids, truncated)}
+
+
+# ---------------------------------------------------------------- wake (asyncRewake)
+
+
+def session_lock_path(data_dir: str, seat: str, session_id: str) -> str:
+    sid = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(data_dir, f"wake-{seat}-{sid}.lock")
+
+
+def try_lock(path: str) -> tuple[bool, Optional[int]]:
+    """Take an exclusive OS lock on ``path`` without waiting. The OS drops it on exit."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False, None
+    return True, fd
+
+
+def release_lock(fd: Optional[int]) -> None:
+    if fd is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def run_waiter(argv: list[str], timeout: float) -> int:
+    """Run the waiter with its output discarded; this script never forwards it."""
+    try:
+        return subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return EW_MAX_WAIT
+    except OSError:
+        return -1
+
+
+def _data_dir(env: Mapping[str, str]) -> str:
+    return _get(env, "CLAUDE_PLUGIN_DATA") or os.path.join(
+        os.path.expanduser("~"), ".agent-bus", "claude-code-plugin"
+    )
+
+
+def wake(
+    raw: bytes,
+    env: Mapping[str, str],
+    budget: float,
+    run_waiter: Callable[[list[str], float], int] = run_waiter,
+    fetch: Fetch = unread_ids,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[int, str]:
+    """(exit code, stderr text). Exit 2 wakes the session; anything else does not."""
+    end = clock() + max(0.0, budget)
+    try:
+        cfg = load_config(env)
+    except ConfigError as exc:
+        return 0, f"agent-bus wake: {exc}; not armed"
+    if cfg is None:
+        return 0, "agent-bus wake: no seat configured; not armed"
+    exe = _get(env, "AGENT_BUS_EXIT_WAKE") or shutil.which("agent-bus-exit-wake")
+    if not exe:
+        return 0, "agent-bus wake: agent-bus-exit-wake not found on PATH; not armed"
+    try:
+        sid = str(_payload(raw).get("session_id") or "no-session")
+    except (UnicodeError, ValueError):
+        sid = "no-session"
+    held, fd = try_lock(session_lock_path(_data_dir(env), cfg.seat, sid))
+    if not held:
+        return 0, "agent-bus wake: this session already has a wake hook running"
+    try:
+        while True:
+            left = end - clock() - WAKE_MARGIN_S
+            if left <= 1:
+                return 0, "agent-bus wake: budget spent; not armed until the next stop"
+            argv = [exe, "--seat", cfg.seat, "--bus-url", cfg.bus_url]
+            if cfg.bus_dir:
+                argv += ["--bus-dir", cfg.bus_dir]
+            argv += ["--owner-pid", str(os.getpid()), "--max-wait", f"{left:.0f}"]
+            argv += ["--no-exit-summary"]
+            rc = run_waiter(argv, left + WAKE_MARGIN_S / 2)
+            if rc in (EW_WOKE, EW_HANDOVER):
+                # The waiter woke (or took over from one that did). Wake the session only
+                # when the bus confirms unread directed mail; otherwise keep waiting.
+                try:
+                    ids, truncated = fetch(cfg)
+                except (BusUnavailable, BusReplyError):
+                    ids, truncated = [], False
+                if ids:
+                    return 2, describe(cfg.seat, ids, truncated)
+                sleep(WAKE_RETRY_PAUSE_S)
+            elif rc == EW_WATCHER_DEAD:
+                sleep(NO_POLLER_PAUSE_S)  # no live poller yet; it may start later
+            elif rc == EW_MAX_WAIT:
+                return 0, "agent-bus wake: max wait elapsed; not armed until the next stop"
+            else:
+                return 0, f"agent-bus wake: agent-bus-exit-wake exited {rc}; not armed"
+    finally:
+        release_lock(fd)
+
+
+# ---------------------------------------------------------------- entry point
+
+
+def _stdin_bytes() -> bytes:
+    buf = getattr(sys.stdin, "buffer", None)
+    data = buf.read() if buf is not None else sys.stdin.read()
+    return data if isinstance(data, bytes) else data.encode("utf-8")
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        raw = _stdin_bytes()
+    except (OSError, ValueError):
+        raw = b""
+    if args[:1] == ["stop"]:
+        out = stop_guard(raw, os.environ)
+        if out is not None:
+            sys.stdout.write(json.dumps(out) + "\n")
+        return 0
+    if args[:1] == ["wake"]:
+        budget = 3600.0
+        if "--budget" in args:
+            try:
+                budget = float(args[args.index("--budget") + 1])
+            except (IndexError, ValueError):
+                return 0
+        rc, msg = wake(raw, os.environ, budget)
+        if msg:
+            sys.stderr.write(msg + "\n")
+        return rc
+    sys.stderr.write("usage: bus_hook.py stop | wake --budget SECONDS\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
