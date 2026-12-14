@@ -12,7 +12,11 @@ TAG = "SPDX-License-Identifier: Apache-2.0"
 
 
 def _python_files() -> list[pathlib.Path]:
-    files = sorted((ROOT / "src").rglob("*.py")) + sorted((ROOT / "tests").rglob("*.py"))
+    files = (
+        sorted((ROOT / "src").rglob("*.py"))
+        + sorted((ROOT / "tests").rglob("*.py"))
+        + sorted((ROOT / "plugins").rglob("*.py"))
+    )
     assert files, "positive control: no Python files found"
     return files
 

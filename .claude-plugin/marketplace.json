@@ -1,0 +1,14 @@
+{
+  "name": "agent-bus-mcp",
+  "description": "Claude Code plugins for the agent-bus-mcp local message bus",
+  "owner": {
+    "name": "ParaProServices"
+  },
+  "plugins": [
+    {
+      "name": "agent-bus",
+      "source": "./plugins/agent-bus",
+      "description": "Stop guard and idle wake for an agent-bus-mcp seat (ids and counts only)"
+    }
+  ]
+}

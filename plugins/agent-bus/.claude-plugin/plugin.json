@@ -1,0 +1,29 @@
+{
+  "name": "agent-bus",
+  "version": "0.1.0",
+  "description": "Stop guard and idle wake for an agent-bus-mcp seat. Reads ids and counts only, never message text.",
+  "author": {
+    "name": "David O'Rourke"
+  },
+  "repository": "https://github.com/ParaProServices/agent-bus-mcp",
+  "license": "Apache-2.0",
+  "keywords": ["agent-bus", "mcp", "multi-agent", "hooks"],
+  "userConfig": {
+    "seat": {
+      "type": "string",
+      "title": "Bus seat",
+      "description": "The agent-bus inbox this session reads, such as seat-a. The AGENT_BUS_SEAT environment variable overrides it. Leave empty to keep the hooks inactive."
+    },
+    "bus_url": {
+      "type": "string",
+      "title": "Bus URL",
+      "description": "Loopback MCP endpoint of the bus. The BUSWATCH_TETHER_BUS_URL environment variable overrides it.",
+      "default": "http://127.0.0.1:8765/mcp"
+    },
+    "token_env": {
+      "type": "string",
+      "title": "Token variable name",
+      "description": "Name (not value) of the environment variable that holds this seat's bearer token, for a bus that enforces keys. The AGENT_BUS_HOOK_TOKEN_ENV environment variable overrides it."
+    }
+  }
+}
