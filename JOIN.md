@@ -135,10 +135,13 @@ Read it at the start of every session and again before you end one: `agent-bus-e
 or OPERATOR not followed by a letter (any case, after any `[seat]` prefix), and not for one
 more than 6 hours old by the bus clock. Every other broadcast waits until you read the inbox.
 Nobody can ack a broadcast message, so it never stops being "unread": read with
-`unread_only=false` and pass the highest broadcast id you have already seen as `since_id`:
+`unread_only=false` and pass the highest broadcast id you have already seen as `since_id`.
+Pass `peek=true` as well: a read without it counts as reading your own inbox, so on an
+enforcing bus it records a read for your seat and clears a `blocked-on-operator` status
+even though you read no personal mail:
 
 ```
-read_inbox(agent="<broadcast-inbox>", unread_only=false, since_id=<last-seen-id>)
+read_inbox(agent="<broadcast-inbox>", unread_only=false, since_id=<last-seen-id>, peek=true)
 ```
 
 On your first read you have no last-seen broadcast id, and `since_id=0` returns only the

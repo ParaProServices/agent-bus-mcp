@@ -196,6 +196,30 @@ def test_first_broadcast_read_needs_an_oldest_first_catch_up(inst) -> None:
     assert 'read_inbox_ids(agent="<broadcast-inbox>")' in text
 
 
+def test_broadcast_read_uses_peek_so_it_is_not_a_personal_read(inst) -> None:
+    """read_inbox touches the caller's presence: a non-peek read sets last_read_ts and
+    clears a blocked-on-operator status (auth_server read_inbox -> _touch). On an enforcing
+    bus that is the caller's own seat, so the documented broadcast read must pass peek."""
+    tools = inst.tools
+    _send(inst, "fleet-primary")
+
+    def last_read(agent: str):
+        with inst._conn() as c:
+            row = c.execute("SELECT last_read_ts FROM presence WHERE agent=?", (agent,)).fetchone()
+        return None if row is None else row["last_read_ts"]
+
+    tools["read_inbox"](agent="fleet-primary", unread_only=False, peek=True)
+    assert last_read("fleet-primary") is None  # peek records no read
+    tools["read_inbox"](agent="fleet-primary", unread_only=False)
+    assert last_read("fleet-primary") is not None  # a plain read does
+
+    text = _join_md_prose()
+    assert (
+        'read_inbox(agent="<broadcast-inbox>", unread_only=false, since_id=<last-seen-id>, peek=true)'
+        in text
+    ), "JOIN.md's broadcast read must pass peek=true"
+
+
 def test_join_md_requires_encrypted_transport_for_a_remote_token() -> None:
     """The bus serves plain HTTP (no TLS settings in server.py's uvicorn.Config), so a token
     sent to a non-loopback http:// address crosses the network in cleartext."""
