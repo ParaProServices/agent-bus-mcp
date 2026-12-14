@@ -1701,3 +1701,37 @@ def test_d6klh_docs_say_to_reset_state_when_the_bus_database_is_replaced(
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "replace the bus database" in doc
     assert "delete `<bus-dir>/buswatch-<agent>.state.json`" in doc
+
+
+# --------------------------------------------------------------------------------------
+# Round-4 review fold (PR #42)
+
+
+def test_d7qh1_scheduled_once_command_polls_broadcasts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D7qH1: on macOS/BSD the timer-driven ``--once`` run is the only poller, and
+    ``--include-broadcast`` is off by default, so the documented command must carry it
+    or an urgent broadcast (a STOP) never reaches the log."""
+    seen: list[str] = []
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+
+    def _bcast(self: Any, inbox: str, **kw: Any) -> dict[str, Any]:
+        seen.append(inbox)
+        return {"ok": True, "agent": inbox, "ids": [], "next_since_id": 0, "scanned": 0}
+
+    monkeypatch.setattr(poller.IdOnlyBusClient, "read_broadcast_wake_ids", _bcast)
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once"]
+    assert poller.main(base) == poller.EXIT_OK
+    assert seen == []  # the flag is off by default
+    assert poller.main(base + ["--include-broadcast"]) == poller.EXIT_OK
+    assert seen == ["fleet-primary"]
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "agent-bus-poller --agent agent-a --once" not in doc
+    assert "agent-bus-poller --once" not in doc
+    assert doc.count("agent-bus-poller --agent agent-a --include-broadcast --once") == 2

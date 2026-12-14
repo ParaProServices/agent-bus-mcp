@@ -80,8 +80,11 @@ the conservative choice, not a delivery requirement.
 Single-shot mode (useful for smoke checks or cron/systemd timers):
 
 ```bash
-agent-bus-poller --agent agent-a --once
+agent-bus-poller --agent agent-a --include-broadcast --once
 ```
+
+Keep `--include-broadcast` on a scheduled run: it is off by default, and without it no
+urgent broadcast (a STOP) reaches the log.
 
 `--timeout` bounds one whole poll cycle (every inbox), not each request. When broadcast
 inboxes are polled, directed reads may use at most 60% of it, so a slow directed read
@@ -117,7 +120,7 @@ skips the check for a live poller lock, which a `--once` poller never writes.
 > **Platform note for daemon mode (`--seat`):** `agent-bus-exit-wake --seat` verifies the
 > daemon liveness lock (`buswatch-<agent>.lock`) using OS process creation times on Linux
 > (`/proc`) and Windows (Win32). On macOS/BSD the daemon cannot write that lock, so run
-> `agent-bus-poller --once` on a timer paired with
+> `agent-bus-poller --agent agent-a --include-broadcast --once` on a timer paired with
 > `agent-bus-exit-wake --seat agent-a --liveness-every 0 --bus-url http://127.0.0.1:8765/mcp`.
 
 ## Keyed (`enforce`) Bus
