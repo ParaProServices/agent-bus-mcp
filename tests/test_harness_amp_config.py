@@ -1,4 +1,5 @@
-"""Validate the documented Amp MCP harness config template."""
+# SPDX-License-Identifier: Apache-2.0
+"""Validate the documented Amp MCP harness config templates."""
 
 from __future__ import annotations
 
@@ -6,13 +7,17 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 
+from agent_bus_mcp._credentials import credential_shape
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "docs" / "harnesses" / "amp" / "settings.json"
+KEYED_CONFIG_PATH = REPO_ROOT / "docs" / "harnesses" / "amp" / "settings.keyed.json"
 README_PATH = REPO_ROOT / "docs" / "harnesses" / "amp" / "README.md"
 
 
 def test_amp_config_template_is_valid_loopback_mcp() -> None:
-    data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    text = CONFIG_PATH.read_text(encoding="utf-8")
+    data = json.loads(text)
     server = data["amp.mcpServers"]["agent-bus"]
     assert "command" not in server
     parsed = urlparse(server["url"])
@@ -20,9 +25,22 @@ def test_amp_config_template_is_valid_loopback_mcp() -> None:
     assert parsed.hostname in {"127.0.0.1", "localhost"}
     assert parsed.path == "/mcp"
     assert "headers" not in server
+    assert credential_shape(text) is None
 
 
-def test_amp_readme_documents_setup_and_auth_limitation() -> None:
+def test_amp_keyed_template_reads_the_token_from_the_environment() -> None:
+    """The keyed template sends the bearer token by reference, never as a literal."""
+    text = KEYED_CONFIG_PATH.read_text(encoding="utf-8")
+    data = json.loads(text)
+    server = data["amp.mcpServers"]["agent-bus"]
+    default = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    assert server["url"] == default["amp.mcpServers"]["agent-bus"]["url"]
+    assert server["headers"] == {"Authorization": "Bearer ${BUS_BEARER_TOKEN}"}
+    assert credential_shape(text) is None
+    assert "agentbus_" not in text
+
+
+def test_amp_readme_documents_setup_auth_and_facade_tools() -> None:
     text = README_PATH.read_text(encoding="utf-8")
     for token in (
         "amp.mcpServers",
@@ -34,16 +52,37 @@ def test_amp_readme_documents_setup_and_auth_limitation() -> None:
         "agent-bus-exit-wake",
         "amp login",
         "127.0.0.1",
-        "v0.1",
+        "401",
+        "agent-bus-admin --registry",
+        "settings.keyed.json",
+        "BUS_BEARER_TOKEN",
+        # Current 8-tool facade (7 defaults + opt-in ack_items)
+        "whoami",
+        "list_agents",
+        "publish",
+        "poll",
+        "read_item_chunk",
+        "send_task",
+        "get_result",
+        "ack_items",
     ):
         assert token in text
+    assert "without bearer authentication" not in text
+    assert "v0.1" not in text
 
 
 def test_amp_readme_handles_exit_wake_return_codes() -> None:
     text = README_PATH.read_text(encoding="utf-8")
     assert "rc=$?" in text
-    assert '"$rc" -ne 2' in text and '"$rc" -ne 3' in text
-    assert "exit_wake.py:77-80" in text
+    assert "while :; do" in text
+    assert "0|1|6) ;;" in text
+    assert '*) echo "[buswake] waiter exited rc=$rc -- stopping" >&2; break ;;' in text
+    assert 'if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then' not in text
+    assert '[ "$rc" -eq 0 ] && prev_wake=$out' in text
+    assert "[buswake] harness turn failed 3 times -- stopping" in text
+    assert "break 2" in text
+    assert "done\n```" in text
+    assert "src/agent_bus_mcp/exit_wake.py" in text
     assert "4 h" in text
     assert "mean stop without relaunching" not in text
     assert "without billing idle polling turns" not in text
@@ -52,3 +91,4 @@ def test_amp_readme_handles_exit_wake_return_codes() -> None:
     assert "&& omp" not in text
     assert "&& fx" not in text
     assert "&& echo" not in text
+    assert "&& amp" not in text
