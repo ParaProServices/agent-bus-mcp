@@ -61,7 +61,9 @@ Single-shot mode (useful for smoke checks or cron/systemd timers):
 agent-bus-poller --agent agent-a --once
 ```
 
-`--timeout` bounds one whole poll cycle (every inbox), not each request.
+`--timeout` bounds one whole poll cycle (every inbox), not each request. When broadcast
+inboxes are polled, directed reads may use at most 60% of it, so a slow directed read
+cannot starve the urgent broadcast reads.
 
 Cursor state is saved in `<bus-dir>/buswatch-<agent>.state.json` together with the bus
 URL. A state file saved against a different `--bus-url` is discarded, because message IDs

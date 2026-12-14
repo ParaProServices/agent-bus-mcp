@@ -1238,3 +1238,40 @@ def test_10_docs_name_the_waiters_broadcast_header_read() -> None:
     doc = _DOC.read_text(encoding="utf-8")
     assert "read_broadcast_headers" in doc
     assert "without ever exposing untrusted message text" not in doc
+
+
+def test_dqvb8_slow_directed_read_cannot_starve_broadcasts(tmp_path: Path) -> None:
+    """DqVb8: a directed read that runs to its deadline must leave broadcasts a slice."""
+
+    class _SlowDirected(_FakeBus):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.bcast_calls = 0
+
+        def read_inbox_ids(self, agent: str, **kw: Any) -> dict[str, Any]:
+            while time.monotonic() <= kw["deadline"]:
+                time.sleep(0.01)
+            raise TimeoutError("bus poll deadline passed")
+
+        def read_broadcast_wake_ids(self, agent: str, **kw: Any) -> dict[str, Any]:
+            if kw["deadline"] - time.monotonic() <= 0:  # as IdOnlyBusClient.call_tool does
+                raise TimeoutError("bus poll deadline passed")
+            self.bcast_calls += 1
+            fresh = kw["since_id"] < 9
+            return {
+                "ok": True, "agent": agent, "ids": [9] if fresh else [],
+                "next_since_id": 9, "scanned": 1 if fresh else 0, "head_id": 9,
+            }
+
+    client = _SlowDirected()
+    state = poller.PollerState()
+    log = tmp_path / "starve.log"
+    for _ in range(3):
+        with pytest.raises(TimeoutError):
+            poller.poll_once(
+                client=client, agent="agent-a", state=state, log_path=log,
+                broadcast_inboxes=("fleet-primary",), timeout_s=0.3,
+            )
+    assert client.bcast_calls == 3
+    assert _logged_ids(log, "fleet-primary") == [9]
+    assert state.broadcast_since_ids["fleet-primary"] == 9

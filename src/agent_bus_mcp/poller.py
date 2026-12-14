@@ -67,6 +67,10 @@ _MAX_PAGES = 10
 # rows and age out (6 h) between cycles, so paging continues to the head within the cycle
 # deadline. This cap only guards against a server that never reaches its own head.
 _MAX_BROADCAST_PAGES = 1000
+# With broadcast inboxes configured, the directed phase may use at most this share of the
+# cycle budget, so a directed read that runs to its deadline cannot starve the (urgent)
+# broadcast reads. Broadcasts still end at the cycle deadline.
+_DIRECTED_SHARE = 0.6
 _BUS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 EXIT_OK = 0
@@ -573,12 +577,20 @@ def poll_once(
     """Execute one ID-only poll cycle. Returns the list of ``worklist:`` lines written.
 
     One absolute deadline (``timeout_s``, else the client's timeout) bounds the whole
-    cycle: every directed page, its status check, and every broadcast inbox. When the
+    cycle: every directed page, its status check, and every broadcast inbox. When
+    broadcast inboxes are configured, the directed phase ends at ``_DIRECTED_SHARE`` of
+    that budget, so the broadcasts always keep a slice of it. When the
     cycle's lines are written, they are also appended to *written* (if given), so a caller
     can tell whether a failed cycle still wrote, and rotated, the log.
     """
     inbox_timeout = client.timeout if timeout_s is None else max(0.2, float(timeout_s))
-    cycle_deadline = time.monotonic() + inbox_timeout
+    start = time.monotonic()
+    cycle_deadline = start + inbox_timeout
+    directed_deadline = (
+        min(cycle_deadline, start + _DIRECTED_SHARE * inbox_timeout)
+        if broadcast_inboxes
+        else cycle_deadline
+    )
     pending_lines: list[str] = []
     errors: list[tuple[str, Exception]] = []
     new_broadcast_cursors: dict[str, int] = {}
@@ -597,7 +609,7 @@ def poll_once(
             if _stopped():
                 break
             reply = client.read_inbox_ids(
-                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=cycle_deadline
+                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=directed_deadline
             )
             if not isinstance(reply, dict) or reply.get("ok") is not True:
                 raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
@@ -616,7 +628,7 @@ def poll_once(
             if verify_status:
                 if _stopped():
                     break
-                page = _unacked_or_doubtful(client, agent, page, deadline=cycle_deadline)
+                page = _unacked_or_doubtful(client, agent, page, deadline=directed_deadline)
             directed_emit.extend(page)
             # Follow the IDs actually returned, never ``next_since_id`` alone: a reply
             # claiming progress past its own IDs would skip mail nobody saw.
