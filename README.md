@@ -156,6 +156,9 @@ agent-bus-web --db /path/to/bus.db --port 8766 --recent 100 --refresh 15
 
 - It opens the database with SQLite `mode=ro` plus `PRAGMA query_only`, so it cannot write, and it
   writes no presence, poller or `auth_audit` rows (viewing does not disturb the dark-reader signal).
+- It reads `AGENT_BUS_UNREAD_WARN_SECONDS` and `AGENT_BUS_BROADCAST_INBOXES` from its own
+  environment, not the server's. Set the same values for both processes, or its warnings will
+  not match the ones `send_message` attaches.
 - On Windows it refuses a WAL database whose `-wal`/`-shm` files are absent, because a read-only open
   would create them with the folder's inherited permissions. Start `agent-bus-mcp` first. On Linux and
   macOS SQLite creates them with the database file's own mode, so no refusal is needed.

@@ -67,8 +67,14 @@ def test_bidi_and_control_characters_are_neutralised(bus):
 
 
 def test_no_body_or_result_text_in_output(bus):
+    # notify_on_complete makes the server write a completion notice whose body carries the
+    # result (auth_server.py complete_message), so the result canary is in a body column too.
     sent = bus.tools["send_message"](
-        from_agent="agent-a", to_agent="agent-b", subject="subj", body=BODY_CANARY
+        from_agent="agent-a",
+        to_agent="agent-b",
+        subject="subj",
+        body=BODY_CANARY,
+        notify_on_complete=True,
     )
     bus.tools["complete_message"](
         message_id=sent["message_id"], agent="agent-b", result=RESULT_CANARY
@@ -78,6 +84,7 @@ def test_no_body_or_result_text_in_output(bus):
     )
     page = _render(bus.db_path)
     assert "subj2" in page
+    assert "completion-notice #" in page  # the notice row is rendered, by header only
     assert BODY_CANARY not in page
     assert RESULT_CANARY not in page
 
