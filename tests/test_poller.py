@@ -2090,8 +2090,19 @@ def test_d8z7l_first_arm_survives_one_rotation_and_docs_state_the_two_rotation_l
     bus_dir = tmp_path / "twice"
     bus_dir.mkdir()
     log = bus_dir / "buswatch-agent-a-tethered.log"
-    common = ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
-              "--no-exit-summary", "--interval", "0.05", "--liveness-every", "0"]
+    common = [
+        "--seat",
+        "agent-a",
+        "--bus-dir",
+        str(bus_dir),
+        "--bus-url",
+        dead_bus,
+        "--no-exit-summary",
+        "--interval",
+        "0.05",
+        "--liveness-every",
+        "0",
+    ]
     assert exit_wake.main(common + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT
     poller.append_log_lines(log, [_stop_line(41)])
     for mid in (7, 8):  # two more cycles, each rotating: the STOP's generation is destroyed
@@ -2123,8 +2134,19 @@ def test_d8z7a_stale_cursor_from_a_removed_log_does_not_skip_the_new_log(
     assert old is not None
     assert exit_wake.save_cursor(str(cpath), old.cursor(len(old.data)))
     log.unlink()
-    common = ["--seat", "agent-a", "--bus-dir", str(bus_dir), "--bus-url", dead_bus,
-              "--no-exit-summary", "--interval", "0.05", "--liveness-every", "0"]
+    common = [
+        "--seat",
+        "agent-a",
+        "--bus-dir",
+        str(bus_dir),
+        "--bus-url",
+        dead_bus,
+        "--no-exit-summary",
+        "--interval",
+        "0.05",
+        "--liveness-every",
+        "0",
+    ]
     capsys.readouterr()
     assert exit_wake.main(common + ["--max-wait", "0"]) == exit_wake.EXIT_MAX_WAIT  # prime
     assert "stale-cursor-reset" in capsys.readouterr().err
@@ -2183,8 +2205,11 @@ def test_d8z70_timeout_below_the_minimum_is_rejected_not_raised(
         poller.IdOnlyBusClient(timeout=0.1)
     with pytest.raises(ValueError):
         poller.poll_once(
-            client=poller.IdOnlyBusClient(), agent="agent-a", state=poller.PollerState(),
-            log_path=tmp_path / "x.log", timeout_s=0.1,
+            client=poller.IdOnlyBusClient(),
+            agent="agent-a",
+            state=poller.PollerState(),
+            log_path=tmp_path / "x.log",
+            timeout_s=0.1,
         )
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "`--timeout` must be at least 0.2 seconds" in doc

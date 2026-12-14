@@ -198,9 +198,7 @@ def validate_localhost_url(bus_url: str) -> str:
 def _checked_timeout(value: float) -> float:
     timeout = float(value)
     if not MIN_TIMEOUT_S <= timeout <= MAX_TIMEOUT_S:
-        raise ValueError(
-            f"timeout must be {MIN_TIMEOUT_S:g} to {MAX_TIMEOUT_S:g} s, got {value!r}"
-        )
+        raise ValueError(f"timeout must be {MIN_TIMEOUT_S:g} to {MAX_TIMEOUT_S:g} s, got {value!r}")
     return timeout
 
 
