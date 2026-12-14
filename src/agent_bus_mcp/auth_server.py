@@ -4561,6 +4561,11 @@ class AuthenticatedBusInstance:
                                 orig_thread = item.get("thread")
                                 orig_from = str(item["from_agent"])
                                 orig_to = str(item["to_agent"])
+                                # Keep a nonzero hop on every stub so relays applying
+                                # `incoming.get("hop", 0) + 1` never restart a chain.
+                                hop_keep: dict[str, Any] = (
+                                    {"hop": item["hop"]} if "hop" in item else {}
+                                )
                                 stub: dict[str, Any] = {
                                     "id": item["id"],
                                     "ts": item["ts"],
@@ -4576,6 +4581,7 @@ class AuthenticatedBusInstance:
                                     "oversized": True,
                                     "full_bytes": item_bytes,
                                     "note": "use get_message for full content",
+                                    **hop_keep,
                                 }
                                 if _indented_item_len(stub) > item_budget:
                                     stub["from_agent"] = ""
@@ -4648,6 +4654,7 @@ class AuthenticatedBusInstance:
                                         "oversized": True,
                                         "full_bytes": item_bytes,
                                         "note": "use get_message for full content",
+                                        **hop_keep,
                                     }
                                     if _indented_item_len(minimal_with_note) <= item_budget:
                                         stub = minimal_with_note
@@ -4657,6 +4664,7 @@ class AuthenticatedBusInstance:
                                             "body_truncated": True,
                                             "oversized": True,
                                             "full_bytes": item_bytes,
+                                            **hop_keep,
                                         }
                                         if _indented_item_len(minimal_bare) <= item_budget:
                                             stub = minimal_bare

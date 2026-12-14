@@ -721,3 +721,60 @@ def test_refused_hop_writes_no_presence_and_keeps_never_seen_warning(
         assert "never been seen" in reply["delivery_warning"]
     finally:
         inst.close()
+
+
+def test_relay_recipe_on_oversized_stubs_keeps_the_chain_hop(tmp_path: Path) -> None:
+    """`incoming.get("hop", 0) + 1` must not restart a chain at hop 1 on a stub."""
+    inst = server.build_server_instance(
+        db_path=tmp_path / "relay_stub.db",
+        mode="off",
+        log_dir=tmp_path / "logs",
+        max_hops=8,
+        read_byte_budget=1000,
+    )
+    try:
+        # Full oversized stub (subject too long for the budget).
+        sent = inst.tools["send_message"](
+            from_agent="relay-a", to_agent="relay-b", subject="S" * 1200, body="b", hop=8
+        )
+        assert sent["ok"] is True
+        inbox = inst.tools["read_inbox"](agent="relay-b", unread_only=True)
+        assert inbox["ok"] is True
+        stub = inbox["messages"][0]
+        assert stub["oversized"] is True
+        assert stub["hop"] == 8
+        relayed = inst.tools["send_message"](
+            from_agent="relay-b",
+            to_agent="relay-c",
+            subject="re",
+            body="b",
+            hop=stub.get("hop", 0) + 1,
+        )
+        assert relayed["ok"] is False
+        assert relayed["error"] == "hop_limit_exceeded"
+        assert relayed["hop"] == 9
+
+        # Minimal stub (inbox name too long for the regular stub) also keeps hop.
+        long_inbox = "a" * 600
+        sent_min = inst.tools["send_message"](
+            from_agent="relay-a", to_agent=long_inbox, subject="s", body="x" * 5000, hop=8
+        )
+        assert sent_min["ok"] is True
+        inbox_min = inst.tools["read_inbox"](agent=long_inbox, unread_only=True)
+        assert inbox_min["ok"] is True
+        stub_min = inbox_min["messages"][0]
+        assert stub_min["oversized"] is True
+        assert "from_agent" not in stub_min  # the minimal representation
+        assert stub_min["hop"] == 8
+        assert len(auth_server._mcp_json_bytes(inbox_min)) <= 1000
+
+        # Zero hops stay omitted on stubs, as on full rows.
+        sent_zero = inst.tools["send_message"](
+            from_agent="relay-a", to_agent="relay-z", subject="S" * 1200, body="b"
+        )
+        assert sent_zero["ok"] is True
+        zero = inst.tools["read_inbox"](agent="relay-z", unread_only=True)
+        assert zero["messages"][0]["oversized"] is True
+        assert "hop" not in zero["messages"][0]
+    finally:
+        inst.close()
