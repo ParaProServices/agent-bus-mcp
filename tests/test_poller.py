@@ -1961,3 +1961,20 @@ def test_hermes_b1_rotation_before_the_first_arm_keeps_the_stop(
     sentinel = exit_wake.Cursor(0, 0, prior="12:ab")
     assert exit_wake.save_cursor(cpath, sentinel)
     assert exit_wake.load_cursor(cpath) == sentinel
+
+
+def test_hermes_s2_rotated_log_path_is_in_the_overlap_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hermes should-fix #2: rotation replaces ``<log>.1``, so a checkpoint or lock at that
+    path would be overwritten by the rotated worklist (or overwrite it)."""
+    monkeypatch.setattr(
+        poller.IdOnlyBusClient,
+        "read_inbox_ids",
+        lambda self, agent, **kw: {"ok": True, "agent": agent, "ids": [], "next_since_id": 0},
+    )
+    log = tmp_path / "w.log"
+    base = ["--agent", "agent-a", "--bus-dir", str(tmp_path / "bus"), "--once", "--log", str(log)]
+    for flag in ("--state", "--lock"):
+        assert poller.main(base + [flag, str(log) + ".1"]) == poller.EXIT_USAGE, flag
+    assert poller.main(base) == poller.EXIT_OK  # control

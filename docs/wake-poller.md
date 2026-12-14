@@ -103,7 +103,8 @@ The poller saves its state once at startup and exits with code 2 if it cannot,
 rather than poll without a checkpoint and re-emit the same IDs on every run. It also
 exits with code 2, leaving the file untouched, if a state file exists but cannot be read. `--log`,
 `--lock` and `--state` must name three different files (a checkpoint saved over the log
-would erase the wake it was written after); the poller exits with code 2 otherwise.
+would erase the wake it was written after), and neither `--lock` nor `--state` may be the
+rotated log `<log>.1`; the poller exits with code 2 otherwise.
 
 `--once` intentionally does **not** write a daemon liveness lock (`buswatch-<agent>.lock`),
 so a one-shot run never leaves a dead lock file behind. When pairing scheduled `--once`

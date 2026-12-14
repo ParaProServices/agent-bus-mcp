@@ -912,9 +912,11 @@ def main(argv: list[str] | None = None) -> int:
     state_path = Path(args.state) if args.state else (bus_dir / f"buswatch-{args.agent}.state.json")
     # Each file is replaced or appended to on its own schedule: a checkpoint saved over the
     # log would erase the wake line it was written after, so no two may be the same file.
+    # Rotation replaces <log>.1, so that path is reserved too.
     seen_paths: dict[str, str] = {}
     for flag, p in (
         ("--log", log_path),
+        ("the rotated log", Path(str(log_path) + ".1")),
         ("--lock", lock_path),
         ("--state", state_path),
         ("the instance lock", Path(str(lock_path) + ".instance")),
