@@ -1645,3 +1645,21 @@ def test_d6kkg_quickstart_drains_every_unread_page_before_arming() -> None:
     assert "until it returns no messages" in doc
     assert "ack each message" in doc
     assert "default 50, at most 200" in doc
+
+
+def test_d6klh_docs_say_to_reset_state_when_the_bus_database_is_replaced(
+    tmp_path: Path,
+) -> None:
+    """D6kLH: the ID-only replies carry no database identity, so a checkpoint cannot
+    detect a database replaced behind the same URL; new IDs at or below the saved
+    cursor are skipped. The docs must tell the operator to delete the state file."""
+    st = tmp_path / "s.json"
+    poller.PollerState(directed_since_id=500, bus_url=poller.DEFAULT_BUS_URL,
+                       agent="agent-a").save(st)
+    # Same URL, same seat: the checkpoint is kept, whatever database now answers.
+    kept = poller.PollerState.load(st, bus_url=poller.DEFAULT_BUS_URL, agent="agent-a")
+    assert kept.directed_since_id == 500
+
+    doc = " ".join(_DOC.read_text(encoding="utf-8").split())
+    assert "replace the bus database" in doc
+    assert "delete `<bus-dir>/buswatch-<agent>.state.json`" in doc
