@@ -1,0 +1,10 @@
+{
+  "amp.mcpServers": {
+    "agent-bus": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BUS_BEARER_TOKEN}"
+      }
+    }
+  }
+}

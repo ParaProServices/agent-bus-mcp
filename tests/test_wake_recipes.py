@@ -27,7 +27,7 @@ import pytest
 from agent_bus_mcp import exit_wake as ew
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-HARNESSES = ("opencode", "fx", "omp", "openclaw")
+HARNESSES = ("opencode", "fx", "omp", "openclaw", "amp")
 MARKER = "wake not durably consumed"
 
 
