@@ -1066,7 +1066,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         a = ap.parse_args(argv)
         pat = re.compile(a.pattern)
-    except (SystemExit, re.error):
+    except SystemExit as exc:
+        return 0 if type(exc.code) is int and exc.code == 0 else EXIT_USAGE
+    except re.error:
         return EXIT_USAGE
     if a.seat is not None and not re.fullmatch(_SEAT_RE, a.seat):
         return EXIT_USAGE

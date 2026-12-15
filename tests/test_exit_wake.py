@@ -655,6 +655,49 @@ def test_agent_flag_aliases_seat(tmp_path, capsys):
     assert "NEVER" in out_agent
 
 
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_help_exits_zero_and_prints_usage(flag, capsys):
+    rc = ew.main([flag])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "usage:" in captured.out.lower()
+    assert "--seat" in captured.out
+    assert captured.err == ""
+
+
+def test_help_cli_subprocess_exits_zero():
+    import os
+    import subprocess
+    from pathlib import Path
+
+    env = dict(os.environ, PYTHONPATH=str(Path(ew.__file__).resolve().parents[1]))
+    proc = subprocess.run(
+        [sys.executable, "-m", "agent_bus_mcp.exit_wake", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "usage:" in proc.stdout.lower()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--not-a-real-flag"],
+        ["--max-wait", "not-a-number"],
+        ["--log", "a.log", "--cursor", "a.json", "--pattern", "["],
+        [],
+    ],
+    ids=["unknown-flag", "bad-float", "bad-regex", "missing-required"],
+)
+def test_usage_errors_still_return_exit_usage(argv, capsys):
+    rc = ew.main(argv)
+    capsys.readouterr()
+    assert rc == ew.EXIT_USAGE
+
+
 def test_exit_wake_has_no_internal_fleet_jargon():
     from pathlib import Path
 
