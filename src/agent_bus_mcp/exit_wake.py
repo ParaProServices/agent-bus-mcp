@@ -161,6 +161,9 @@ _LOCK_READ_PAUSE_S = 0.1
 
 
 HEAD_BYTES = 64
+# Windows ReFS exposes 128-bit file IDs in os.stat().st_ino; max uint128 is 39 decimal digits.
+_MAX_INO_DIGITS = len(str((1 << 128) - 1))  # 39
+_PRIOR_RE = re.compile(rf"[0-9]{{1,{_MAX_INO_DIGITS}}}:(?:[0-9a-f]{{2}}){{0,{HEAD_BYTES}}}")
 
 
 @dataclass(frozen=True)
@@ -213,8 +216,8 @@ def load_cursor(path: str) -> Cursor | None:
     if prior is not None and not (
         ino == 0
         and isinstance(prior, str)
-        and len(prior) <= 24 + 2 * HEAD_BYTES
-        and re.fullmatch(r"[0-9]+:(?:[0-9a-f]{2})*", prior)
+        and len(prior) <= _MAX_INO_DIGITS + 1 + 2 * HEAD_BYTES
+        and _PRIOR_RE.fullmatch(prior)
     ):
         return None
     return Cursor(ino, off, head, prior)

@@ -63,6 +63,56 @@ def test_single_instance_os_lock(tmp_path):
     ew.release_instance_lock(fd2)
 
 
+@pytest.mark.parametrize(
+    "prior",
+    [
+        f"{(1 << 128) - 1}:{'ab' * ew.HEAD_BYTES}",
+        f"{(1 << 128) - 1}:",
+        f"300036569060046962677514247:{'cd' * ew.HEAD_BYTES}",
+    ],
+    ids=["max-uint128-full-head", "max-uint128-empty-head", "27-digit-refs-full-head"],
+)
+def test_sentinel_prior_round_trips_128_bit_refs_ino(tmp_path, prior):
+    cursor_file = tmp_path / "refs.cursor.json"
+    saved = ew.Cursor(0, 0, prior=prior)
+    assert ew.save_cursor(str(cursor_file), saved) is True
+    assert ew.load_cursor(str(cursor_file)) == saved
+
+
+@pytest.mark.parametrize(
+    "bad_prior",
+    [
+        f"{'9' * 40}:ab",
+        f"{'9' * 40}:",
+        f"{(1 << 128) - 1}:zz",
+        f"{(1 << 128) - 1}:AB",
+        f"{(1 << 128) - 1}:abc",
+        f"1:{'ab' * (ew.HEAD_BYTES + 1)}",
+        ":ab",
+        "1:ab\n",
+        "12345",
+    ],
+    ids=[
+        "40-digit-ino-short-head",
+        "40-digit-ino-empty-head",
+        "non-hex-head",
+        "uppercase-hex-head",
+        "odd-hex-head",
+        "oversized-head-short-ino",
+        "empty-ino",
+        "trailing-newline",
+        "missing-colon",
+    ],
+)
+def test_sentinel_prior_rejects_oversized_or_malformed_values(tmp_path, bad_prior):
+    cursor_file = tmp_path / "bad_prior.cursor.json"
+    cursor_file.write_text(
+        json.dumps({"ino": 0, "offset": 0, "prior": bad_prior}),
+        encoding="utf-8",
+    )
+    assert ew.load_cursor(str(cursor_file)) is None
+
+
 def test_broadcast_allowlist_parity_between_server_and_exit_wake():
     """Server and exit_wake broadcast wake allowlists must stay identical."""
     assert srv.BROADCAST_WAKE_THREADS == ew.WAKE_THREADS
