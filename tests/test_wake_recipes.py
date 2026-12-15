@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,50 @@ def _powershell_block(text: str) -> str:
     blocks = re.findall(r"```powershell\n(.*?)```", text, re.S)
     assert len(blocks) == 1, f"expected one powershell block, found {len(blocks)}"
     return blocks[0]
+
+
+def _bash_wake_block(text: str) -> str:
+    blocks = [
+        b
+        for b in re.findall(r"```bash\n(.*?)```", text, re.S)
+        if "while :; do" in b and "agent-bus-exit-wake" in b
+    ]
+    assert len(blocks) == 1, f"expected one bash wake-loop block, found {len(blocks)}"
+    return blocks[0]
+
+
+def _find_bash() -> str | None:
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        for raw in (
+            os.environ.get("GIT_BASH"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            shutil.which("bash"),
+        ):
+            if raw and raw not in candidates:
+                candidates.append(raw)
+    else:
+        found = shutil.which("bash")
+        if found:
+            candidates.append(found)
+
+    for cand in candidates:
+        if not os.path.isfile(cand):
+            continue
+        if sys.platform == "win32" and cand.lower().endswith(r"\system32\bash.exe"):
+            continue
+        try:
+            probe = subprocess.run([cand, "-c", "true"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            return cand
+    return None
+
+
+_BASH = _find_bash()
+pytestmark_bash = pytest.mark.skipif(not _BASH, reason="no usable bash on this runner")
 
 
 # --- one marker ---------------------------------------------------------------------------
@@ -78,9 +123,14 @@ def test_unsaved_wake_prints_the_exported_marker(tmp_path, monkeypatch, capsys) 
 
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_every_bash_loop_greps_the_exported_marker(harness: str) -> None:
-    greps = re.findall(r"grep -q '([^']*)'", _readme(harness))
+    readme = _readme(harness)
+    greps = re.findall(r"grep -q '([^']*)'", readme)
     assert greps, f"{harness}: no grep -q in the wake loop"
     assert set(greps) == {ew.WAKE_NOT_DURABLE_MARKER}
+    block = _bash_wake_block(readme)
+    assert "prev_not_durable=0" in block
+    assert '[ "$rc" -eq 0 ] && [ "$prev_not_durable" -eq 1 ] && [ "$out" = "$prev_wake" ]' in block
+    assert '[ "$rc" -eq 0 ] && prev_wake=$out && prev_not_durable=$not_durable' in block
 
 
 # --- the PowerShell recipe, read ----------------------------------------------------------
@@ -95,15 +145,16 @@ def test_opencode_powershell_recipe_follows_the_loop_rule() -> None:
     assert block.count("$global:LASTEXITCODE = -1") == 2
     assert "if ($rc -notin 0, 1, 6) {" in block
     assert f"Select-String -Quiet -SimpleMatch '{ew.WAKE_NOT_DURABLE_MARKER}'" in block
+    assert "$prevNotDurable = $false" in block
     assert "[Math]::Min(60, $stall * 10)" in block
     assert "[buswake] harness turn failed 3 times -- stopping" in block
     assert '$wakeText = $out -join "`n"' in block
     assert (
-        "-and $null -ne $prev -and "
+        "-and $prevNotDurable -and $null -ne $prev -and "
         "[string]::Equals($wakeText, $prev, [StringComparison]::Ordinal)) {"
     ) in block
     assert "-ceq" not in block
-    assert "if ($rc -eq 0) { $prev = $wakeText }" in block
+    assert "if ($rc -eq 0) { $prev = $wakeText; $prevNotDurable = $notDurable }" in block
     assert '"$out" -eq' not in block
     assert "&&" not in block
 
@@ -124,7 +175,12 @@ outs = json.loads(os.environ.get("STUB_OUTS", "null")) or [
     '2026-12-11T00:00:00Z worklist: {"agent":"alice","message_ids":[1]}'
 ]
 sys.stdout.write(outs[min(n, len(outs) - 1)] + "\\n")
-print(os.environ.get("STUB_ERR_LINE", "[buswake] stub stderr line"), file=sys.stderr)
+err_lines = json.loads(os.environ.get("STUB_ERR_LINES", "null"))
+if err_lines is not None:
+    err = err_lines[min(n, len(err_lines) - 1)]
+else:
+    err = os.environ.get("STUB_ERR_LINE", "[buswake] stub stderr line")
+print(err, file=sys.stderr)
 sys.exit(int(codes[0]) if codes else 2)
 """
 
@@ -149,12 +205,79 @@ def _write_stub(bin_dir: Path, name: str, body: str) -> None:
         exe.chmod(0o755)
 
 
+def _run_bash_recipe(
+    harness: str,
+    tmp_path: Path,
+    seq: str,
+    *,
+    err_lines: list[str] | None = None,
+    outs: list[str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], int, list[str]]:
+    assert _BASH is not None
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    # Run with cwd=work and relative ./ paths so spaces in tmp_path never split
+    # the unquoted /path/to/ placeholders in the README snippet.
+    block = _bash_wake_block(_readme(harness)).replace("/path/to/", "./")
+    recipe = tmp_path / f"{harness}_recipe.sh"
+    recipe.write_text(block, encoding="utf-8", newline="\n")
+    calls_file = tmp_path / "calls.txt"
+    calls_file.write_text("0\n", encoding="ascii", newline="\n")
+    turn_log = tmp_path / "turns.txt"
+    turn_log.write_text("", encoding="ascii")
+    sleep_log = tmp_path / "sleeps.txt"
+    sleep_log.write_text("", encoding="ascii")
+    eff_outs = outs or ['2026-12-11T00:00:00Z worklist: {"agent":"alice","message_ids":[1]}']
+    eff_errs = err_lines or ["[buswake] stub stderr line"]
+    codes_decl = " ".join(shlex.quote(c) for c in seq.split())
+    outs_decl = " ".join(shlex.quote(o) for o in eff_outs)
+    errs_decl = " ".join(shlex.quote(e) for e in eff_errs)
+    # Define waiter, harness CLI, and sleep as bash functions in a wrapper that
+    # sources the verbatim recipe block. Call index lives in a file because
+    # `out=$(agent-bus-exit-wake ...)` runs in a subshell.
+    runner = tmp_path / f"{harness}_run.sh"
+    runner.write_text(
+        f"_STUB_CODES=({codes_decl})\n"
+        f"_STUB_OUTS=({outs_decl})\n"
+        f"_STUB_ERRS=({errs_decl})\n"
+        f"agent-bus-exit-wake() {{\n"
+        f"  local idx=0\n"
+        f"  read -r idx < {shlex.quote(calls_file.as_posix())} || idx=0\n"
+        f"  printf '%s\\n' $((idx + 1)) > {shlex.quote(calls_file.as_posix())}\n"
+        f"  local oi=$idx\n"
+        f'  [ "$oi" -ge "${{#_STUB_OUTS[@]}}" ] && oi=$((${{#_STUB_OUTS[@]}} - 1))\n'
+        f"  local ei=$idx\n"
+        f'  [ "$ei" -ge "${{#_STUB_ERRS[@]}}" ] && ei=$((${{#_STUB_ERRS[@]}} - 1))\n'
+        f"  local rc=2\n"
+        f'  [ "$idx" -lt "${{#_STUB_CODES[@]}}" ] && rc="${{_STUB_CODES[$idx]}}"\n'
+        f"  printf '%s\\n' \"${{_STUB_OUTS[$oi]}}\"\n"
+        f"  printf '%s\\n' \"${{_STUB_ERRS[$ei]}}\" >&2\n"
+        f'  return "$rc"\n'
+        f"}}\n"
+        f"{harness}() {{ printf 'turn\\n' >> {shlex.quote(turn_log.as_posix())}; }}\n"
+        f'sleep() {{ printf "%s\\n" "$*" >> {shlex.quote(sleep_log.as_posix())}; }}\n'
+        f". {shlex.quote(recipe.as_posix())}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    proc = subprocess.run(
+        [_BASH, runner.as_posix()],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    sleeps = [ln for ln in sleep_log.read_text(encoding="ascii").splitlines() if ln]
+    return proc, turn_log.read_text(encoding="ascii").count("turn"), sleeps
+
+
 def _run_recipe(
     shell: str,
     tmp_path: Path,
     seq: str,
     *,
     err_line: str | None = None,
+    err_lines: list[str] | None = None,
     outs: list[str] | None = None,
     on_path: bool = True,
     work_dir: Path | None = None,
@@ -187,6 +310,8 @@ def _run_recipe(
         assert shutil.which("agent-bus-exit-wake", path=env["PATH"]) is None
     if err_line is not None:
         env["STUB_ERR_LINE"] = err_line
+    if err_lines is not None:
+        env["STUB_ERR_LINES"] = json.dumps(err_lines)
     if outs is not None:
         env["STUB_OUTS"] = json.dumps(outs)
     argv = [shutil.which(shell) or shell, "-NoProfile", "-NonInteractive"]
@@ -264,7 +389,7 @@ def test_powershell_replay_comparison_is_ordinal(shell, setup, expected, tmp_pat
     # The replay check, cut from the recipe and evaluated on its own. A linguistic
     # comparison (-ceq) calls a wake that differs only by a soft hyphen a replay.
     block = _powershell_block(_readme("opencode"))
-    match = re.search(r"-SimpleMatch '[^']*' \$err\) -and (.+)\) \{\n", block)
+    match = re.search(r"-and \$prevNotDurable -and (.+)\) \{\n", block)
     assert match, "replay condition not found"
     script = tmp_path / "cmp.ps1"
     script.write_text(
@@ -292,3 +417,152 @@ def test_powershell_recipe_stops_when_the_err_file_cannot_be_opened(shell, tmp_p
     out = proc.stdout + proc.stderr
     assert ran == 0, out
     assert "[buswake] cannot open" in out and "-- stopping" in out, out
+
+
+_MARKER_ERR = (
+    f"[buswake] {ew.WAKE_NOT_DURABLE_MARKER} (cursor not saved); the next arm may replay it"
+)
+_OK_ERR = "[buswake] ok"
+
+
+@pytestmark_shells
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_powershell_recipe_suppresses_recovery_replay_after_non_durable_wake(
+    shell, tmp_path
+) -> None:
+    # Arm 1 delivers wake A without saving cursor (marker); Arm 2 replays wake A after
+    # storage recovers (no marker). Must not run a second turn or stall-sleep.
+    proc, ran, elapsed = _run_recipe(
+        shell,
+        tmp_path,
+        "0 0 2",
+        outs=["surfaced: A", "surfaced: A"],
+        err_lines=[_MARKER_ERR, _OK_ERR, _OK_ERR],
+    )
+    assert ran == 1, proc.stdout + proc.stderr
+    assert elapsed < 9.5, elapsed
+
+
+@pytestmark_shells
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_powershell_recipe_clears_non_durable_state_after_recovery_replay(shell, tmp_path) -> None:
+    # After the recovery replay consumes wake A durably, a later genuinely new identical
+    # line must run its own turn.
+    proc, ran, elapsed = _run_recipe(
+        shell,
+        tmp_path,
+        "0 0 0 2",
+        outs=["surfaced: A", "surfaced: A", "surfaced: A"],
+        err_lines=[_MARKER_ERR, _OK_ERR, _OK_ERR, _OK_ERR],
+    )
+    assert ran == 2, proc.stdout + proc.stderr
+    assert elapsed < 9.5, elapsed
+
+
+@pytestmark_shells
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_powershell_recipe_runs_non_durable_wake_after_durable_identical_wake(
+    shell, tmp_path
+) -> None:
+    # Arm 1 was durable, so an identical wake on Arm 2 whose save fails is a new wake, not a replay.
+    proc, ran, elapsed = _run_recipe(
+        shell,
+        tmp_path,
+        "0 0 2",
+        outs=["surfaced: A", "surfaced: A"],
+        err_lines=[_OK_ERR, _MARKER_ERR, _OK_ERR],
+    )
+    assert ran == 2, proc.stdout + proc.stderr
+    assert elapsed < 9.5, elapsed
+
+
+# --- the five bash recipes, executed (#56) ------------------------------------------------
+
+
+@pytestmark_bash
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_bash_recipe_suppresses_recovery_replay_after_non_durable_wake(harness, tmp_path) -> None:
+    # Arm 1: wake A, cursor save fails (marker). Arm 2: wake A replayed after storage recovers
+    # (no marker). Must suppress the redundant turn and re-arm without sleeping.
+    proc, ran, sleeps = _run_bash_recipe(
+        harness,
+        tmp_path,
+        "0 0 2",
+        outs=["surfaced: A", "surfaced: A"],
+        err_lines=[_MARKER_ERR, _OK_ERR, _OK_ERR],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[buswake] waiter exited rc=2 -- stopping" in proc.stderr
+    assert ran == 1, proc.stdout + proc.stderr
+    assert sleeps == [], sleeps
+
+
+@pytestmark_bash
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_bash_recipe_clears_non_durable_state_after_recovery_replay(harness, tmp_path) -> None:
+    # Arm 1: marked A (turn 1). Arm 2: unmarked A (recovery replay, suppressed, clears flag).
+    # Arm 3: unmarked A (new wake -> turn 2).
+    proc, ran, sleeps = _run_bash_recipe(
+        harness,
+        tmp_path,
+        "0 0 0 2",
+        outs=["surfaced: A", "surfaced: A", "surfaced: A"],
+        err_lines=[_MARKER_ERR, _OK_ERR, _OK_ERR, _OK_ERR],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[buswake] waiter exited rc=2 -- stopping" in proc.stderr
+    assert ran == 2, proc.stdout + proc.stderr
+    assert sleeps == [], sleeps
+
+
+@pytestmark_bash
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_bash_recipe_backs_off_repeated_non_durable_replays_then_recovers(
+    harness, tmp_path
+) -> None:
+    # Arm 1: marked A (turn 1). Arm 2 & 3: marked A (backoff 10s, 20s).
+    # Arm 4: unmarked A (recovered replay: no turn, no sleep).
+    proc, ran, sleeps = _run_bash_recipe(
+        harness,
+        tmp_path,
+        "0 0 0 0 2",
+        outs=["surfaced: A", "surfaced: A", "surfaced: A", "surfaced: A"],
+        err_lines=[_MARKER_ERR, _MARKER_ERR, _MARKER_ERR, _OK_ERR, _OK_ERR],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[buswake] waiter exited rc=2 -- stopping" in proc.stderr
+    assert ran == 1, proc.stdout + proc.stderr
+    assert sleeps == ["10", "20"], sleeps
+
+
+@pytestmark_bash
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_bash_recipe_runs_different_wake_after_non_durable_wake(harness, tmp_path) -> None:
+    proc, ran, sleeps = _run_bash_recipe(
+        harness,
+        tmp_path,
+        "0 0 2",
+        outs=["surfaced: A", "surfaced: B"],
+        err_lines=[_MARKER_ERR, _OK_ERR, _OK_ERR],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[buswake] waiter exited rc=2 -- stopping" in proc.stderr
+    assert ran == 2, proc.stdout + proc.stderr
+    assert sleeps == [], sleeps
+
+
+@pytestmark_bash
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_bash_recipe_runs_non_durable_wake_after_durable_identical_wake(harness, tmp_path) -> None:
+    # Arm 1 was durable, so Arm 2 (marked) is a new wake and must run its own turn.
+    proc, ran, sleeps = _run_bash_recipe(
+        harness,
+        tmp_path,
+        "0 0 2",
+        outs=["surfaced: A", "surfaced: A"],
+        err_lines=[_OK_ERR, _MARKER_ERR, _OK_ERR],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[buswake] waiter exited rc=2 -- stopping" in proc.stderr
+    assert ran == 2, proc.stdout + proc.stderr
+    assert sleeps == [], sleeps
