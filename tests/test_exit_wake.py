@@ -783,6 +783,176 @@ def test_proc_ctime_linux_handles_non_utf8_comm_and_malformed_stat(tmp_path, mon
     assert ew._proc_ctime(1234) is None
 
 
+def test_load_cursor_propagates_non_missing_oserror(tmp_path, monkeypatch):
+    import builtins
+
+    missing = tmp_path / "missing.cursor.json"
+    assert ew.load_cursor(str(missing)) is None
+
+    bad_json = tmp_path / "bad.cursor.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    assert ew.load_cursor(str(bad_json)) is None
+
+    bad_utf8 = tmp_path / "bad_utf8.cursor.json"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    assert ew.load_cursor(str(bad_utf8)) is None
+
+    locked = tmp_path / "locked.cursor.json"
+    locked.write_text('{"ino": 1, "offset": 0}', encoding="utf-8")
+    real_open = builtins.open
+
+    def _raise_perm(path, *args, **kwargs):
+        if os.path.abspath(str(path)) == os.path.abspath(str(locked)):
+            raise PermissionError(13, "sharing violation")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _raise_perm)
+    monkeypatch.setattr(ew, "open_shared", _raise_perm)
+    with pytest.raises(PermissionError):
+        ew.load_cursor(str(locked))
+
+    # A FileNotFoundError raised during read() after open_shared() succeeds must
+    # propagate as OSError rather than masquerading as a missing cursor file.
+    class _FailingReadHandle:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self):
+            raise FileNotFoundError(2, "read failed after open")
+
+    monkeypatch.setattr(ew, "open_shared", lambda _p: _FailingReadHandle())
+    with pytest.raises(FileNotFoundError):
+        ew.load_cursor(str(locked))
+
+
+def test_wait_retries_transient_cursor_read_error_and_delivers_pending_wake(
+    tmp_path, monkeypatch, capsys
+):
+    import builtins
+
+    log = tmp_path / "watch.log"
+    cursor_file = tmp_path / "watch.cursor.json"
+    log.write_text("line1\n", encoding="utf-8")
+    snap = ew._snap(str(log))
+    assert snap is not None
+    saved = snap.cursor(len(snap.data))
+    assert ew.save_cursor(str(cursor_file), saved) is True
+
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write('2026-12-15T00:00:00Z [pid 1] worklist: {"agent":"agent-a","message_ids":[42]}\n')
+
+    real_open = builtins.open
+    real_open_shared = ew.open_shared
+    attempts = {"cursor": 0}
+
+    def _flaky_open(path, *args, **kwargs):
+        if os.path.abspath(str(path)) == os.path.abspath(str(cursor_file)):
+            attempts["cursor"] += 1
+            if attempts["cursor"] == 1:
+                raise PermissionError(13, "transient sharing violation")
+        return real_open(path, *args, **kwargs)
+
+    def _flaky_open_shared(path):
+        if os.path.abspath(path) == os.path.abspath(str(cursor_file)):
+            attempts["cursor"] += 1
+            if attempts["cursor"] == 1:
+                raise PermissionError(13, "transient sharing violation")
+        return real_open_shared(path)
+
+    monkeypatch.setattr(builtins, "open", _flaky_open)
+    monkeypatch.setattr(ew, "open_shared", _flaky_open_shared)
+    rc = ew.main(
+        [
+            "--log",
+            str(log),
+            "--cursor",
+            str(cursor_file),
+            "--interval",
+            "0.01",
+            "--max-wait",
+            "0.2",
+        ]
+    )
+    out, err = capsys.readouterr()
+    assert rc == ew.EXIT_WOKE
+    assert "42" in out
+    assert "cursor-unreadable:PermissionError" in err
+    assert "resync:first-run" not in err
+    assert attempts["cursor"] >= 2
+
+
+def test_wait_persistent_cursor_read_error_never_overwrites_persisted_cursor(
+    tmp_path, monkeypatch, capsys
+):
+    import builtins
+
+    log = tmp_path / "watch.log"
+    cursor_file = tmp_path / "watch.cursor.json"
+    log.write_text("line1\n", encoding="utf-8")
+    snap = ew._snap(str(log))
+    assert snap is not None
+    saved = snap.cursor(len(snap.data))
+    assert ew.save_cursor(str(cursor_file), saved) is True
+    original_bytes = cursor_file.read_bytes()
+
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write('2026-12-15T00:00:00Z [pid 1] worklist: {"agent":"agent-a","message_ids":[42]}\n')
+
+    real_open = builtins.open
+    real_open_shared = ew.open_shared
+    attempts = {"cursor": 0}
+    now = [0.0]
+
+    def _next_err():
+        attempts["cursor"] += 1
+        if attempts["cursor"] % 2 == 1:
+            return PermissionError(13, "persistent lock")
+        return OSError(5, "transient io error")
+
+    def _always_locked_open(path, *args, **kwargs):
+        if os.path.abspath(str(path)) == os.path.abspath(str(cursor_file)):
+            raise _next_err()
+        return real_open(path, *args, **kwargs)
+
+    def _always_locked_shared(path):
+        if os.path.abspath(path) == os.path.abspath(str(cursor_file)):
+            raise _next_err()
+        return real_open_shared(path)
+
+    monkeypatch.setattr(ew.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ew.time, "sleep", lambda dt: now.__setitem__(0, now[0] + max(0.0, dt)))
+    monkeypatch.setattr(builtins, "open", _always_locked_open)
+    monkeypatch.setattr(ew, "open_shared", _always_locked_shared)
+    rc = ew.main(
+        [
+            "--log",
+            str(log),
+            "--cursor",
+            str(cursor_file),
+            "--interval",
+            "1.0",
+            "--max-wait",
+            "5.0",
+        ]
+    )
+    out, err = capsys.readouterr()
+    assert rc == ew.EXIT_MAX_WAIT
+    assert out == ""
+    assert attempts["cursor"] >= 5
+    # Each cursor-unreadable error type is emitted at most once per wait, even when alternating.
+    assert err.count("cursor-unreadable:PermissionError") == 1
+    assert err.count("cursor-unreadable:OSError") == 1
+    assert "resync:first-run" not in err
+    # Persisted cursor on disk must remain intact (never overwritten with EOF).
+    monkeypatch.setattr(builtins, "open", real_open)
+    monkeypatch.setattr(ew, "open_shared", real_open_shared)
+    assert cursor_file.read_bytes() == original_bytes
+    assert ew.load_cursor(str(cursor_file)) == saved
+
+
 def test_exit_wake_has_no_internal_fleet_jargon():
     from pathlib import Path
 

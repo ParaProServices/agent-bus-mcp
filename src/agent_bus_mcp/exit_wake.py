@@ -195,9 +195,14 @@ class Cursor:
 
 def load_cursor(path: str) -> Cursor | None:
     try:
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
+        f = open_shared(path)
+    except FileNotFoundError:
+        return None
+    with f:
+        raw = f.read()
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
         return None
     ino, off = (
         d.get("ino") if isinstance(d, dict) else None,
@@ -1919,61 +1924,78 @@ def _wait(
     hb: Heartbeat | None = None,
     woke: list[str] | None = None,
 ) -> int:
-    cursor = load_cursor(cursor_path)
- # What the cursor file holds. An idle poll re-saves only a cursor that differs from it:
- # each save creates a temp file, and on C: every created file leaves fltmgr FMfn entries
- # in paged pool until reboot. A failed save leaves this unchanged, so the next poll retries.
-    on_disk = cursor
+    cursor: Cursor | None = None
+    # What the cursor file holds. An idle poll re-saves only a cursor that differs from it:
+    # each save creates a temp file, and on C: every created file leaves fltmgr FMfn entries
+    # in paged pool until reboot. A failed save leaves this unchanged, so the next poll retries.
+    on_disk: Cursor | None = None
+    cursor_loaded = False
+    logged_cursor_errs: set[str] = set()
     start = time.monotonic()
     deadline = start + a.max_wait
     next_liveness = (
         start  # checked on the first poll: a dead watcher is reported at arm time
     )
     while True:
-        hits, cursor, note = step(log, cursor, pat)
-        if note:
-            print(f"[buswake] {note}", file=sys.stderr)
-        if hits and a.seat and a.ack_filter:
- # only seat-inbox hits are ack-checked. A machine row's acked flag is
- # the whole fleet's, so machine hits go on to the broadcast allowlist untouched.
-            split = split_machine_hits(hits)
-            if split is not None and split[1]:
-                skip, why = all_already_acked(split[1], a.bus_url)
+        if not cursor_loaded:
+            try:
+                cursor = load_cursor(cursor_path)
+            except OSError as exc:
+                err_name = type(exc).__name__
+                if err_name not in logged_cursor_errs:
+                    print(
+                        f"[buswake] cursor-unreadable:{err_name}",
+                        file=sys.stderr,
+                    )
+                    logged_cursor_errs.add(err_name)
+            else:
+                on_disk = cursor
+                cursor_loaded = True
+        if cursor_loaded:
+            hits, cursor, note = step(log, cursor, pat)
+            if note:
+                print(f"[buswake] {note}", file=sys.stderr)
+            if hits and a.seat and a.ack_filter:
+                # only seat-inbox hits are ack-checked. A machine row's acked flag is
+                # the whole fleet's, so machine hits go on to the broadcast allowlist untouched.
+                split = split_machine_hits(hits)
+                if split is not None and split[1]:
+                    skip, why = all_already_acked(split[1], a.bus_url)
+                    if why:
+                        print(f"[buswake] {why}", file=sys.stderr)
+                    if skip:
+                        hits = split[0]  # consumed: the cursor below moves past them
+            if hits and a.seat and a.broadcast_filter:
+                quiet, why = all_pull_only_broadcasts(hits, a.bus_url)
                 if why:
                     print(f"[buswake] {why}", file=sys.stderr)
-                if skip:
-                    hits = split[0]  # consumed: the cursor below moves past them
-        if hits and a.seat and a.broadcast_filter:
-            quiet, why = all_pull_only_broadcasts(hits, a.bus_url)
-            if why:
-                print(f"[buswake] {why}", file=sys.stderr)
-            if quiet:
-                hits = []  # pull-only: the waiter never acks; each seat's scan reads it
-        if hits:
-            for h in hits:
-                print(h)
-            sys.stdout.flush()
-            if woke is not None:
-                woke.extend(hits)
-            saved = cursor is not None and save_cursor(cursor_path, cursor) is True
-            if hb is not None:
-                # The Stop hook exempts a wake from its suppressors only if it was durably
-                # consumed AND is not the event it last blocked. A cursor that could not be
-                # saved means the next arm replays these same lines, and a replay is not a new wake.
-                hb.rec["wake_event"] = hashlib.sha256(
-                    "\n".join(hits).encode("utf-8")
-                ).hexdigest()
-                hb.rec["wake_consumed"] = saved
-            if not saved:  # still delivered above: storage trouble never drops a wake
-                print(
-                    f"[buswake] {WAKE_NOT_DURABLE_MARKER} (cursor not saved); "
-                    "the next arm may replay it",
-                    file=sys.stderr,
-                )
-            return EXIT_WOKE
-        if cursor is not None and cursor != on_disk:
-            if save_cursor(cursor_path, cursor) is True:
-                on_disk = cursor
+                if quiet:
+                    hits = []  # pull-only: the waiter never acks; each seat's scan reads it
+            if hits:
+                for h in hits:
+                    print(h)
+                sys.stdout.flush()
+                if woke is not None:
+                    woke.extend(hits)
+                saved = cursor is not None and save_cursor(cursor_path, cursor) is True
+                if hb is not None:
+                    # The Stop hook exempts a wake from its suppressors only if it was durably
+                    # consumed AND is not the event it last blocked. A cursor that could not be
+                    # saved means the next arm replays these same lines, and a replay is not a new wake.
+                    hb.rec["wake_event"] = hashlib.sha256(
+                        "\n".join(hits).encode("utf-8")
+                    ).hexdigest()
+                    hb.rec["wake_consumed"] = saved
+                if not saved:  # still delivered above: storage trouble never drops a wake
+                    print(
+                        f"[buswake] {WAKE_NOT_DURABLE_MARKER} (cursor not saved); "
+                        "the next arm may replay it",
+                        file=sys.stderr,
+                    )
+                return EXIT_WOKE
+            if cursor is not None and cursor != on_disk:
+                if save_cursor(cursor_path, cursor) is True:
+                    on_disk = cursor
         if a.owner_pid is not None and not _pid_alive(a.owner_pid):
             return EXIT_OWNER_GONE
         if lock and time.monotonic() >= next_liveness:
