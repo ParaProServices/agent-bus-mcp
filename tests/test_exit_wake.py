@@ -748,6 +748,41 @@ def test_usage_errors_still_return_exit_usage(argv, capsys):
     assert rc == ew.EXIT_USAGE
 
 
+def test_proc_ctime_linux_handles_non_utf8_comm_and_malformed_stat(tmp_path, monkeypatch):
+    from pathlib import Path as RealPath
+
+    stat_file = tmp_path / "stat"
+    tail_18 = b" ".join(str(i).encode() for i in range(1, 19))
+
+    monkeypatch.setattr(ew.sys, "platform", "linux")
+    monkeypatch.setattr(
+        ew,
+        "Path",
+        lambda p: stat_file if p == "/proc/1234/stat" else RealPath(p),
+    )
+
+    # Non-UTF-8 byte in comm of a live process must parse starttime instead of crashing.
+    stat_file.write_bytes(b"1234 (worker-\xff) S " + tail_18 + b" 424242 0\n")
+    assert ew._proc_ctime(1234) == 424242
+    assert ew._pid_alive(1234) is True
+
+    # Parentheses + invalid UTF-8 inside comm still find the final ')'.
+    stat_file.write_bytes(b"1234 (worker-\xff (sub)) S " + tail_18 + b" 987654 0\n")
+    assert ew._proc_ctime(1234) == 987654
+
+    # Zombie with invalid UTF-8 comm returns None.
+    stat_file.write_bytes(b"1234 (worker-\xff) Z " + tail_18 + b" 424242 0\n")
+    assert ew._proc_ctime(1234) is None
+
+    # Malformed stat missing ')' returns None (must not slice from index 1).
+    stat_file.write_bytes(b"1234 S " + tail_18 + b" 424242 0\n")
+    assert ew._proc_ctime(1234) is None
+
+    # Truncated field list returns None.
+    stat_file.write_bytes(b"1234 (worker-\xff) S 1 2 3\n")
+    assert ew._proc_ctime(1234) is None
+
+
 def test_exit_wake_has_no_internal_fleet_jargon():
     from pathlib import Path
 
