@@ -1568,3 +1568,185 @@ def test_read_changelog_single_thread_fast_path(tmp_path: Path) -> None:
         asyncio.run(_run())
     finally:
         inst.close()
+
+
+def test_enforced_ack_and_complete_survive_post_commit_touch_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Post-commit _touch SQLite errors are logged and never turn committed ack/complete into errors."""
+    import contextlib
+    import logging
+
+    db = _private_dir(tmp_path, "db_touch_err") / "bus.db"
+    key_dir = _private_dir(tmp_path, "keys_touch_err")
+    reg_path = key_dir / "auth_keys.json"
+    tok_a, rec_a, _ = auth_server.mint_token(seat="seat-a")
+    tok_b, rec_b, _ = auth_server.mint_token(seat="seat-b")
+    auth_server.write_auth_keys_file(reg_path, [rec_a, rec_b])
+
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=reg_path,
+        log_dir=_private_dir(tmp_path, "logs_touch_err"),
+        mode="enforce",
+        port=18796,
+    )
+    orig_conn = inst._conn
+    fail_presence_writes = {"enabled": False}
+
+    class _PresenceLockingConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            if fail_presence_writes["enabled"] and "INTO presence" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    @contextlib.contextmanager
+    def _wrapped_conn():
+        with orig_conn() as c:
+            yield _PresenceLockingConn(c)
+
+    monkeypatch.setattr(inst, "_conn", _wrapped_conn)
+    try:
+
+        async def _run() -> None:
+            async with inst.lifespan():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=inst.asgi_app),
+                    base_url="http://127.0.0.1:18796",
+                ) as client:
+                    sent = await _call_tool(
+                        client,
+                        token=tok_a,
+                        name="send_message",
+                        arguments={
+                            "from_agent": "seat-a",
+                            "to_agent": "seat-b",
+                            "subject": "touch lock test",
+                            "body": "hello",
+                            "notify_on_complete": True,
+                        },
+                        host="127.0.0.1:18796",
+                    )
+                    assert sent["ok"] is True
+                    mid = sent["message_id"]
+
+                    fail_presence_writes["enabled"] = True
+                    with caplog.at_level(logging.WARNING, logger="bus_auth_server"):
+                        ack_res = await _call_tool(
+                            client,
+                            token=tok_b,
+                            name="ack_message",
+                            arguments={"message_id": mid},
+                            host="127.0.0.1:18796",
+                        )
+                        comp_res = await _call_tool(
+                            client,
+                            token=tok_b,
+                            name="complete_message",
+                            arguments={"message_id": mid, "result": "verified"},
+                            host="127.0.0.1:18796",
+                        )
+
+                    assert ack_res == {
+                        "ok": True,
+                        "message_id": mid,
+                        "newly_acked": 1,
+                    }
+                    assert comp_res["ok"] is True
+                    assert comp_res["message_id"] == mid
+                    assert comp_res["completed"] is True
+                    assert comp_res["notified"] is True
+                    assert isinstance(comp_res.get("completion_notice_id"), int)
+
+                    # Non-post-commit callers (default swallow_errors=False) still propagate.
+                    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                        inst._touch("seat-b")
+
+                    # Clock failure inside _touch is also caught when swallow_errors=True.
+                    # Replace auth_server.time with a stub (not time.time globally) so stdlib
+                    # logging on Python 3.12 keeps a working clock when creating LogRecords.
+                    import types
+
+                    with (
+                        caplog.at_level(logging.WARNING, logger="bus_auth_server"),
+                        monkeypatch.context() as mp,
+                    ):
+                        mp.setattr(
+                            auth_server,
+                            "time",
+                            types.SimpleNamespace(
+                                time=lambda: (_ for _ in ()).throw(OSError("clock error")),
+                            ),
+                        )
+                        inst._touch("seat-b", swallow_errors=True)
+
+        asyncio.run(_run())
+    finally:
+        fail_presence_writes["enabled"] = False
+        inst.close()
+
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "bus_auth_server" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 3
+    assert all("OperationalError" in w for w in warnings[:2])
+    assert "OSError" in warnings[2]
+
+    with sqlite3.connect(str(db)) as c:
+        row = c.execute("SELECT acked, done FROM messages WHERE id=?", (1,)).fetchone()
+        assert row == (1, 1)
+
+
+def test_touch_swallow_errors_logs_outside_except_without_leaking_raw_exc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failing log handler during _touch(..., swallow_errors=True) never raises or prints raw DB detail."""
+    import logging
+
+    db = _private_dir(tmp_path, "db_touch_log_fail") / "bus.db"
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=db,
+        auth_keys_path=tmp_path / "no_keys.json",
+        allow_missing_keys=True,
+        log_dir=_private_dir(tmp_path, "logs_touch_log_fail"),
+        mode="off",
+        port=18797,
+    )
+
+    class _BrokenStream:
+        def write(self, _s: str) -> int:
+            raise OSError("broken pipe")
+
+        def flush(self) -> None:
+            pass
+
+    handler = logging.StreamHandler(_BrokenStream())
+    logger = logging.getLogger("bus_auth_server")
+    logger.addHandler(handler)
+    try:
+        monkeypatch.setattr(
+            inst,
+            "_conn",
+            lambda: (_ for _ in ()).throw(
+                sqlite3.OperationalError("secret-raw-db-detail")
+            ),
+        )
+        inst._touch("seat-b", swallow_errors=True)
+    finally:
+        logger.removeHandler(handler)
+        inst.close()
+
+    err = capsys.readouterr().err
+    assert "secret-raw-db-detail" not in err

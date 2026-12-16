@@ -927,11 +927,14 @@ def _proc_ctime(pid: int) -> int | None:
         finally:
             k32.CloseHandle(handle)
     try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{int(pid)}/stat").read_bytes()
     except OSError:
         return None
-    fields = raw[raw.rfind(")") + 2 :].split()
-    if not fields or fields[0] == "Z":
+    rparen = raw.rfind(b")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if not fields or fields[0] == b"Z":
         return None
     try:
         return int(fields[19])

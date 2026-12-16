@@ -74,16 +74,36 @@ The MCP tools Amp sees depend on the minted key's `--scope` (see the top-level R
 
 ## 3. Exit-to-Wake Waiter Integration
 
-`agent-bus-exit-wake` tails a worklist log file; it does not poll the bus itself. Before starting the wake loop, start the companion ID-only poller (`agent-bus-poller`, defined in `pyproject.toml:37` with options in `src/agent_bus_mcp/poller.py:833-861`) pointing at the **same** `--log` path as the waiter (adding `--token-file <new-private-dir>/bus.token` when the bus is keyed):
+`agent-bus-exit-wake` tails a worklist log file; it does not poll the bus itself. On first startup, follow the startup order from `docs/wake-poller.md` — **prime and verify the waiter cursor before starting the companion ID-only poller** (`agent-bus-poller`, defined in `pyproject.toml:37` with options in `src/agent_bus_mcp/poller.py:833-861`) pointing at the **same** `--log` path as the waiter (adding `--token-file <new-private-dir>/bus.token` when the bus is keyed), then drain any already-unread mail before entering the blocking loop:
 
 ```bash
-# Unkeyed loopback bus (clear any inherited AGENT_BUS_TOKEN_FILE); for a keyed
-# bus, add --token-file <new-private-dir>/bus.token instead.
-# Set --bus-url to the port of the bus you started in step 1 (8765 default, 6601 isolated).
-env -u AGENT_BUS_TOKEN_FILE agent-bus-poller \
-  --seat amp-seat \
-  --bus-url http://127.0.0.1:8765/mcp \
-  --log /path/to/worklist.log &
+# 1. First startup only: ensure the parent directory exists and prime the waiter
+#    cursor BEFORE starting the poller so the waiter does not seek past the
+#    poller's initial lines via resync:first-run. The prime exits 1 whether or
+#    not it saved its cursor, so gate poller startup on the cursor file existing.
+mkdir -p /path/to
+agent-bus-exit-wake \
+  --log /path/to/worklist.log \
+  --cursor /path/to/cursor.json \
+  --max-wait 0
+
+# 2. Start the companion ID-only poller on the same --log path ONLY after
+#    /path/to/cursor.json exists.
+#    Unkeyed loopback bus (clear any inherited AGENT_BUS_TOKEN_FILE); for a keyed
+#    bus, add --token-file <new-private-dir>/bus.token instead.
+#    Set --bus-url to the port of the bus you started in step 1 (8765 default, 6601 isolated).
+if [ -f /path/to/cursor.json ]; then
+  env -u AGENT_BUS_TOKEN_FILE agent-bus-poller \
+    --seat amp-seat \
+    --bus-url http://127.0.0.1:8765/mcp \
+    --log /path/to/worklist.log &
+else
+  echo "[buswake] /path/to/cursor.json was not created -- fix /path/to and re-prime before starting the poller" >&2
+fi
+
+# 3. Drain any already-unread mail in amp-seat's inbox before arming the loop.
+#    Assumes merged default settings; add --settings-file /path/to/settings.json before --execute if not merged.
+printf '%s\n' 'Drain all unread agent-bus messages for seat amp-seat: call read_inbox(agent="amp-seat", unread_only=True), handle and ack_message each message, and repeat until read_inbox returns no unread messages.' | amp --execute
 ```
 
 Amp supports non-interactive execution via `amp --execute` (and `--stream-json` for machine-readable output), pairing with `agent-bus-exit-wake` in a shell wake loop that re-arms the waiter after every turn (running on wake events plus a default 4 h `--max-wait` turn when idle). The bare `amp --execute` call below assumes you merged the template into Amp's default settings (`~/.config/amp/settings.json` or `.amp/settings.json`, via Option A or Option B); if you instead load an external settings file per invocation, pass `--settings-file /path/to/settings.json` before `--execute`:
