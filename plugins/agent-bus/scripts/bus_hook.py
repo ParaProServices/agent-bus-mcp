@@ -548,6 +548,7 @@ def _confirm_unread(
     sleep: Callable[[float], None],
     clock: Callable[[], float],
     end: float,
+    read_mark: Callable[[], int] = lambda: 0,
 ) -> Optional[tuple[list[int], bool]]:
     """The unread check after a wake, retried with backoff while the bus fails it.
 
@@ -558,10 +559,21 @@ def _confirm_unread(
     """
     pause = CONFIRM_RETRY_FIRST_S
     while True:
+        mark = read_mark()
         try:
-            return fetch(cfg)
+            ids, truncated = fetch(cfg, since_id=mark)
         except (BusUnavailable, BusReplyError):
             pass
+        else:
+            final_mark = max(mark, read_mark())
+            filtered = [i for i in ids if i > final_mark]
+            if filtered or not truncated or final_mark <= mark:
+                return filtered, truncated
+            # The mark advanced across an entire full page during fetch(); newer ids may
+            # sit past the page boundary, so re-query above final_mark immediately.
+            if end - clock() - BUS_TIMEOUT_S <= 0:
+                return None
+            continue
         left = end - clock() - BUS_TIMEOUT_S
         if left <= 0:
             return None
@@ -670,8 +682,11 @@ def wake(
                 primed = os.path.exists(cursor_path) or prime_runs >= PRIME_TRIES
             if rc in (EW_WOKE, EW_HANDOVER):
                 # The waiter woke (or took over from one that did). Wake the session only
-                # when the bus confirms unread directed mail; otherwise keep waiting.
-                answer = _confirm_unread(cfg, fetch, sleep, clock, end)
+                # when the bus confirms unread directed mail above the told mark; otherwise
+                # keep waiting (an urgent broadcast or stale line must not re-announce old mail).
+                answer = _confirm_unread(
+                    cfg, fetch, sleep, clock, end, read_mark=lambda: read_told_mark(told)
+                )
                 if answer is None:
                     return 0, (
                         "agent-bus wake: the waiter woke but the bus did not answer the "

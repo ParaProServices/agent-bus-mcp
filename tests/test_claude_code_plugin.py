@@ -629,7 +629,7 @@ def _wake(
             if isinstance(arm, Exception):
                 raise arm
             return arm
-        return fetch(cfg, timeout)
+        return fetch(cfg, timeout, since_id=since_id)
 
     return bh.wake(raw, env, budget, run_waiter=waiter, fetch=fetch_or_arm, sleep=lambda s: None)
 
@@ -824,6 +824,153 @@ def test_mail_the_session_was_already_told_about_does_not_wake_it_again(tmp_path
     # A new id does wake it.
     rc, msg = _wake(tmp_path, _Waiter([1]), _fetch(), arm=([7, 9], False))
     assert rc == 2 and "9" in msg
+
+
+def test_post_wake_confirm_does_not_re_announce_already_told_mail(tmp_path):
+    # Session has already been told about id 7, which stays unacked.
+    told = bh.told_mark_path(str(tmp_path), "seat-a", "sess-1")
+    bh.record_told(told, [7])
+    unread = [7]
+    seen_since_ids: list[int] = []
+
+    def server(cfg, timeout=None, since_id=-1):
+        seen_since_ids.append(since_id)
+        page = [i for i in unread if i > since_id][: bh.PAGE_LIMIT]
+        return page, len(page) >= bh.PAGE_LIMIT
+
+    # Waiter wakes on an unrelated line (e.g. an urgent broadcast), then hits max-wait.
+    waiter = _Waiter([0, 1])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
+    }
+    rc, _ = bh.wake(WAKE_IN, env, 100.0, run_waiter=waiter, fetch=server, sleep=lambda s: None)
+    assert rc == 0
+    assert seen_since_ids == [7, 7]
+    assert len(waiter.argvs) == 2
+
+    # Even if a server/stub returns id <= mark despite since_id, wake() must not repeat it.
+    waiter2 = _Waiter([0, 1])
+    rc2, _ = _wake(tmp_path, waiter2, _fetch(([7], False)), arm=([7], False))
+    assert rc2 == 0 and len(waiter2.argvs) == 2
+
+
+@pytest.mark.parametrize("consumed", [0, 6], ids=["woke", "handover"])
+def test_post_wake_confirm_sees_new_mail_past_a_full_page_of_told_ids(tmp_path, consumed):
+    told = bh.told_mark_path(str(tmp_path), "seat-a", "sess-1")
+    bh.record_told(told, list(range(1, bh.PAGE_LIMIT + 1)))
+    unread = list(range(1, bh.PAGE_LIMIT + 1))
+    seen_since_ids: list[int] = []
+
+    def server(cfg, timeout=None, since_id=-1):
+        seen_since_ids.append(since_id)
+        if len(seen_since_ids) >= 2 and (bh.PAGE_LIMIT + 1) not in unread:
+            unread.append(bh.PAGE_LIMIT + 1)
+        page = [i for i in unread if i > since_id][: bh.PAGE_LIMIT]
+        return page, len(page) >= bh.PAGE_LIMIT
+
+    waiter = _Waiter([consumed, 1])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
+    }
+    rc, msg = bh.wake(WAKE_IN, env, 100.0, run_waiter=waiter, fetch=server, sleep=lambda s: None)
+    assert rc == 2 and f"(ids {bh.PAGE_LIMIT + 1})" in msg
+    assert seen_since_ids == [bh.PAGE_LIMIT, bh.PAGE_LIMIT]
+    assert bh.read_told_mark(told) == bh.PAGE_LIMIT + 1
+
+
+def test_post_wake_confirm_retries_still_pass_told_mark(tmp_path):
+    told = bh.told_mark_path(str(tmp_path), "seat-a", "sess-1")
+    bh.record_told(told, [7])
+    seen_since_ids: list[int] = []
+
+    def server(cfg, timeout=None, since_id=-1):
+        seen_since_ids.append(since_id)
+        if len(seen_since_ids) == 1:
+            return [], False  # arm check: nothing new yet
+        if len(seen_since_ids) == 2:
+            raise bh.BusUnavailable("down")
+        return [9], False
+
+    waiter = _Waiter([0, 1])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
+    }
+    rc, msg = bh.wake(WAKE_IN, env, 100.0, run_waiter=waiter, fetch=server, sleep=lambda s: None)
+    assert rc == 2 and "(ids 9)" in msg
+    assert seen_since_ids == [7, 7, 7]
+    assert bh.read_told_mark(told) == 9
+
+
+def test_post_wake_confirm_refreshes_told_mark_advanced_during_retry_backoff(tmp_path):
+    told = bh.told_mark_path(str(tmp_path), "seat-a", "sess-1")
+    bh.record_told(told, [7])
+    seen_since_ids: list[int] = []
+
+    def server(cfg, timeout=None, since_id=-1):
+        seen_since_ids.append(since_id)
+        if len(seen_since_ids) == 1:
+            return [], False  # arm check
+        if len(seen_since_ids) == 2:
+            raise bh.BusUnavailable("down")
+        # Return id 9 even if since_id was ignored; mark advanced to 9 during backoff.
+        return [i for i in [7, 9] if i > since_id], False
+
+    def sleep_and_advance(_seconds: float) -> None:
+        # Simulate stop_guard telling the session about id 9 while _confirm_unread backs off.
+        bh.record_told(told, [9])
+
+    waiter = _Waiter([0, 1])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
+    }
+    rc, _ = bh.wake(WAKE_IN, env, 100.0, run_waiter=waiter, fetch=server, sleep=sleep_and_advance)
+    assert rc == 0
+    assert seen_since_ids == [7, 7, 9]
+    assert len(waiter.argvs) == 2
+
+
+def test_post_wake_confirm_requeries_when_mark_advances_across_full_page(tmp_path):
+    told = bh.told_mark_path(str(tmp_path), "seat-a", "sess-1")
+    bh.record_told(told, [7])
+    seen_since_ids: list[int] = []
+    full_page_end = 7 + bh.PAGE_LIMIT
+    unread = list(range(8, full_page_end + 2))  # 8..208 (201 ids)
+
+    def server(cfg, timeout=None, since_id=-1):
+        seen_since_ids.append(since_id)
+        if len(seen_since_ids) == 1:
+            return [], False  # arm check before mail arrives
+        page = [i for i in unread if i > since_id][: bh.PAGE_LIMIT]
+        truncated = len(page) >= bh.PAGE_LIMIT
+        if len(seen_since_ids) == 2:
+            # Stop guard advances the told mark across the full fetched page during fetch().
+            bh.record_told(told, [full_page_end])
+        return page, truncated
+
+    waiter = _Waiter([0, 1])
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path),
+        "AGENT_BUS_HOOK_BUS_DIR": _bus_dir(tmp_path),
+    }
+    rc, msg = bh.wake(WAKE_IN, env, 100.0, run_waiter=waiter, fetch=server, sleep=lambda s: None)
+    assert rc == 2 and f"(ids {full_page_end + 1})" in msg
+    assert seen_since_ids == [7, 7, full_page_end]
+    assert len(waiter.argvs) == 1
+    assert bh.read_told_mark(told) == full_page_end + 1
 
 
 def test_ids_the_stop_guard_reported_do_not_wake_the_session_again(tmp_path, bus_at):
