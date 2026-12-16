@@ -851,6 +851,8 @@ def mint_token(
         tools = sorted(set(allowed_tools))
     channels_sorted = sorted(set(allowed_channels or ()))
     recipients_sorted = sorted(set(allowed_recipients or ()))
+    if resolved_scope == "service" and channels_sorted:
+        raise ValueError("service keys must not carry allowed_channels")
     if resolved_scope == "facade" and len(channels_sorted) > _FACADE_MAX_CHANNELS:
         raise ValueError(
             f"facade allowed_channels cannot exceed {_FACADE_MAX_CHANNELS} entries"
@@ -1559,6 +1561,10 @@ class AuthKeyStore:
                 if roles:
                     raise ValueError(
                         f"service key {kid!r} must not carry roles"
+                    )
+                if allowed_channels:
+                    raise ValueError(
+                        f"service key {kid!r} must not carry allowed_channels"
                     )
                 if not is_scoped_service_tools(tools_set):
                     raise ValueError(
@@ -4289,9 +4295,17 @@ class AuthenticatedBusInstance:
             p = ctx.principal
             if to_agent.startswith("channel:"):
                 ch_name = to_agent[len("channel:") :]
-                if not CHANNEL_NAME_RE.fullmatch(ch_name):
-                    return {"ok": False, "error": "invalid_channel"}
-                if p is None or ch_name not in p.allowed_channels:
+                if p is not None and "send_message" not in p.allowed_tools:
+                    inst.record_audit(
+                        ctx=ctx,
+                        tool="send_message",
+                        claimed_agent=eff_from,
+                        target_message_id=None,
+                        auth_result="forbidden_tool",
+                        alarm=True,
+                    )
+                    return {"ok": False, "error": "forbidden_tool"}
+                if p is None or p.scope != "bus":
                     inst.record_audit(
                         ctx=ctx,
                         tool="send_message",
@@ -4300,11 +4314,19 @@ class AuthenticatedBusInstance:
                         auth_result="forbidden_channel",
                         alarm=True,
                     )
-                    return {
-                        "ok": False,
-                        "error": "forbidden_channel",
-                        "detail": "channel destination requires explicit allowed_channels grant",
-                    }
+                    return {"ok": False, "error": "forbidden_channel"}
+                if not CHANNEL_NAME_RE.fullmatch(ch_name):
+                    return {"ok": False, "error": "invalid_channel"}
+                if ch_name not in p.allowed_channels:
+                    inst.record_audit(
+                        ctx=ctx,
+                        tool="send_message",
+                        claimed_agent=eff_from,
+                        target_message_id=None,
+                        auth_result="forbidden_channel",
+                        alarm=True,
+                    )
+                    return {"ok": False, "error": "forbidden_channel"}
 
             if idempotency_key:
                 if not isinstance(idempotency_key, str) or not _IDEMPOTENCY_KEY.fullmatch(
@@ -5277,6 +5299,11 @@ class AuthenticatedBusInstance:
 
             p = ctx.principal
             if p is not None:
+                is_channel_row = (
+                    row is not None
+                    and isinstance(row["to_agent"], str)
+                    and row["to_agent"].startswith("channel:")
+                )
                 is_participant = row is not None and p.seat in (
                     row["to_agent"],
                     row["from_agent"],
@@ -5293,15 +5320,15 @@ class AuthenticatedBusInstance:
                     and row["thread"] in p.allowed_threads
                 )
                 is_allowed_channel = (
-                    row is not None
+                    is_channel_row
                     and p.scope == "bus"
                     and "get_message" in p.allowed_tools
-                    and isinstance(row["to_agent"], str)
-                    and row["to_agent"].startswith("channel:")
                     and row["to_agent"][len("channel:") :] in p.allowed_channels
                 )
                 can_read_row = (
-                    is_participant or is_broadcast or is_reviewer or is_allowed_channel
+                    is_allowed_channel
+                    if is_channel_row
+                    else (is_participant or is_broadcast or is_reviewer)
                 )
             else:
                 is_participant = False
