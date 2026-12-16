@@ -389,6 +389,8 @@ def _validate_and_mint(
             raise ValueError("service seats cannot use facade-reserved 'ext-*' prefix")
         if roles:
             raise ValueError("service keys cannot carry roles")
+        if allowed_channels:
+            raise ValueError("service keys cannot carry --allow-channel")
         if not allowed_tools:
             raise ValueError("service keys require explicit --allow-tool flags")
         tools_set = frozenset(allowed_tools)
@@ -721,7 +723,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     mint_cmd.add_argument("--allow-tool", action="append", default=[])
     mint_cmd.add_argument("--allow-thread", action="append", default=None)
-    mint_cmd.add_argument("--allow-channel", action="append", default=[])
+    mint_cmd.add_argument(
+        "--allow-channel",
+        action="append",
+        default=[],
+        help="channel grant for bus bridge or facade keys (forbidden on service keys)",
+    )
     mint_cmd.add_argument("--allow-recipient", action="append", default=[])
     mint_cmd.add_argument("--expires-at", type=float, default=None)
     mint_cmd.add_argument(

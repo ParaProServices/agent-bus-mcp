@@ -184,9 +184,9 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | --- | --- |
 | `whoami` | Return the caller's `principal`, `seat`, `scope`, `role` (the key's client class), `key_id` and `auth_mode`; an unauthenticated caller gets `unauthenticated` and the `auth_mode`. |
 | `ping` | Health check, server clock (`ts`), and agent presence heartbeat (optionally sets `status="blocked-on-operator"`). |
-| `send_message` | Deliver a message to a seat, broadcast inbox, or allowlisted `channel:<name>`, with optional `thread`, `idempotency_key`, and `notify_on_complete`. Refuses credential shapes before write. |
-| `read_inbox` | Read messages addressed to an agent (supports `unread_only`, `headers_only`, `thread`, `since_id`, `peek`, and byte-budget pagination). |
-| `get_message` | Fetch one full message by `message_id` (scoped to sender, recipient, broadcast, or allowlisted reviewer thread). |
+| `send_message` | Deliver a message to a seat, broadcast inbox, or allowlisted `channel:<name>` (`bus` scope only — writes and reads follow the same `bus`-only rule; `service` keys cannot carry `allowed_channels` or target channels), with optional `thread`, `idempotency_key`, and `notify_on_complete`. Refuses credential shapes before write. |
+| `read_inbox` | Read messages addressed to an agent, broadcast inbox, or allowlisted `channel:<name>` (`bus` scope only, same rule as `send_message`; supports `unread_only`, `headers_only`, `thread`, `since_id`, `peek`, and byte-budget pagination). |
+| `get_message` | Fetch one full message by `message_id` (scoped to sender, recipient, broadcast, allowlisted reviewer thread, or allowlisted `channel:<name>` for `bus` keys). |
 | `ack_message` | Mark a directed message handled so it leaves `read_inbox(unread_only=True)`. Refused on broadcast inboxes. |
 | `complete_message` | Mark a directed message `done` with a short `result` note (writes the shared changelog; refuses credentials and preserves the first completion on concurrent calls). |
 | `read_changelog` | Read verified-finished (`done=True`) task entries, newest first (under `enforce`: seat keys see entries they sent or received, or that went to their machine's broadcast inbox; `operator`/`admin` keys, and `reviewer` keys that carry `allowed_threads`, see all entries; any key with `allowed_threads` sees only those threads). |
@@ -290,8 +290,12 @@ private, absolute, non-symlinked directory owned by the current user (strict DAC
 `rotate` fails on it with `Bus key administration failed (FileExistsError).`
 
 `mint` writes the bearer token to `bus.token` in the output directory, or to `service.token` with
-`--scope service` (each with its `bus.seat.json` / `service.seat.json` sidecar). `agent-bus-admin --help`
-and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list every option.
+`--scope service` (each with its `bus.seat.json` / `service.seat.json` sidecar). Channel grants
+(`--allow-channel` / `allowed_channels`) are permitted only on `bus` bridge keys and `facade` keys
+and are rejected on `service` keys at both mint and registry parse time; internal `channel:<name>`
+writes (`send_message`) and reads (`read_inbox`, `get_message`) follow the same `bus`-only rule.
+`agent-bus-admin --help` and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list
+every option.
 
 A key's `machine` must be one of the broadcast inboxes in `AGENT_BUS_BROADCAST_INBOXES`, and
 every reader checks it against its *own* setting: the bus and each `agent-bus-admin` run. A key
