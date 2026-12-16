@@ -3945,36 +3945,52 @@ class AuthenticatedBusInstance:
         status: str | None = None,
         status_until: float | None = None,
         clear_status: bool = False,
+        swallow_errors: bool = False,
     ) -> None:
         if not agent:
             return
-        now = time.time()
-        with self._conn() as c:
-            c.execute("BEGIN IMMEDIATE")
-            c.execute(
-                "INSERT INTO presence(agent,last_seen,note) VALUES(?,?,?) "
-                "ON CONFLICT(agent) DO UPDATE SET last_seen=excluded.last_seen, "
-                "note=COALESCE(excluded.note, presence.note)",
-                (agent, now, note),
-            )
-            if mark_read:
+        err_name: str | None = None
+        try:
+            now = time.time()
+            with self._conn() as c:
+                c.execute("BEGIN IMMEDIATE")
                 c.execute(
-                    "UPDATE presence SET last_read_ts=? WHERE agent=?",
-                    (now, agent),
+                    "INSERT INTO presence(agent,last_seen,note) VALUES(?,?,?) "
+                    "ON CONFLICT(agent) DO UPDATE SET last_seen=excluded.last_seen, "
+                    "note=COALESCE(excluded.note, presence.note)",
+                    (agent, now, note),
                 )
-            if clear_status:
-                c.execute(
-                    "UPDATE presence SET status=NULL, status_ts=NULL, status_until=NULL "
-                    "WHERE agent=?",
-                    (agent,),
+                if mark_read:
+                    c.execute(
+                        "UPDATE presence SET last_read_ts=? WHERE agent=?",
+                        (now, agent),
+                    )
+                if clear_status:
+                    c.execute(
+                        "UPDATE presence SET status=NULL, status_ts=NULL, status_until=NULL "
+                        "WHERE agent=?",
+                        (agent,),
+                    )
+                elif status is not None:
+                    c.execute(
+                        "UPDATE presence SET status=?, status_ts=?, status_until=? "
+                        "WHERE agent=?",
+                        (status, now, status_until, agent),
+                    )
+                c.execute("COMMIT")
+        except Exception as exc:  # noqa: BLE001 -- best-effort only for post-commit callers
+            if not swallow_errors:
+                raise
+            err_name = type(exc).__name__
+        if err_name is not None:
+            try:
+                _LOGGER.warning(
+                    "post-commit presence touch for %r failed (%s)",
+                    agent,
+                    err_name,
                 )
-            elif status is not None:
-                c.execute(
-                    "UPDATE presence SET status=?, status_ts=?, status_until=? "
-                    "WHERE agent=?",
-                    (status, now, status_until, agent),
-                )
-            c.execute("COMMIT")
+            except Exception:  # noqa: BLE001 -- never fail a committed write on logging error
+                pass
 
     @staticmethod
     def _live_status(
@@ -5509,7 +5525,7 @@ class AuthenticatedBusInstance:
                     inst.emit_audit_log(
                         ack_audit_row, ctx=ctx, alarm=False, swallow_errors=True
                     )
-                inst._touch(p.seat)
+                inst._touch(p.seat, swallow_errors=True)
                 return {
                     "ok": True,
                     "message_id": mid,
@@ -5779,7 +5795,7 @@ class AuthenticatedBusInstance:
                     inst.emit_audit_log(
                         complete_audit_row, ctx=ctx, alarm=False, swallow_errors=True
                     )
-                inst._touch(p.seat)
+                inst._touch(p.seat, swallow_errors=True)
                 if outcome == "already_done":
                     return {
                         "ok": True,
