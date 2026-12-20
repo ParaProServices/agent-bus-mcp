@@ -411,6 +411,7 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     monkeypatch.setenv("LEDGER", str(ledger_path))
     monkeypatch.setenv("APPROVAL_ROOTS", json.dumps(roots))
     monkeypatch.setenv("GATE_EVIDENCE", str(real_gate))
+    monkeypatch.setattr(release, "payload", lambda p, _f: release.read(p))
     monkeypatch.setattr(release, "provenance", lambda *a: None)
     # Wrong wheel in gate must fail BEFORE consuming the single-spend ledger.
     wrong_gate = gate_folder(tmp_path / "wrong_gate", key, real_source, real_tree)
