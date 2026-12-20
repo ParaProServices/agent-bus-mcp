@@ -1,48 +1,158 @@
 name: CI
-
-# Standard GitHub-hosted runners are free for public repositories. Do not switch
-# to larger runners here: those are billed even for public repositories.
-
 on:
   pull_request:
   push:
     branches: [main]
-
-permissions:
-  contents: read
-
+permissions: {contents: read}
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+  SOURCE_SHA: ${{ github.sha }}
 jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - name: Verify source, event and commit range
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$BASE^{commit}"
+          git cat-file -e "$HEAD^{commit}"
+          python tools/verify_hygiene.py scrub --base 3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd --head 480eabab1c022215f665c5d8ce01fb406c40cfc8
+          python tools/verify_hygiene.py directives
+          python tools/verify_hygiene.py spdx
+          python tools/verify_hygiene.py action-pins
+          python tools/gen_sha256sums.py --check
+          python tools/privacy_guard.py tree --rev HEAD
+          python tools/privacy_guard.py range --base "$BASE" --head "$HEAD" --event "$GITHUB_EVENT_PATH"
+          grep -Fx 'mcp-name: io.github.ParaProServices/agent-bus-server' README.md
+
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - run: python -m ruff check src tests plugins tools
+      - run: python tools/quality.py --rev HEAD --mode public
+
+  build:
+    needs: [source, quality]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - name: Validate Registry document
+        run: |
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
+          echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  $RUNNER_TEMP/publisher.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
+          export PATH="$RUNNER_TEMP:$PATH"
+          mcp-publisher validate
+      - name: Build once and record the integrated tree
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PYTHONPATH: src
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python -m build --no-isolation
+          python -m twine check --strict dist/*
+          python tools/verify_distribution.py --rev HEAD --wheel dist/*.whl --sdist dist/*.tar.gz
+          python tools/protected_gate.py build
+          python tools/release_verify.py --create --phase stage --manifest manifest.json --dir dist
+          python tools/privacy_guard.py payload --manifest manifest.json --dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate
+          path: dist/
+          if-no-files-found: error
+
   test:
-    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    needs: build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # Windows is in the matrix because the key-file ACL checks are Windows-specific.
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.14"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.11', '3.12', '3.13']
+        lock: [default]
+        include:
+          - {os: ubuntu-latest, python: '3.14', lock: default}
+          - {os: windows-latest, python: '3.14', lock: default}
+          - {os: ubuntu-latest, python: '3.12', lock: '0311'}
+          - {os: windows-latest, python: '3.12', lock: '0311'}
+          - {os: macos-latest, python: '3.12', lock: '0311'}
+          - {os: ubuntu-latest, python: '3.12', lock: '0580'}
+          - {os: windows-latest, python: '3.12', lock: '0580'}
+          - {os: macos-latest, python: '3.12', lock: '0580'}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install
-        run: python -m pip install -e ".[dev]"
-      - name: Lint
-        run: python -m ruff check src tests plugins
-      - name: Test
-        run: python -m pytest -q
+      - run: python -m pip install --require-hashes -r ${{ matrix.lock == '0311' && 'tools/requirements-uv0311.lock' || 'tools/requirements-uv0580.lock' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - shell: bash
+        run: |
+          python tools/run_matrix.py --profile public --mode both --leg ${{ matrix.lock }} \
+            --wheel "$RUNNER_TEMP"/candidate/*.whl --sdist "$RUNNER_TEMP"/candidate/*.tar.gz --out "$RUNNER_TEMP/run"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: receipts-${{ matrix.os }}-${{ matrix.python }}-${{ matrix.lock }}
+          path: ${{ runner.temp }}/run/*.jsonl
+          if-no-files-found: error
 
-  # The CLA check matches commits to signatures by GitHub account. A commit whose author or
-  # committer email is not linked to any account is reported as "unknown" and does not fail
-  # that check, so an unsigned contribution would pass. This job closes that gap.
+  evidence:
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: receipts-*
+          path: public
+      - run: python tools/run_matrix.py --aggregate public
+
   commit-authors:
     name: commit authors are GitHub accounts
     if: github.event_name == 'pull_request'
@@ -50,7 +160,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - name: Every commit author and committer is a GitHub account
         env:
@@ -78,17 +187,17 @@ jobs:
             exit 1
           fi
           echo "All $checked commits have a GitHub account as author and committer."
-
-  # The single required check. It fails unless every matrix job succeeded (and, on a pull
-  # request, the commit-authors job), so a skipped or cancelled job cannot count as a pass.
   ci:
-    name: ci
     if: always()
-    needs: [test, commit-authors]
+    needs: [source, quality, build, test, evidence, commit-authors]
     runs-on: ubuntu-latest
     steps:
-      - name: All test jobs succeeded
-        run: test "${{ needs.test.result }}" = "success"
-      - name: Commit authors are GitHub accounts
-        if: github.event_name == 'pull_request'
-        run: test "${{ needs.commit-authors.result }}" = "success"
+      - run: |
+          test "${{ needs.source.result }}" = success
+          test "${{ needs.quality.result }}" = success
+          test "${{ needs.build.result }}" = success
+          test "${{ needs.test.result }}" = success
+          test "${{ needs.evidence.result }}" = success
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            test "${{ needs.commit-authors.result }}" = success
+          fi

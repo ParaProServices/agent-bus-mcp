@@ -1,0 +1,268 @@
+name: Protected gate
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number: {type: string, required: true}
+      head_sha: {type: string, required: true}
+      ci_run_id: {type: string, required: true}
+      artifact_id: {type: string, required: true}
+permissions: {}
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  HEAD_SHA: ${{ inputs.head_sha || github.sha }}
+  SOURCE_SHA: ${{ github.sha }}
+  CI_RUN_ID: ${{ inputs.ci_run_id || github.run_id }}
+  BUILD_RUN: ${{ inputs.ci_run_id || github.run_id }}
+jobs:
+  build-main:
+    if: github.event_name == 'push'
+    permissions: {contents: read}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - name: Build once and record the integrated tree
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PYTHONPATH: src
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python -m build --no-isolation
+          python -m twine check --strict dist/*
+          python tools/verify_distribution.py --rev HEAD --wheel dist/*.whl --sdist dist/*.tar.gz
+          python tools/protected_gate.py build
+          python tools/release_verify.py --create --phase stage --manifest manifest.json --dir dist
+          python tools/privacy_guard.py payload --manifest manifest.json --dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: main-build
+          path: dist/
+          if-no-files-found: error
+
+  fetch-and-scan:
+    needs: [build-main]
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || needs.build-main.result == 'success')
+    runs-on: ubuntu-latest
+    environment: protected-gate
+    permissions: {contents: read, actions: read, pull-requests: read}
+    outputs:
+      identity: ${{ steps.scan.outputs.identity }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - name: Require the current integration
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr_number }}
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$CI_RUN_ID" =~ ^[0-9]+$ ]]
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$PR" =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+            jq -e --arg head "$HEAD_SHA" '.state=="open" and .base.ref=="main" and .head.sha==$head' "$RUNNER_TEMP/pr.json"
+            rev=$(jq -er '.merge_commit_sha' "$RUNNER_TEMP/pr.json")
+            [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags origin "refs/pull/$PR/merge"
+            test "$(git rev-parse FETCH_HEAD)" = "$rev"
+            test "$(git rev-parse "$rev^2")" = "$HEAD_SHA"
+            test "$(git rev-parse "$rev^1")" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          else
+            rev="$GITHUB_SHA"
+            test "$rev" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          fi
+          echo "INTEGRATION_SHA=$rev" >> "$GITHUB_ENV"
+          echo "TREE_SHA=$(git rev-parse "$rev^{tree}")" >> "$GITHUB_ENV"
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ inputs.artifact_id }}
+        run: |
+          [[ "$ARTIFACT" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" |
+            jq -e --arg head "$HEAD_SHA" '.event=="pull_request" and .path==".github/workflows/ci.yml" and .head_sha==$head and .conclusion=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" |
+            jq -e --arg run "$CI_RUN_ID" '.name=="candidate" and (.workflow_run.id|tostring)==$run and (.expired|not)'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci_run_id }}
+          artifact-ids: ${{ inputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: github.event_name == 'push'
+        with:
+          name: main-build
+          path: dist
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ vars.CUSTODY_REPOSITORY }}
+          ref: ${{ vars.CUSTODY_REVISION }}
+          token: ${{ secrets.CUSTODY_READ }}
+          path: custody
+          persist-credentials: false
+      - id: scan
+        env:
+          P6_REVIEW_ROOTS: ${{ vars.P6_REVIEW_ROOTS }}
+        run: python -I -c "import sys,runpy; sys.path.insert(0,'tools');runpy.run_path('tools/protected_gate.py',run_name='__main__')" scan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: isolated-input
+          path: relay/
+          retention-days: 1
+          if-no-files-found: error
+
+  oracle-isolated:
+    needs: fetch-and-scan
+    if: always() && needs.fetch-and-scan.result == 'success'
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, mode: sealed}
+          - {os: ubuntu-latest, mode: paired}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: isolated-input
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - name: T02 and T03::test_actual_old_wheel,T03::test_schema_equality_v022
+        shell: bash
+        env:
+          MATRIX_PROFILE: protected
+          CONTRACT_RAW: raw
+          CONTRACT_BUNDLE: P6
+          P6_REVIEW_ROOTS: ${{ vars.P6_REVIEW_ROOTS }}
+        run: |
+          python tools/check_contract.py --${{ matrix.mode }} --bundle P6 --wheel ./*.whl --delta delta.json --source "$HEAD_SHA" --collection collection.json --out raw
+          python -m pip install --no-deps ./*.whl
+          python -s -m pytest -q tests/test_v030_contract.py tests/test_v030_schema.py::test_schema_equality_v022 \
+            -k 'not delta_ids and not tagged_leaf_control' --junitxml=raw/tests.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ${{ matrix.mode }}
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            raw/*.json
+            raw/tests.xml
+
+  protected-evidence:
+    needs: [fetch-and-scan, oracle-isolated]
+    if: always() && github.ref == 'refs/heads/main' && needs.fetch-and-scan.result == 'success'
+    runs-on: ubuntu-latest
+    environment: protected-gate
+    permissions: {contents: read, pull-requests: read, actions: read, statuses: write}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - run: test "${{ needs.oracle-isolated.result }}" = success
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: isolated-input
+          path: relay
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sealed
+          path: raw/sealed
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: paired
+          path: raw/paired
+      - name: Find passing public run for the same push
+        if: github.event_name == 'push'
+        timeout-minutes: 65
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..125}; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
+            if [[ "$run" =~ ^[0-9]+$ ]]; then echo "CI_RUN_ID=$run" >> "$GITHUB_ENV"; exit 0; fi
+            sleep 30
+          done
+          exit 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CI_RUN_ID }}
+          pattern: receipts-*
+          path: public
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CI_RUN_ID }}
+          name: candidate
+          path: tested
+      - name: Require the current integration
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr_number }}
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$CI_RUN_ID" =~ ^[0-9]+$ ]]
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$PR" =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+            jq -e --arg head "$HEAD_SHA" '.state=="open" and .base.ref=="main" and .head.sha==$head' "$RUNNER_TEMP/pr.json"
+            rev=$(jq -er '.merge_commit_sha' "$RUNNER_TEMP/pr.json")
+            [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags origin "refs/pull/$PR/merge"
+            test "$(git rev-parse FETCH_HEAD)" = "$rev"
+            test "$(git rev-parse "$rev^2")" = "$HEAD_SHA"
+            test "$(git rev-parse "$rev^1")" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          else
+            rev="$GITHUB_SHA"
+            test "$rev" = "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          fi
+          echo "INTEGRATION_SHA=$rev" >> "$GITHUB_ENV"
+          echo "TREE_SHA=$(git rev-parse "$rev^{tree}")" >> "$GITHUB_ENV"
+      - name: Recompute verdicts and sign the current integrated_tree_sha
+        env:
+          P6_REVIEW_ROOTS: ${{ vars.P6_REVIEW_ROOTS }}
+          RECEIPT_SIGNING_KEY: ${{ secrets.RECEIPT_SIGNING_KEY }}
+          RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
+          IDENTITY: ${{ needs.fetch-and-scan.outputs.identity }}
+        run: python tools/protected_gate.py evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-evidence
+          path: signed
+          if-no-files-found: error
+      - name: Post protected-gate
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context=protected-gate -f state="$state"
