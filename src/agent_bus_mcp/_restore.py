@@ -23,12 +23,19 @@ def copy(source, dest):
     check(io.digest(dest) == io.digest(source))
 
 
-def _prior(root, directory):
+def _prior(root, directory, credentials=False):
     files = [
         *root.glob("bus.db*"),
         *(root / "audit").glob("auth-*.jsonl*"),
         *(root / "health").glob("*.json"),
     ]
+    if credentials:
+        files.append(root / "profile.json")
+        for name in ("auth", "listener", "ownership"):
+            for path in (root / name).rglob("*"):
+                check(not path.is_symlink())
+                if not path.is_dir():
+                    files.append(path)
     for path in sorted(files, key=lambda path: path.name == "bus.db"):
         yield "root", path.relative_to(root).as_posix(), path
     ledger = directory / "checkpoints.jsonl"
@@ -49,7 +56,7 @@ def plan_archive(root, ticket, entry, old_epoch):
     directory = Path(entry["profile"]["audit_checkpoint_dir"])
     files = [
         dict(base=base, path=key, dest=f"archives/{name}/{key}", sha256=io.digest(p))
-        for base, key, p in _prior(root, directory)
+        for base, key, p in _prior(root, directory, old_epoch is not None)
     ]
     journal.save(ticket, entry, phase="archiving_prior_epoch", archive_id=name, prior=files)
 
@@ -61,7 +68,12 @@ def archive(root, ticket, entry):
         src = io.relative(base, item["path"])
         target = io.relative(base, item["dest"])
         match(item["dest"] == f"archives/{entry['archive_id']}/{item['path']}")
-        if src.exists():
+        if item["path"] == "profile.json":
+            match(io.digest(src) == item["sha256"])
+            if not target.exists():
+                io.private(target.parent)
+                copy(src, target)
+        elif src.exists():
             match(io.digest(src) == item["sha256"] and not target.exists())
             io.private(target.parent)
             io.move(src, target)
@@ -73,7 +85,7 @@ def archive(root, ticket, entry):
 def _registry(root, profile):
     from .auth_server import AuthKeyStore
 
-    registry = io.decode(io.load(root / "auth/auth_keys.json"))
+    registry = io.decode(io.load(root / "auth/auth_keys.json", limit=4 * 1024**2))
     check(registry["version"] == 1)
     AuthKeyStore.validate_records(registry["keys"])
     records = {record["key_id"]: record for record in registry["keys"]}
@@ -153,7 +165,7 @@ def backup(root, out, *, apply=False):
     io.reserve(root, io.inspect_parent(out))
     if not apply:
         return verify_store(root, profile)
-    with io.lease(root / ".maintenance.lock"):
+    with io.lease(root / ".maintenance.lock"), io.lease(root / ".generation.lock"):
         profile = _quiescent(root)
         ids, report = verify_store(root, profile)
         io.private(out)
@@ -311,9 +323,10 @@ def _install(root, ticket, entry, folder):
             with schema.inspect(path) as conn:
                 match(schema.epoch_of(conn) == entry["profile"]["bus_epoch"])
             continue
-        match(current == item["old"])
+        match(current is None)
         io.private(path.parent)
         copy(io.relative(folder, item["path"]), path)
+        check(io.digest(path) == item["new"], "restore digest")
     schema.migrate(root / "bus.db", entry["profile"]["bus_epoch"], restore=True)
     journal.save(ticket, entry, phase="post_ddl_awaiting_genesis")
 
@@ -353,7 +366,7 @@ def restore(root, manifest, reconcile, inventory, *, apply=False):
     io.reserve(root, io.inspect_parent(Path(profile["audit_checkpoint_dir"])))
     if not apply:
         return dict(changed=False, planned=True)
-    with io.lease(root / ".maintenance.lock"):
+    with io.lease(root / ".maintenance.lock"), io.lease(root / ".generation.lock"):
         match(journal.pending(ticket, {"restore"}, pair=pair) == entry)
         if not entry:
             match(_destination(root, profile, reconcile.parent) == current)

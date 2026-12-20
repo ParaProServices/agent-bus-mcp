@@ -21,7 +21,11 @@ def exit_code(entries):
 
 
 def cadence(samples, interval, duration):
-    if not samples or interval <= 0 or any(type(t) not in (float, int) or not math.isfinite(t) for t in samples):
+    if (
+        not samples
+        or interval <= 0
+        or any(type(t) not in (float, int) or not math.isfinite(t) for t in samples)
+    ):
         return "unknown", "insufficient_samples"
     gaps = [b - a for a, b in zip(samples, samples[1:]) if a != b]
     if any(g < 0 for g in gaps):
@@ -60,15 +64,33 @@ def drift(expected, actual, expired):
     return "pass", "inventory_match"
 
 
+def _proof_fields(data):
+    counters = data.get("totals")
+    return (
+        type(data.get("v")) is int
+        and data["v"] == 1
+        and type(data.get("generation")) is int
+        and data["generation"] >= 0
+        and isinstance(data.get("instance_id"), str)
+        and data["instance_id"]
+        and type(data.get("ts")) in (int, float)
+        and type(data.get("report_loss")) is bool
+        and type(data.get("saturated")) is bool
+        and isinstance(counters, dict)
+        and set(counters) == {"admission", "rate", "deadline", "internal", "malformed"}
+        and all(type(n) is int and 0 <= n <= 2**64 - 1 for n in counters.values())
+    )
+
+
 def proof(data, now):
-    if not data or not data.get("generation") or not 0 <= now - data["ts"] <= 120:
+    if not isinstance(data, dict) or not _proof_fields(data) or not 0 <= now - data["ts"] <= 120:
         return "unknown", "proof_stale"
     active = data.get("active_connections")
     known = type(active) is int and active >= 0
     if data.get("report_loss") or data.get("saturated") or (known and active > 256):
         return "fail", "proof_health"
-    if active == 256 or any(data.get("totals", {}).values()):
-        return "warn", "proof_pressure"
     if not known:
         return "unknown", "connections_unknown"
+    if active == 256 or any(data.get("totals", {}).values()):
+        return "warn", "proof_pressure"
     return "pass", "proof_current"

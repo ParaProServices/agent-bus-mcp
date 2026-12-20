@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -109,7 +110,13 @@ def child(root, schedule):
 
         bus._conn = traced
 
+    if schedule == "wrap":
+        guard = sqlite3.connect(root / "bus.db")
+        guard.execute("SELECT COUNT(*) FROM messages").fetchone()
+
     def shutdown():
+        if schedule == "wrap":
+            guard.close()
         ok = policy.shutdown()
         state["certified"] = ok and (root / "health/clean_shutdown.json").exists()
         return ok
@@ -170,8 +177,8 @@ def serving(root, schedule):
             proc.communicate()
 
 
-def send(client, i):
-    args = dict(to_agent="seat-b", subject="sample", body="content", idempotency_key=f"key-{i}")
+def send(client, i, body="content"):
+    args = dict(to_agent="seat-b", subject="sample", body=body, idempotency_key=f"key-{i}")
     reply = client.request(
         dict(
             jsonrpc="2.0",
@@ -274,6 +281,7 @@ def test_restart_live(enrolled, monkeypatch):
     root = enrolled
     with serving(root, "rotate"):
         assert proxy.run(root, SEAT, check=True, identity=lambda: True) == 0
+        assert keys.rotate_listener_key(root, target_gen=2)["planned"]
         assert keys.rotate_listener_key(root, target_gen=2, apply=True)["changed"]
         assert proxy.run(root, SEAT, check=True, identity=lambda: True) == 0
         for seat in (SEAT, "seat-b"):
@@ -288,7 +296,13 @@ def test_restart_live(enrolled, monkeypatch):
         keys.retire_listener_key(root, generation=1, apply=True)
         assert list(keys.load_generation_view(root)) == [2]
         monkeypatch.setenv("AGENT_BUS_SEAT", SEAT)
-        checks = doctor.run(root, SEAT, identity=lambda: True)["checks"]
+        report = doctor.run(root, SEAT, identity=lambda: True)
+        checks = report["checks"]
+        assert report["exit"] == 0, checks
+        offline = doctor.run(root, SEAT, offline=True, identity=lambda: True)
+        assert (
+            next(row["status"] for row in offline["checks"] if row["id"] == "storage") == "unknown"
+        )
         assert [c["status"] for c in checks if c["id"] in ("proof", "identity", "grants")] == [
             "pass"
         ] * 3
@@ -308,3 +322,138 @@ def test_orphan_active_is_not_a_server(enrolled):
 
 if __name__ == "__main__":
     raise SystemExit(child(Path(sys.argv[1]), sys.argv[2]))
+
+
+def test_wal_wrap_new_connections(enrolled):
+    from agent_bus_mcp import _schema
+
+    root = enrolled
+    salts = set()
+    with serving(root, "wrap"):
+        with http.ManagedClient(root, SEAT) as client:
+            for i in range(50):
+                send(client, i + 1, "x" * 60000)
+                with (root / "bus.db-wal").open("rb") as wal:
+                    salts.add(wal.read(24)[16:24])
+        assert len(salts) > 1
+        assert _schema.preflight(root / "bus.db") == 1
+        for _ in range(10):
+            with http.ManagedClient(root, SEAT) as client:
+                client.request()
+
+
+def test_open_under_writes(enrolled, spec):
+    from test_v030_proxy import frame, init, session
+
+    stop = threading.Event()
+    started = threading.Event()
+
+    def write_loop():
+        with http.ManagedClient(enrolled, SEAT) as client:
+            count = 0
+            while not stop.is_set():
+                count += 1
+                send(client, count)
+                started.set()
+                stop.wait(0.1)
+            return count
+
+    with serving(enrolled, "load"), ThreadPoolExecutor(1) as pool:
+        writer = pool.submit(write_loop)
+        try:
+            assert started.wait(10)
+            frames = [init(), frame(None, "notifications/initialized")]
+            frames.extend(frame(i, "tools/call", name="whoami", arguments={}) for i in range(1, 13))
+            code, raw = session(spec, frames)
+            replies = list(map(json.loads, raw.splitlines()))
+            assert code == 0 and len(replies) == 13
+            assert all(
+                r.get("result", {}).get("structuredContent", {}).get("ok") for r in replies[1:]
+            ), replies
+            for _ in range(100):
+                with http.ManagedClient(enrolled, SEAT) as client:
+                    client.request()
+        finally:
+            stop.set()
+            assert writer.result() > 1
+
+
+def test_concurrent_proofs(enrolled):
+    root = enrolled
+    creds = http.snapshot(root, SEAT, "seat", http.Deadline())
+    barrier = threading.Barrier(16, timeout=10)
+
+    def batch():
+        barrier.wait()
+        for _ in range(5):
+            assert len(keys.load_generation_view(root)[1]) == 32
+            conn = http._Connection(creds.bound)
+            with closing(conn.original):
+                assert http._prove(conn, creds, http.Deadline())[1] == creds.kid
+        return 5
+
+    with (
+        serving(root, "proofs"),
+        io.lease(root / ".generation.lock"),
+        ThreadPoolExecutor(16) as pool,
+    ):
+        assert sum(job.result() for job in [pool.submit(batch) for _ in range(16)]) == 80
+
+
+def test_live_registry(enrolled):
+    from agent_bus_mcp import _proof
+
+    root = enrolled
+    path = root / "auth/auth_keys.json"
+    saved = io.load(path)
+    info = path.stat()
+    creds = http.snapshot(root, SEAT, "seat", http.Deadline())
+
+    def publish(raw):
+        with io.lease(path.with_name(".auth_keys.json.lock")):
+            io.replace(path, raw)
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    with serving(root, "registry"):
+        with http.ManagedClient(root, SEAT) as client:
+            client.request()
+        doc = io.decode(saved)
+        doc["keys"] = [k for k in doc["keys"] if k["key_id"] != creds.kid]
+        publish(io.canonical(doc))
+        with (
+            http.ManagedClient(root, SEAT) as client,
+            pytest.raises(ValueError, match="listener_unverified"),
+        ):
+            client.request()
+        publish(b"{")
+        conn = http._Connection(creds.bound)
+        with closing(conn.original) as sock:
+            sock.settimeout(3)
+            conn.connect()
+            body = _proof.encode_request(_proof.ProofRequest(creds.kid, 1, os.urandom(32)))
+            sock.sendall(http.wire.request_bytes(creds.bound, body))
+            assert sock.makefile("rb").readline().startswith(b"HTTP/1.1 503 ")
+        publish(saved)
+        with http.ManagedClient(root, SEAT) as client:
+            client.request()
+
+
+def test_smoke_bind_race(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import smoke_v030 as smoke
+
+    addresses = []
+    monkeypatch.setattr(smoke, "Fixture", lambda *_: smoke.port())
+
+    def attempt(addr):
+        assert not smoke.occupied(addr)
+        addresses.append(addr)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", int(addr.split(":")[1])))
+            sock.listen()
+            assert smoke.occupied(addr)
+            if len(addresses) < 3:
+                raise smoke.BindRace
+
+    smoke.run_fixture(None, attempt)
+    assert len(addresses) == 3

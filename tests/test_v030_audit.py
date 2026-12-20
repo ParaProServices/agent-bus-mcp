@@ -162,6 +162,13 @@ if __name__ == "__main__":
     state = _bootstrap.Spec(Path(sys.argv[1]), audit_checkpoint_dir=Path(sys.argv[2]))
     with serve(state) as live:
         fault = sys.argv[3]
+        if fault == "wrap":
+            with live._conn() as anchor:
+                for i in range(4):
+                    assert call(live, body="x" * 60000)["ok"]
+                assert anchor.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0] == 0
+                assert call(live, "ping")["ok"]
+                os._exit(9)
         if fault != "clean_sink":
             marker = state.root / "health/blocked.json"
             marker.mkdir()
@@ -271,7 +278,12 @@ def test_torn_final_line_and_interior_corrupt(spec, stream):
     prior = path.read_bytes()
     private.replace(path, prior + b'{"t')
     recover(spec)
-    assert path.read_bytes() == prior
+    if stream == seg.REQUEST:
+        assert path.read_bytes() == prior
+    else:
+        assert list(seg.entries(path))[-1]["event"] == "audit_tail_repaired"
+    receipt = next((spec.root / "journal").glob("repaired-*.json"))
+    assert private.read(receipt)["tails"][stream]["tail"] == "eyJ0"
     bad = prior + b"bad\n{}\n"
     private.replace(path, bad)
     with pytest.raises(ValueError):
@@ -345,3 +357,115 @@ def test_commit_fault(spec, name, monkeypatch):
             with pytest.raises(sqlite3.DatabaseError, match="authorized"):
                 call(bus, name)
         assert before == snapshot(bus)
+
+
+def test_recover_wrapped_crash(spec):
+    initialized(spec)
+    proc = subprocess.run(
+        [sys.executable, __file__, str(spec.root), str(spec.audit_checkpoint_dir), "wrap"],
+        timeout=45,
+    )
+    assert proc.returncode == 9
+    wal = spec.root / "bus.db-wal"
+    assert wal.stat().st_size > 60000
+    if os.name == "nt":
+        for leaf in ("bus.db-wal", "bus.db-shm"):
+            path = spec.root / leaf
+            data = path.read_bytes()
+            path.unlink()
+            path.write_bytes(data)
+    assert recover(spec)["audit_rows"] == 5
+    with serve(spec) as bus:
+        assert call(bus)["ok"]
+        with bus._conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5
+
+
+def test_health_refresh_and_alarm_loss(spec, monkeypatch, capsys):
+    initialized(spec)
+    assert _audit.PROOF_INTERVAL == 60
+    monkeypatch.setattr(_audit, "PROOF_INTERVAL", 0.05)
+    with serve(spec, admission=SimpleNamespace(by_peer={1: 1})) as bus:
+        policy = bus.write_admission
+        path = spec.root / "health/proof.json"
+        start = private.read(path)
+        assert start["generation"] >= 1 and start["active_connections"] == 1
+        policy.proof_drops.record("rate")
+        policy.proof_drops("internal")
+        policy.admission.by_peer.clear()
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            time.sleep(0.02)
+            data = private.read(path)
+            if data["generation"] >= start["generation"] + 2:
+                break
+        assert (
+            data["active_connections"] == 0
+            and data["totals"]["internal"] == data["totals"]["rate"] == 1
+        )
+        assert len(list(seg.entries(spec.root / "audit" / seg.ALARM))) == 1
+        policy.fail("reserve", OSError())
+        bus.audit_logger.log_alarm(dict(event="sensitive"))
+        assert private.read(spec.root / "health/blocked.json")["dropped_alarms"] == 1
+        err = capsys.readouterr().err
+        assert "security alarm dropped" in err and "sensitive" not in err
+
+
+def test_complete_tail_without_newline(spec):
+    initialized(spec)
+    with serve(spec) as bus:
+        assert call(bus)["ok"]
+    path = spec.root / "audit" / seg.REQUEST
+    raw = private.load(path)
+    private.replace(path, raw[:-1])
+    recover(spec)
+    assert private.load(path) == raw
+    for tail in (b'{"k":bogus', b'{"k":1,}', b'{"x":1.0.', b'{"k":false}oops'):
+        private.replace(path, raw + tail)
+        with pytest.raises(ValueError):
+            recover(spec)
+        assert private.load(path) == raw + tail
+
+
+def test_conflict_and_completion_notice(spec):
+    initialized(spec)
+    with serve(spec) as bus:
+        args = dict(idempotency_key="same", notify_on_complete=True)
+        mid = call(bus, **args)["message_id"]
+        rejected = call(bus, body="different", **args)
+        assert rejected["error"] == "idempotency_key_conflict"
+        with bus._conn() as conn:
+            assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+            assert conn.execute("SELECT count(*) FROM auth_audit").fetchone()[0] == 2
+        recipient = dict(caller="seat-b", agent="seat-b", message_id=mid)
+        call(bus, "ack_message", **recipient)
+        done = call(bus, "complete_message", **recipient)
+        original = call(bus, "get_message", message_id=mid)
+        assert original["message"]["completion_notice_id"] == done["completion_notice_id"]
+    assert (spec.root / "health/clean_shutdown.json").exists()
+
+
+def test_shutdown_rejects_replaced_health_directory(spec):
+    initialized(spec)
+    path = spec.root / "health"
+    with serve(spec) as bus:
+        path.rename(spec.root / "prior")
+        private.private(path)
+        for prior in (spec.root / "prior").iterdir():
+            if prior.is_file():
+                private.create(path / prior.name, private.load(prior))
+        assert not bus.write_admission.shutdown()
+    assert not (path / "clean_shutdown.json").exists()
+
+
+def test_latched_start_no_ddl(spec, monkeypatch):
+    from agent_bus_mcp import auth_server
+
+    initialized(spec)
+    private.persist(spec.root / "health/blocked.json", dict(fault="blocked"))
+    calls = []
+    monkeypatch.setattr(
+        auth_server.AuthenticatedBusInstance, "_init_db", lambda self: calls.append(self)
+    )
+    with serve(spec) as bus:
+        assert not calls and call(bus) == BLOCKED

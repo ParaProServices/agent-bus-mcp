@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Attested JSON host updates and durable recovery."""
 
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -204,3 +205,49 @@ def test_stage_failure(spec, config, monkeypatch, kind):
             setup(spec, host=cfg)
     assert io.load(cfg.path) == b"{}"
     setup(spec, host=cfg)
+
+
+def test_inherited_host_permissions(spec, config):
+    folder = spec.root.parent / "settings"
+    folder.mkdir(mode=0o755)
+    path = folder / config.path.name
+    path.write_bytes(b'{"keep":true}')
+    cfg = replace(config, path=path)
+
+    def security():
+        if os.name == "nt":
+            import subprocess
+
+            return subprocess.check_output(["icacls", str(path)])
+        return path.stat().st_mode
+
+    before = security()
+    for remove in (False, True):
+        setup(spec, host=attest(spec, cfg, remove=remove), remove=remove)
+        assert security() == before and io.decode(path.read_bytes())["keep"]
+
+
+def test_untrusted_ancestor(spec, config):
+    parent = spec.root.parent / "shared"
+    folder = parent / "trusted"
+    parent.mkdir()
+    io.private(folder)
+    if os.name == "nt":
+        import subprocess
+
+        subprocess.run(
+            ["icacls", str(parent), "/grant", "*S-1-1-0:M"], check=True, capture_output=True
+        )
+    else:
+        parent.chmod(0o777)
+    with pytest.raises(ManagedError) as exc:
+        attest(spec, replace(config, path=folder / "host.json"))
+    assert exc.value.exit_code == 2
+
+
+def test_limits_before_decode(spec, config):
+    io.create(config.path, b"?" * (4 * 1024**2 + 1))
+    with pytest.raises(ManagedError, match="file_too_large"):
+        attest(spec, config)
+    with pytest.raises(ManagedError, match="file_too_large"):
+        en._records(config.path)

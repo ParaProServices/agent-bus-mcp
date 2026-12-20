@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Genesis, verified clean stops and explicit offline recovery."""
 
+import base64
+import codecs
 import json
 import os
+import re
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -179,6 +183,35 @@ def verify(conn, logs, directory, *, repair=False, tails=None, health_root=None)
     )
 
 
+def _partial(line):
+    """Only a prefix which can be extended to a JSON object is repairable."""
+    decoder = codecs.getincrementaldecoder("utf8")()
+    text = decoder.decode(line, final=False)
+    check(text.startswith("{") and not line.endswith(b"\n"), "invalid tail")
+    try:
+        io.decode(text.encode())
+    except json.JSONDecodeError as exc:
+        fragment = text[exc.pos :]
+        if exc.msg.startswith("Unterminated string"):
+            return
+        check(not decoder.getstate()[0], "invalid partial character")
+        if exc.msg.startswith("Invalid \\u") and re.fullmatch("u[0-9a-fA-F]{0,3}", fragment):
+            return
+        if exc.msg == "Expecting value" and (
+            fragment == "-" or any(s.startswith(fragment) for s in ("null", "true", "false"))
+        ):
+            return
+        if exc.msg.startswith("Expecting ','") and re.fullmatch(r"\.|[eE][+-]?", fragment):
+            try:
+                io.decode((text + "0").encode())
+            except json.JSONDecodeError as completed:
+                check(completed.pos == len(text) + 1, "invalid partial number")
+            return
+        check(exc.pos == len(text), "invalid JSON prefix")
+        return
+    raise ValueError("invalid JSON suffix")
+
+
 def _entries(path, tails):
     if tails is None or path.name not in (seg.REQUEST, seg.ALARM):
         yield from seg.entries(path)
@@ -188,55 +221,120 @@ def _entries(path, tails):
             try:
                 event = io.decode(line)
             except (json.JSONDecodeError, UnicodeDecodeError):
-                check(not f.read(1), "interior corruption")
+                _partial(line)
+                newline = False
             else:
                 check(isinstance(event, dict))
+                yield event
                 if line.endswith(b"\n"):
-                    yield event
                     continue
-            size = f.tell() - len(line)
+                newline = True
+            offset = f.tell() - len(line)
             f.seek(0)
             tails[path.name] = dict(
-                offset=size, length=len(line), sha256=io.sha(line), prefix=io.sha(f.read(size))
+                offset=offset,
+                sha256=io.sha(line),
+                prefix=io.sha(f.read(offset)),
+                tail=base64.b64encode(line).decode(),
+                newline=newline,
             )
             return
+
+
+def _repair_one(logs, name, item):
+    check(name in (seg.REQUEST, seg.ALARM))
+    raw = base64.b64decode(item["tail"], validate=True)
+    check(io.sha(raw) == item["sha256"])
+    with io.stream(logs / name, "r+b") as f:
+        check(io.sha(f.read(item["offset"])) == item["prefix"])
+        current = f.read()
+        wanted = raw + b"\n" if item["newline"] else b""
+        if current == raw:
+            if item["newline"]:
+                f.write(b"\n")
+            else:
+                f.truncate(item["offset"])
+            f.flush()
+            os.fsync(f.fileno())
+        else:
+            match(current == wanted)
 
 
 def _repair(root, logs, tails):
     path = root / "journal/repair.json"
     entry = journal.pending(path, {"repair"})
     if not entry and tails:
-        entry = journal.intent("repair", "repairing", tails=tails)
+        entry = journal.intent("repair", "repairing", tails=tails, ts=time.time())
         journal.save(path, entry)
     if not entry:
         return
     match(entry["phase"] == "repairing" and tails.items() <= entry["tails"].items())
-    for name, item in entry["tails"].items():
-        check(name in (seg.REQUEST, seg.ALARM))
-        with io.stream(logs / name, "r+b") as f:
-            check(io.sha(f.read(item["offset"])) == item["prefix"])
-            if name in tails:
-                check(io.sha(f.read()) == item["sha256"])
-                f.truncate(item["offset"])
-                os.fsync(f.fileno())
-            else:
-                check(not f.read(1))
+    alarm = dict(ts=entry["ts"], event="audit_tail_repaired", op_id=entry["op_id"])
+    target = logs / seg.ALARM
+    data = io.canonical(alarm)
+    with io.stream(target) as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - len(data)))
+        already = f.read() == data
+    if not already:
+        for name, item in entry["tails"].items():
+            _repair_one(logs, name, item)
+        with io.stream(target, "ab") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
     io.move(path, root / "journal" / ("repaired-" + entry["op_id"] + ".json"))
+
+
+def _sidecars(db, create):
+    for suffix in ("-wal", "-shm"):
+        path = db.with_name(db.name + suffix)
+        if not os.path.lexists(path):
+            if create:
+                io.create(path)
+            continue
+        io.identity(path)
+        if os.name == "nt":
+            from . import auth_client
+
+            with io.pinned(path.parent):
+                try:
+                    auth_client.verify_windows_protected_path(path, check_parent=False)
+                except auth_client.BusAuthConfigError:
+                    io.win.verify_parent(path)
+                    auth_client.protect_windows_path(path, is_dir=False)
+
+
+def _recover_wal(db):
+    _sidecars(db, False)
+    check(schema.preflight(db) == 1)
+    _sidecars(db, True)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
+        check(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "bus_busy")
+        _sidecars(db, False)
+    _sidecars(db, True)
+    check(schema.preflight(db) == 1)
 
 
 def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
     root = db.parent
     directory = checkpoint_dir or logs
-    check(schema.preflight(db) == 1)
     match(not (root / "journal/maintenance.json").exists())
+    if apply:
+        from .auth_client import BusAuthConfigError
+
+        try:
+            check(schema.preflight(db) == 1)
+        except BusAuthConfigError:
+            if os.name != "nt":
+                raise
     if not apply:
         with schema.inspect(db) as conn:
             schema.integrity(conn)
             return verify(conn, logs, directory, health_root=root / "health")
     with io.lease(root / ".maintenance.lock"), io.lease(root / ".audit.lock"):
         match(not (root / "journal/maintenance.json").exists())
-        check(schema.preflight(db) == 1)
         io.reserve(root, logs, directory)
+        _recover_wal(db)
         with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             schema.integrity(conn)

@@ -118,8 +118,15 @@ class _Client(http.ManagedClient):
     def _snapshot(self, deadline):
         snap = super()._snapshot(deadline)
         require(not self.job or not self.job.cancelled, "cancelled")
-        require(self.expected is None or self.expected == snap, "credential_generation_incoherent")
+        require(self.expected is None or self.expected == snap, "profile_changed")
         return snap
+
+
+def _timeout(job):
+    data = dict(error="request_timeout")
+    if job.method == "tools/call":
+        data["outcome"] = "unknown"
+    return _error(job.key, "request_timeout", data=data)
 
 
 def _execute(client, job, version, completed):
@@ -137,7 +144,9 @@ def _execute(client, job, version, completed):
         data = dict(evidence=reason)
         if reason == "upstream_connection_lost":
             data["outcome"] = "unknown"
-        result = _error(job.key, reason, data=data)
+        result = (
+            _timeout(job) if reason == "request_timeout" else _error(job.key, reason, data=data)
+        )
     except Exception:
         result = _error(
             job.key,
@@ -164,9 +173,14 @@ class _Pool:
 
     def _reply(self, job, result):
         if job.key is not None:
-            del self.ids[job.key]
+            if self.ids.get(job.key) is job:
+                del self.ids[job.key]
             if not job.cancelled:
-                self.writer.send(stdio.encode(result), job.deadline)
+                limit = job.deadline
+                if time.monotonic() >= limit.end:
+                    result = _timeout(job)
+                    limit = http.Deadline(1)
+                self.writer.send(stdio.encode(result), limit)
 
     def _cancel(self, key):
         job = self.ids.get(key) if _id(key) else None
@@ -248,7 +262,11 @@ class _Pool:
                     if self.active:
                         break
                     self._reload(job)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                if isinstance(exc, TimeoutError) or getattr(exc, "code", None) == "request_timeout":
+                    self.pending.take(now)
+                    self._reply(job, _timeout(job))
+                    continue
                 self.failed = True
                 break
             job, expired = self.pending.take(time.monotonic())
@@ -289,15 +307,23 @@ class _Pool:
         while self.idle:
             self.idle.pop().close()
 
+    def _expire(self):
+        for job, client in self.active.items():
+            if not job.cancelled and time.monotonic() >= job.deadline.end:
+                job.interrupt(client)
+                if job.key is not None:
+                    self.ids.pop(job.key, None)
+                    self.writer.send(stdio.encode(_timeout(job)), http.Deadline(1))
+
     def _abort(self):
         for job, client in self.active.items():
-            if self.failed and not job.cancelled:
+            if not job.cancelled:
                 reason = "upstream_connection_lost"
                 self._reply(
                     job, _error(job.key, reason, data=dict(evidence=reason, outcome="unknown"))
                 )
             job.interrupt(client)
-        while self.failed and self.pending.waiting:
+        while self.pending.waiting:
             job, _ = self.pending.take(time.monotonic())
             self._reply(job, _error(job.key, "proxy_unavailable"))
         for job, client in self.active.items():
@@ -317,14 +343,17 @@ class _Pool:
                 if self.failed:
                     break
                 if eof and not self.active and not self.pending.waiting:
-                    return 0
-                for job in self.active:
-                    job.deadline.remaining()
+                    return int(reader.failed)
+                self._expire()
                 try:
                     if eof:
                         self._finish(*self.done.get(timeout=0.01))
                     else:
-                        row = reader.receive(0.01)
+                        try:
+                            row = reader.receive(0.01)
+                        except (TimeoutError, OSError):
+                            reader.failed = True
+                            row = None
                         if row is None:
                             eof = True
                         else:

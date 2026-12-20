@@ -5,10 +5,11 @@ import os
 import re
 import sqlite3
 import struct
+import time
 from contextlib import closing, contextmanager
 
 from . import _private_io as io
-from ._errors import Evidence, check
+from ._errors import Evidence, Exit, ManagedError, check
 
 BUILD = "agent-bus-server 0.3.0"
 _META = "CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -40,17 +41,19 @@ def _wal(f, size, version, image=None):
     total = _sum(header[:24], endian)
     check(total == (a, b), "header checksum")
     changes = {}
-    pending = version
+    pending = None
     while frame := f.read(24):
         data = f.read(size)
-        check(len(frame) == 24 and len(data) == size, "torn WAL")
+        if len(frame) != 24 or len(data) != size:
+            break
         number, commit, s, t, a, b = struct.unpack(">6I", frame)
-        check(number > 0 and (s, t) == (salt1, salt2), "frame salts")
+        if not number or (s, t) != (salt1, salt2):
+            break
         total = _sum(data, endian, _sum(frame[:8], endian, total))
-        check(total == (a, b), "frame checksum")
+        if total != (a, b):
+            break
         if number == 1:
-            n, pending = _page(data)
-            check(n == size)
+            pending = data
         if image is not None:
             changes[number] = data
             if commit:
@@ -61,8 +64,10 @@ def _wal(f, size, version, image=None):
                     if index <= commit:
                         image[(index - 1) * size : index * size] = block
                 changes.clear()
-        if commit:
-            version = pending
+        if commit and pending is not None:
+            n, version = _page(pending)
+            check(n == size)
+            pending = None
     return version
 
 
@@ -73,7 +78,7 @@ def _stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def preflight(db_path):
+def _preflight(db_path):
     """Never open SQLite on a live WAL pair during inspection."""
     io.safe(db_path)
     wal, shm, journal = [db_path.with_name(db_path.name + x) for x in ("-wal", "-shm", "-journal")]
@@ -86,6 +91,13 @@ def preflight(db_path):
     if db is None:
         check(not any(before), "orphan sidecar")
         return None
+    try:
+        return _version(db_path, db, wal, w, j)
+    finally:
+        check(before == stamps(), "unstable database")
+
+
+def _version(db_path, db, wal, w, j):
     with io.stream(db_path) as f:
         size, version = _page(f.read(100))
         check(version <= 1, Evidence.SCHEMA_TOO_NEW)
@@ -99,34 +111,54 @@ def preflight(db_path):
                 sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)
             ) as conn:
                 check(conn.execute("PRAGMA user_version").fetchone()[0] == version)
-        check(before == stamps(), "unstable database")
     return version
+
+
+def _stable(fn, db):
+    for attempt in range(4):
+        try:
+            return fn(db)
+        except ManagedError as exc:
+            if exc.code not in {"unstable read", "unstable database", "unstable handle"}:
+                raise
+        except FileNotFoundError:
+            if not db.exists():
+                raise
+        time.sleep(0.005 * (attempt + 1))
+    raise ManagedError("bus_busy", Exit.OPERATION)
+
+
+def preflight(db_path):
+    return _stable(_preflight, db_path)
+
+
+def _snapshot(db):
+    wal = db.with_name(db.name + "-wal")
+    before = _stamp(db), _stamp(wal)
+    version = _preflight(db)
+    check(version is not None)
+    if before[1] and before[1][2]:
+        image = bytearray(io.load(db))
+        size, base = _page(image)
+        with io.stream(wal) as frames:
+            check(_wal(frames, size, base, image) == version, "unstable read")
+        image[18:20] = b"\x01\x01"
+    else:
+        image = None
+    check(before == (_stamp(db), _stamp(wal)), "unstable read")
+    return image, version
 
 
 @contextmanager
 def inspect(db):
-    wal = db.with_name(db.name + "-wal")
-    before = _stamp(db), _stamp(wal)
-    version = preflight(db)
-    check(version is not None)
-    with closing(sqlite3.connect(":memory:")) as conn:
-        if before[1] and before[1][2]:
-            image = bytearray(io.load(db))
-            size, base = _page(image)
-            with io.stream(wal) as frames:
-                check(_wal(frames, size, base, image) == version)
-            # SQLite deserialize expects a rollback-mode in-memory image.
-            image[18:20] = b"\x01\x01"
+    image, version = _stable(_snapshot, db)
+    uri = ":memory:" if image else db.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        if image:
             conn.deserialize(image)
-            conn.execute("PRAGMA query_only=ON")
-            check(conn.execute("PRAGMA user_version").fetchone()[0] == version)
-            yield conn
-        else:
-            with closing(
-                sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
-            ) as snapshot:
-                yield snapshot
-        check(before == (_stamp(db), _stamp(wal)), "unstable read")
+        conn.execute("PRAGMA query_only=ON")
+        check(conn.execute("PRAGMA user_version").fetchone()[0] == version, "bus_busy")
+        yield conn
 
 
 def metadata(epoch):
@@ -181,6 +213,21 @@ def snapshot(db, destination):
 def migrate(db, epoch, *, restore=False):
     """Caller holds maintenance and has sealed the pre-image for an old store."""
     check(preflight(db) is not None)
+    check(re.fullmatch("[0-9a-f]{32}", epoch))
+    stage = db.with_name(".migration-" + epoch)
+    # A retry only discards scratch data for this journal's uncommitted epoch.
+    for path in (stage.with_name(stage.name + "-journal"), stage):
+        if path.exists():
+            io.remove(path)
+    snapshot(db, stage)
+    _migrate_stage(stage, epoch, restore)
+    with io.stream(stage, "r+b") as f:
+        os.fsync(f.fileno())
+    check(not any(db.with_name(db.name + s).exists() for s in ("-wal", "-shm")))
+    io.move(stage, db, overwrite=True)
+
+
+def _migrate_stage(db, epoch, restore):
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         version = conn.execute("PRAGMA user_version").fetchone()[0]

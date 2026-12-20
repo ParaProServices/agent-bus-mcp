@@ -1008,14 +1008,7 @@ class AuthKeyStore:
         self._stamp: tuple[int, int, int, int, int] | None = None
         self._records: dict[str, _KeyRecord] = {}
         if _write_admission.constructing():
-            def live_principal(kid: str, now: float | None = None) -> Principal | None:
-                """Inspect only the loaded snapshot. Do not reload or update counters."""
-                rec = self._records.get(kid)
-                if rec and self._is_active(rec, time.time() if now is None else now):
-                    return rec.principal
-                return None
-
-            self.live_principal = live_principal
+            self.live_principal = _write_admission.managed_lookup(self)
         self._reserved_service_seats: frozenset[str] = frozenset()
         self.last_reload_error: str | None = None
         if self._path is not None:
@@ -2920,9 +2913,9 @@ class AuthenticatedBusInstance:
             )
         if self.write_admission is not None:
             self.write_admission.preflight(self.db_path)
-        self._init_db()
-        if self.write_admission is not None:
             self.write_admission.start(self)
+        else:
+            self._init_db()
         self.inner_app = self.mcp.streamable_http_app()
         self.middleware = BusAuthMiddleware(
             self.inner_app,
@@ -3593,7 +3586,7 @@ class AuthenticatedBusInstance:
             target_message_id,
             auth_result,
         )
-        if _write_admission.diagnostic(self, tool, ctx):
+        if _write_admission.diagnostic(self, tool, ctx, alarm):
             return {}
         if conn is not None:
             conn.execute(insert_sql, insert_params)
@@ -4584,6 +4577,7 @@ class AuthenticatedBusInstance:
                     )
                 c.execute("COMMIT")
 
+            _write_admission.conflict_audit(inst, conflict_id, ctx, eff_from, already_audited)
             if conflict_id is not None:
                 return {
                     "ok": False,
@@ -5329,8 +5323,8 @@ class AuthenticatedBusInstance:
             with inst._conn() as c:
                 row = c.execute(
                     "SELECT id,ts,from_agent,to_agent,subject,body,thread,acked,acked_ts,"
-                    "done,done_ts,done_by,result,authenticated_from_principal,client_class,hop "
-                    "FROM messages WHERE id=?",
+                    "done,done_ts,done_by,result,authenticated_from_principal,client_class,hop"
+                    + _write_admission.notice_column(inst) + "FROM messages WHERE id=?",
                     (mid,),
                 ).fetchone()
 

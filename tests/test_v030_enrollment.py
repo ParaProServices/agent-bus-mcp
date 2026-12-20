@@ -53,6 +53,12 @@ def test_roles_and_adopt(spec, role):
     other = en.bootstrap.Spec(root.parent / "new", spec.bus)
     en.bootstrap.ensure_initialized(other, True)
     io.replace(other.root / "auth/auth_keys.json", io.load(root / "auth/auth_keys.json"))
+    if role == "poller":
+        setup(other, expires_in="1d")
+        with pytest.raises(ManagedError, match="mint_refused"):
+            setup(other, adopt=src, **kw)
+        setup(other, remove=True)
+        io.replace(other.root / "auth/auth_keys.json", io.load(root / "auth/auth_keys.json"))
     assert setup(other, adopt=src, **kw)["changed"]
     assert records(other) == [record]
     assert io.read(other.root / f"ownership/{SEAT}.{row['role']}.json")["adopted"]

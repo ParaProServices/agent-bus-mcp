@@ -61,6 +61,13 @@ def test_populated_restore_archive_and_interrupted_genesis(spec, monkeypatch, ph
     profile = root / "profile.json"
     old = io.read(profile)["bus_epoch"]
     files = [
+        profile,
+        *(
+            p
+            for name in ("auth", "listener", "ownership")
+            for p in (root / name).rglob("*")
+            if p.is_file() and not p.name.endswith(".lock")
+        ),
         root / "bus.db",
         *list((root / "health").glob("*.json")),
         *list((root / "audit").glob("*.jsonl")),
@@ -194,3 +201,19 @@ if __name__ == "__main__":
 
     io.move = interrupt
     recovery.restore(root, first, last, {"first": sys.argv[4], "last": sys.argv[5]}, apply=True)
+
+
+def test_restore_copy_verification(spec, monkeypatch):
+    args = pair(spec)
+    profile = io.digest(spec.root / "profile.json")
+    copy = recovery.copy
+
+    def corrupt(src, dst):
+        copy(src, dst)
+        if dst == spec.root / "bus.db":
+            io.replace(dst, b"bad")
+
+    monkeypatch.setattr(recovery, "copy", corrupt)
+    with pytest.raises(ValueError, match="restore digest"):
+        recovery.restore(spec.root, *args, apply=True)
+    assert io.digest(spec.root / "profile.json") == profile

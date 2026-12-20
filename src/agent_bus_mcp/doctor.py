@@ -70,7 +70,11 @@ def _storage(add, root, profile, online):
             add("checkpoint", "pass", "checkpoint_verified")
     except ERRORS:
         add("checkpoint", "fail", "audit_checkpoint_failed")
-    if os.path.lexists(health / "blocked.json") or not (online or (health / "clean_shutdown.json").exists()):
+    stopped = not (online or (health / "clean_shutdown.json").exists())
+    blocked = os.path.lexists(health / "blocked.json")
+    if stopped and not blocked and io.busy(root / ".maintenance.lock"):
+        add("storage", "unknown", "server_active")
+    elif blocked or stopped:
         add("storage", "fail", "storage_blocked", action="run_admin_verify_audit_resume")
     else:
         add("storage", "pass", "storage_available")

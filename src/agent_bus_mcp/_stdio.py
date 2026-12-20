@@ -70,7 +70,7 @@ class Admission:
         self.size = 0
 
     def add(self, item, size, now):
-        if len(self.waiting) >= 32 or self.size + size > MAX_PENDING:
+        if len(self.waiting) >= 16 or self.size + size > MAX_PENDING:
             return False
         self.waiting.append((item, size, now + WAIT))
         self.size += size
@@ -93,6 +93,7 @@ class Admission:
 class Reader:
     def __init__(self, stream):
         self.events = queue.Queue(maxsize=1)
+        self.failed = False
         self.partial = None
         self.permit = threading.Event()
         self.permit.set()
@@ -110,15 +111,14 @@ class Reader:
                 self.permit.wait()
             self.events.put(None)
         except Exception:
-            self.events.put(False)
+            self.failed = True
+            self.events.put(None)
 
     def receive(self, timeout):
         partial = self.partial
         if partial:
             partial.remaining()
         row = self.events.get(timeout=timeout)
-        if row is False:
-            raise OSError
         if row is None:
             self.thread.join()
         self.permit.set()

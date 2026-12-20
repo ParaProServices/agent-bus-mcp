@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import PureWindowsPath
 
 from ._errors import Evidence, Exit, ManagedError, check
@@ -67,11 +68,34 @@ def _check_mode(info, directory):
         )
 
 
+_host = ContextVar("host_file", default=None)
+
+
+@contextmanager
+def host_access(path):
+    """Relax private mode solely for this attested file and its trusted directory."""
+    safe(path)
+    token = _host.set(path)
+    try:
+        try:
+            inspect_parent(path.parent)
+        except PermissionError:
+            raise ManagedError("unsafe_host_config") from None
+        yield
+    finally:
+        _host.reset(token)
+
+
 @contextmanager
 def pinned(path, strict=True):
     safe(path)
+    host = _host.get()
+    if host and path == host.parent:
+        strict = False
     if os.name == "nt":
         with win.pinned(path, strict) as handle:
+            if host and path == host.parent:
+                _trusted_windows(path)
             yield handle
         return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -92,6 +116,14 @@ def pinned(path, strict=True):
         os.close(fd)
 
 
+def _trusted_windows(path):
+    try:
+        for parent in (*reversed(path.parents), path):
+            win.verify_parent(parent)
+    except (RuntimeError, PermissionError):
+        raise ManagedError("unsafe_parent") from None
+
+
 def inspect_parent(path):
     path = safe(path)
     while not path.exists():
@@ -99,7 +131,7 @@ def inspect_parent(path):
         path = path.parent
     with pinned(path, False):
         if os.name == "nt":
-            win.verify_parent(path)
+            _trusted_windows(path)
         return path
 
 
@@ -124,7 +156,10 @@ def private(path):
 def identity(path):
     info = path.lstat()
     check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "file type or links")
-    _check_mode(info, False)
+    if path == _host.get() and os.name != "nt":
+        check(info.st_uid == os.geteuid() and not info.st_mode & 0o7022, "unsafe_host_config")
+    else:
+        _check_mode(info, False)
     return info
 
 
@@ -136,7 +171,7 @@ def stream(path, mode="rb"):
         if not create:
             identity(path)
         if os.name == "nt":
-            fd = win.descriptor(path, write, create)
+            fd = win.descriptor(path, write, create, host=path == _host.get())
         else:
             flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
             if create:
@@ -150,10 +185,13 @@ def stream(path, mode="rb"):
             raise
 
 
-def load(path):
+def load(path, *, limit=None):
     with stream(path) as f:
         before = os.fstat(f.fileno())
-        data = f.read()
+        if limit is not None:
+            check(before.st_size <= limit, "file_too_large")
+        data = f.read(-1 if limit is None else limit + 1)
+        check(limit is None or len(data) <= limit, "file_too_large")
         after = identity(path)
         check(
             os.path.samestat(before, after)
@@ -205,10 +243,20 @@ def move(src, dst, *, overwrite=False):
     safe(dst)
     with pinned(src.parent) as a, pinned(dst.parent) as b:
         old = identity(src)
+        host = dst == _host.get() and overwrite
         if os.path.lexists(dst):
             check(overwrite, "destination exists")
-            identity(dst)
-        if os.name == "nt":
+            prior = identity(dst)
+            if host and os.name != "nt":
+                with stream(src, "r+b") as staged:
+                    os.fchown(staged.fileno(), -1, prior.st_gid)
+                    os.fchmod(staged.fileno(), stat.S_IMODE(prior.st_mode))
+                    os.fsync(staged.fileno())
+        else:
+            check(not host, "host_plan_drift")
+        if host and os.name == "nt":
+            win.replace_host(src, dst)
+        elif os.name == "nt":
             os.replace(src, dst)
         else:
             os.replace(src.name, dst.name, src_dir_fd=a, dst_dir_fd=b)
@@ -243,11 +291,27 @@ def persist(path, obj):
     replace(path, canonical(obj))
 
 
+def busy(path):
+    if not path.exists():
+        return False
+    try:
+        _lock(path).close()
+    except ManagedError as exc:
+        if isinstance(exc.__cause__, (BlockingIOError, PermissionError)):
+            return True
+        raise
+    return False
+
+
 def lease(path):
     try:
         create(path)
     except FileExistsError:
         pass
+    return _lock(path)
+
+
+def _lock(path):
     f = stream(path, "r+b")
     try:
         if os.name == "nt":

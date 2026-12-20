@@ -154,7 +154,7 @@ def test_proof_snapshot(spec, monkeypatch, age, active, status):
     setup_state(spec, monkeypatch)
     io.persist(
         spec.root / "health/proof.json",
-        dict(v=1, ts=time.time() - age, active_connections=active, generation="a" * 32),
+        _health(time.time() - age, active),
     )
     assert observe(spec)[1]["proof_drops"]["status"] == status
 
@@ -164,7 +164,7 @@ def test_online(spec, monkeypatch):
         assert observe(spec, False)[0] == 4
         io.persist(
             spec.root / "health/proof.json",
-            dict(v=1, ts=time.time(), generation="a" * 32, active_connections=1),
+            _health(time.time(), 1),
         )
         assert observe(spec, False, require_tools=["ping"])[0] == 0
         assert observe(spec, False, require_tools=["other"])[0] == 2
@@ -206,10 +206,24 @@ def test_blocked_marker(spec, monkeypatch):
     assert code == 1 and rows["storage"]["evidence"] == "storage_blocked"
 
 
+def _health(ts, active):
+    return dict(
+        v=1,
+        ts=ts,
+        generation=1,
+        instance_id="a" * 32,
+        active_connections=active,
+        report_loss=False,
+        saturated=False,
+        totals=dict.fromkeys(("rate", "malformed", "internal", "admission", "deadline"), 0),
+    )
+
+
 def test_health_precedence():
-    data = dict(generation="a" * 32, ts=1)
+    data = dict(v=1, generation=1, instance_id="a" * 32, ts=1)
     assert diag.proof(data, 121)[0] == "unknown"
-    data.update(totals={"admission": 2})
+    data = _health(1, 1)
+    data["totals"]["admission"] = 2
     assert diag.proof(data, 121)[0] == "warn"
     data.update(report_loss=True)
     assert diag.proof(data, 121)[0] == "fail"

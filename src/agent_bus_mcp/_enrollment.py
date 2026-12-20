@@ -54,9 +54,9 @@ def _policy(role, tools, ttl, adopt):
 
 
 def _records(path):
-    raw = io.load(path)
+    raw = io.load(path, limit=4 * 1024**2)
     doc = io.decode(raw)
-    check(len(raw) <= 4 * 1024**2 and type(doc["version"]) is int and doc["version"] == 1)
+    check(type(doc["version"]) is int and doc["version"] == 1)
     server.AuthKeyStore.validate_records(doc["keys"])
     return doc["keys"]
 
@@ -130,7 +130,20 @@ class _Setup:
 
     def _mint(self, apply):
         if self.adopt:
-            return self._source()
+            token, record, side = self._source()
+            if self.role == "poller" and record["expires_at"] is None:
+                now = time.time()
+                check(
+                    not any(
+                        other["seat"] == self.seat
+                        and other["scope"] == "bus"
+                        and other["key_id"] != record["key_id"]
+                        and admin._record_active_until(other) > now
+                        for other in self.records
+                    ),
+                    "mint_refused",
+                )
+            return token, record, side
         now = time.time()
         args = dict(self.policy)
         seconds = args.pop("seconds")
@@ -408,6 +421,14 @@ def setup(
     check(not remove or (not tools and not expires_in and not adopt))
     policy = None if remove else _policy(role, tools, expires_in, adopt)
     op = _Setup(spec, seat, role, policy, adopt, remove, host)
+    if host:
+        with io.host_access(host.path):
+            return _execute(op, offline, apply)
+    return _execute(op, offline, apply)
+
+
+def _execute(op, offline, apply):
+    spec, remove = op.spec, op.remove
     edit = op.inspect(apply)
     result = hosts.result_plan(edit)
     actions = result["actions"]
@@ -419,7 +440,7 @@ def setup(
     if remove:
         actions.append("revoke_adopted" if op.doc["adopted"] else "revoke")
     elif op.pending or not op.doc:
-        actions.append("adopt" if adopt else "enroll")
+        actions.append("adopt" if op.adopt else "enroll")
     if edit and edit["old_sha256"] != edit["new_sha256"]:
         actions.append("host")
     if not apply:
@@ -428,7 +449,9 @@ def setup(
     result["changed"] = op.apply(edit)
     result["removed"] = remove
     if not offline and not remove:
-        with ManagedClient(spec.root, seat, role, required=policy["allowed_tools"]) as client:
+        with ManagedClient(
+            spec.root, op.seat, op.role, required=op.policy["allowed_tools"]
+        ) as client:
             try:
                 client.request()
             except ManagedError as error:

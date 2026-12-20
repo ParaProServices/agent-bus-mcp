@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """One proof, identity and grant set per original managed socket."""
 
-import base64
-import hmac
 import itertools
 import os
 import re
@@ -16,7 +14,7 @@ from pathlib import Path
 
 from . import _paths as paths
 from . import _private_io as io
-from . import _schema, auth_client
+from . import _proof, auth_client
 from . import _wire as wire
 from ._errors import Exit, ManagedError, check
 from ._wire import Deadline
@@ -32,17 +30,43 @@ _LOST = "upstream_connection_lost"
 
 class _Failure(ManagedError):
     def __init__(self, code, detail=None):
-        super().__init__(code, Exit.OPERATION if code == _LOST else Exit.REFUSED)
+        super().__init__(
+            code,
+            Exit.OPERATION
+            if code in (_LOST, "request_timeout", "upstream_rate_limited", "upstream_unavailable")
+            else Exit.REFUSED,
+        )
         self.evidence = code
         self.detail = detail
         self.outcome = "unknown" if self.evidence == _LOST else None
 
 
-def _b64(value):
-    check(isinstance(value, str) and re.fullmatch("[a-zA-Z0-9_-]{43}", value))
-    raw = base64.urlsafe_b64decode(value + "=")
-    check(len(raw) == 32 and base64.urlsafe_b64encode(raw)[:-1] == value.encode("ascii"))
-    return raw
+class _StatusReader:
+    """Classify explicit refusals before the shared wire reader requires a 200."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.prefix = b""
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+    def settimeout(self, seconds):
+        self.sock.settimeout(seconds)
+
+    def recv(self, n):
+        data = self.sock.recv(n)
+        if len(self.prefix) < 13:
+            self.prefix += data[: 13 - len(self.prefix)]
+            if re.fullmatch(rb"HTTP/1\.1 (401|403|429|503) ", self.prefix):
+                code = {
+                    401: "unauthorized",
+                    403: "forbidden",
+                    429: "upstream_rate_limited",
+                    503: "upstream_unavailable",
+                }[int(self.prefix[9:12])]
+                raise _Failure(code)
+        return data
 
 
 @dataclass(frozen=True, repr=False)
@@ -67,7 +91,12 @@ def _file(path):
     try:
         before = identity()
         raw = io.load(path)
-        return raw, (before, identity(), io.sha(raw))
+        after = identity()
+        if path.name == "profile.json" and before == after:
+            before = after = None
+        return raw, (before, after, io.sha(raw))
+    except TimeoutError:
+        raise
     except (OSError, ValueError, auth_client.BusAuthConfigError) as exc:
         return None, (None, None, type(exc).__name__)
 
@@ -85,13 +114,13 @@ def _parse(root, seat, role, values, stamp):
     kid = row["key_id"]
     check(match and match[1] == kid)
     check(io.decode(sidecar) == dict(seat=seat, role=role, kid=kid))
-    data = io.decode(pin)
-    generation = row["bik_gen"]
-    check(pin == io.canonical(dict(v=1, bik_gen=generation, pin=data["pin"])))
-    check(generation in p["listener"].values())
-    return _Credentials(
-        seat, role, token, kid, _b64(data["pin"]), generation, p["bus"], p["bus_epoch"], stamp
+    generation, secret = _proof.parse_pin_document(pin)
+    check(
+        generation == row["bik_gen"]
+        and pin == io.canonical(io.decode(_proof.encode_pin_document(generation, secret)))
     )
+    check(generation in p["listener"].values())
+    return _Credentials(seat, role, token, kid, secret, generation, p["bus"], p["bus_epoch"], stamp)
 
 
 def snapshot(root, seat, role, deadline):
@@ -110,6 +139,8 @@ def snapshot(root, seat, role, deadline):
                 break
             deadline.settle_waits -= 1
             time.sleep(0.1)
+    except TimeoutError:
+        raise _Failure("request_timeout") from None
     except (
         OSError,
         ValueError,
@@ -165,30 +196,6 @@ def _peer_closed(sock):
         return True
 
 
-def _verify(creds, nonce, reply):
-    check(
-        type(reply) is dict
-        and set(reply) == {"v", "server_nonce", "instance_id", "bus_epoch", "bound", "tag"}
-    )
-    check(type(reply["v"]) is int and reply["v"] == 1)
-    check(reply["bound"] == creds.bound and reply["bus_epoch"] == creds.epoch)
-    check(re.fullmatch("[0-9a-f]{64}", reply["server_nonce"]))
-    check(re.fullmatch("[0-9a-f]{32}", reply["instance_id"]))
-    pieces = [
-        creds.kid.encode("ascii"),
-        nonce,
-        bytes.fromhex(reply["server_nonce"]),
-        bytes.fromhex(reply["instance_id"]),
-        bytes.fromhex(creds.epoch),
-        creds.bound.encode("ascii"),
-    ]
-    data = b"agent-bus/listener-proof/v1\0" + b"".join(
-        len(x).to_bytes(2, "big") + x for x in pieces
-    )
-    check(hmac.compare_digest(hmac.digest(creds.pin, data, "sha256"), _b64(reply["tag"])))
-    return reply["instance_id"]
-
-
 def _prove(connection, creds, deadline):
     limit = Deadline(2, end=deadline.end)
     sock = connection.original
@@ -198,13 +205,14 @@ def _prove(connection, creds, deadline):
         sock.settimeout(limit.remaining())
         connection.connect()
         nonce = secrets.token_bytes(32)
-        body = wire.encode(
-            dict(v=1, key_id=creds.kid, bik_gen=creds.generation, client_nonce=nonce.hex())
-        )
+        req = _proof.ProofRequest(creds.kid, creds.generation, nonce)
+        body = _proof.encode_request(req)
         sock.settimeout(limit.remaining())
         sock.sendall(wire.request_bytes(creds.bound, body))
-        reply = wire.read_response(sock, limit, proof=True)
-        instance = _verify(creds, nonce, reply)
+        reply = _proof.parse_response(wire.encode(wire.read_response(sock, limit, proof=True)))
+        check(_proof.response_is_valid(reply, pin=creds.pin, request=req, bound=creds.bound))
+        check(reply.bus_epoch.hex() == creds.epoch)
+        instance = reply.instance_id.hex()
         check(identity == connection.identity() and not _peer_closed(sock))
         limit.remaining()
         return identity, creds.kid, creds.generation, instance, creds.epoch
@@ -317,9 +325,16 @@ class ManagedClient:
         check(self._bound() is sock)
         try:
             sock.sendall(data)
-            reply = wire.read_response(sock, deadline, request_id=request_id)
+            reply = wire.read_response(_StatusReader(sock), deadline, request_id=request_id)
             check(self._bound() is sock)
             return reply
+        except _Failure:
+            raise
+        except TimeoutError:
+            failure = _Failure("request_timeout")
+            if not readiness:
+                failure.outcome = "unknown"
+            raise failure from None
         except ManagedError as exc:
             if exc.code == "response_too_large":
                 raise _Failure(exc.code) from None
@@ -328,8 +343,14 @@ class ManagedClient:
         raise _Failure(_LOST)
 
     def _open(self, creds, deadline):
-        with _schema.inspect(self.root / "bus.db") as db:
-            check(_schema.epoch_of(db) == creds.epoch, _INCOHERENT)
+        anchor = io.read(self.root / "health/audit-anchor.json")
+        check(
+            isinstance(anchor, dict)
+            and type(anchor.get("v")) is int
+            and anchor["v"] == 1
+            and anchor.get("bus_epoch") == creds.epoch,
+            _INCOHERENT,
+        )
         check(not (self.root / "journal/maintenance.json").exists(), _INCOHERENT)
         self.credentials = creds
         try:
@@ -352,11 +373,17 @@ class ManagedClient:
         self.grants = _listing(self._send(listing, list_id, deadline, readiness=True))
 
     def _dispatch(self, frame, required, deadline, version):
-        body = wire.encode(frame)
+        try:
+            body = wire.encode(frame)
+        except ManagedError:
+            raise
+        except (TypeError, ValueError, RecursionError):
+            raise _Failure("invalid_request") from None
         if frame is not None:
             # Validate exactly the bytes that will be dispatched, including the grant check.
             frame = io.decode(body)
             check(isinstance(frame, dict) and frame.get("jsonrpc") == "2.0", "invalid_request")
+            check(isinstance(frame.get("params", {}), dict), "invalid_request")
             method = frame.get("method")
             check(
                 method
@@ -368,7 +395,14 @@ class ManagedClient:
             else:
                 check(type(frame.get("id")) in (int, str), "invalid_request")
             if method == "tools/call":
-                required = required | {frame["params"]["name"]}
+                params = frame.get("params")
+                check(
+                    isinstance(params, dict)
+                    and isinstance(params.get("name"), str)
+                    and isinstance(params.get("arguments", {}), dict),
+                    "invalid_request",
+                )
+                required = required | {params["name"]}
         creds = self._snapshot(deadline)
         if self.connection:
             sock = self._bound()
@@ -385,12 +419,19 @@ class ManagedClient:
 
     def request(self, frame=None, *, required=(), deadline=None, version=None):
         deadline = Deadline(end=deadline.end if deadline else None)
-        if not self.lock.acquire(timeout=deadline.remaining()):
-            raise TimeoutError
+        try:
+            if not self.lock.acquire(timeout=deadline.remaining()):
+                raise TimeoutError
+        except TimeoutError:
+            raise _Failure("request_timeout") from None
         try:
             return self._dispatch(frame, self.required.union(required), deadline, version)
-        except ManagedError:
+        except TimeoutError:
             self.close()
+            raise _Failure("request_timeout") from None
+        except ManagedError as exc:
+            if exc.code != "invalid_request":
+                self.close()
             raise
         except (ValueError, KeyError, TypeError, OSError, auth_client.BusAuthConfigError):
             self.close()

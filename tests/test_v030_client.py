@@ -734,3 +734,34 @@ def test_gate_canary_control():
         )
         with pytest.raises(AssertionError):
             receive(f, marker)
+
+
+@pytest.mark.parametrize(
+    "status,reason",
+    [
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (429, "upstream_rate_limited"),
+        (503, "upstream_unavailable"),
+    ],
+)
+def test_http_refusal(spec, monkeypatch, status, reason):
+    with listener(spec, monkeypatch) as (client, peer):
+        monkeypatch.setattr(peer, "mcp", lambda *_: response(b"{}", status))
+        with pytest.raises(ManagedError, match=reason) as exc:
+            ping(client)
+        assert exc.value.outcome is None and len(peer.connections) == 1
+
+
+def test_local_timeout_params_and_identical_profile(spec, monkeypatch):
+    with listener(spec, monkeypatch) as (client, peer):
+        with pytest.raises(ManagedError, match="request_timeout"):
+            client.request(deadline=http.Deadline(end=0.001))
+        with pytest.raises(ManagedError, match="invalid_request"):
+            client.request(dict(jsonrpc="2.0", id=1, method="tools/call", params=[]))
+        assert not peer.connections
+        ping(client)
+        profile = spec.root / "profile.json"
+        io.replace(profile, io.load(profile))
+        ping(client)
+        assert len(peer.connections) == 1

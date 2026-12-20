@@ -144,14 +144,14 @@ def test_real_id_limits(identifier, delta):
 
 def test_fifo_deadline():
     queue = stdio.Admission()
-    for n in range(32):
-        assert queue.add(n, 2**21, 0)
-    assert not queue.add(32, 1, 0)
+    for n in range(16):
+        assert queue.add(n, 2**22, 0)
+    assert not queue.add(16, 1, 0)
     assert queue.take(4.999) == (0, False)
     assert queue.take(5) == (1, True)
-    assert queue.add(32, 2**21 - 1, 5)
-    assert not queue.add(33, 2**21 + 2, 5)
-    assert queue.add(33, 2**21 + 1, 5)
+    assert queue.add(16, 2**22 - 1, 5)
+    assert not queue.add(17, 2**22 + 2, 5)
+    assert queue.add(17, 2**22 + 1, 5)
 
 
 def wrap(monkeypatch, handler):
@@ -358,7 +358,9 @@ def test_pool_reload(spec, backend, monkeypatch):
 
     def change():
         path = spec.root / "profile.json"
-        files.replace(path, files.load(path))
+        profile = files.read(path)
+        profile["security_alert_recipients"] = ["seat-b"]
+        files.persist(path, profile)
         return frame()
 
     _, notice, reply = steps(spec, init(), change)
@@ -433,3 +435,80 @@ def test_absolute_and_stalled_output(monkeypatch):
     finally:
         unblock.set()
         writer.close()
+
+
+@pytest.mark.parametrize("exception", [False, True])
+def test_drain_broken_input(spec, backend, exception):
+    class Broken(io.BytesIO):
+        def read1(self, size):
+            if self.tell() and exception:
+                raise OSError
+            return self.read(size)
+
+    src = Broken(files.canonical(init()) + files.canonical(frame(8)) + b'{"id":9')
+    out = io.BytesIO()
+    assert proxy.run(spec.root, SEAT, stdin=src, stdout=out, identity=lambda: True) == 1
+    assert [json.loads(row)["id"] for row in out.getvalue().splitlines()] == [0, 8]
+
+
+def test_one_timeout_isolated(spec, backend, monkeypatch):
+    def slow(client, req, call):
+        if req["id"] == 1:
+            client.job.deadline.end = time.monotonic() + 0.04
+            time.sleep(0.16)
+        return call()
+
+    wrap(monkeypatch, slow)
+    code, raw = session(spec, [init(), send(1), frame(2)])
+    replies = list(map(json.loads, raw.splitlines()))
+    assert code == 0 and len(replies) == 3
+    by_id = {item["id"]: item for item in replies}
+    assert by_id[1]["error"] == dict(
+        code=-32000,
+        message="request_timeout",
+        data=dict(error="request_timeout", outcome="unknown"),
+    )
+    assert by_id[2]["result"]["ok"]
+
+
+def test_live_timeout_then_success(spec, live, monkeypatch):
+    from contextlib import closing
+
+    original = proxy._Pool._start
+
+    def start(pool, job):
+        if job.key == 1:
+            lock.execute("BEGIN IMMEDIATE")
+            job.deadline.end = time.monotonic() + 0.45
+        original(pool, job)
+
+    monkeypatch.setattr(proxy._Pool, "_start", start)
+    with closing(sqlite3.connect(spec.root / "bus.db", check_same_thread=False)) as lock:
+
+        def release():
+            lock.rollback()
+            return send(2)
+
+        _, expired, ok = steps(spec, init(), send(1), release)
+        assert expired["id"] == 1 and expired["error"]["data"] == dict(
+            error="request_timeout", outcome="unknown"
+        )
+        assert ok["id"] == 2 and ok["result"]["structuredContent"]["ok"]
+        assert len(live[1].connections) == 2
+
+
+def test_identical_profile_between_snapshots(spec, live, monkeypatch):
+    original = proxy._Client._snapshot
+    changed = []
+
+    def snapshot(client, deadline):
+        if client.job and client.job.key == 1 and not changed:
+            path = spec.root / "profile.json"
+            files.replace(path, files.load(path))
+            changed.append(True)
+        return original(client, deadline)
+
+    monkeypatch.setattr(proxy._Client, "_snapshot", snapshot)
+    _, reply = steps(spec, init(), send(1))
+    assert changed and reply["result"]["structuredContent"]["ok"]
+    assert len(live[1].connections) == 1

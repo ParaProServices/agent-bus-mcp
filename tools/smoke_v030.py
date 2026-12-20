@@ -2,6 +2,7 @@
 """Exercise installed launchers in a fresh two-seat profile. Output contains no transcripts."""
 
 import argparse
+import errno
 import json
 import os
 import shutil
@@ -82,11 +83,27 @@ def contains(data, needle):
     return data == needle
 
 
+class BindRace(RuntimeError):
+    """A different listener won the selected port before serve bound it."""
+
+
+def occupied(addr):
+    host, number = addr.split(":")
+    with socket.socket() as sock:
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind((host, int(number)))
+        except OSError as exc:
+            return exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) in (10048, 10013)
+    return False
+
+
 class Fixture:
     def __init__(self, args, base):
         self.exe = args.executable
         self.cwd = base
-        self.host = base / "host.json"
+        self.host = base / "settings" / "host.json"
         self.ext = base / "checkpoints"
         self.root = base / "agent-bus-server/profiles/default"
         self.addr = port()
@@ -117,7 +134,18 @@ class Fixture:
         self.uvx = [shutil.which("uvx")] + (
             ["--from", args.wheel, "agent-bus-server"] if args.wheel else ["agent-bus-server@0.3.0"]
         )
-        self.host.write_bytes(canonical(dict(mcpServers=dict(other=FOREIGN))))
+        python = self.exe.with_name("python.exe" if os.name == "nt" else "python")
+        self.invoke(
+            [
+                python,
+                "-I",
+                "-c",
+                "import sys,pathlib;from agent_bus_mcp import _private_io as io;"
+                "path=pathlib.Path(sys.argv[1]);io.private(path.parent);io.create(path,sys.stdin.buffer.read())",
+                self.host,
+            ],
+            data=canonical(dict(mcpServers=dict(other=FOREIGN))),
+        )
 
     def invoke(self, argv, seat=None, data=b"", code=0, silent=True):
         env = self.env.copy()
@@ -221,6 +249,8 @@ class Fixture:
         try:
             end = time.monotonic() + 60
             while True:
+                if process.poll() is not None and occupied(self.addr):
+                    raise BindRace("port in use")
                 require(process.poll() is None and time.monotonic() < end, "startup failed")
                 ready = subprocess.run(
                     [self.exe, "proxy", *PROFILE, "--seat", seat, "--check"],
@@ -373,6 +403,18 @@ class Fixture:
         self.invoke([self.exe, "serve", *PROFILE], code=2, silent=False)
 
 
+def run_fixture(args, operation):
+    for attempt in range(3):
+        parent = os.environ.get("LOCALAPPDATA") if os.name == "nt" else None
+        with tempfile.TemporaryDirectory(dir=parent) as temp:
+            try:
+                operation(Fixture(args, Path(temp).resolve()))
+                return
+            except BindRace:
+                if attempt == 2:
+                    raise
+
+
 def main():
     require(__debug__, "optimized execution prohibited")
     parser = argparse.ArgumentParser()
@@ -389,10 +431,8 @@ def main():
                 "absolute local file required",
             )
     args.out.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryDirectory() as temp:
-        Fixture(args, Path(temp).resolve()).exercise()
-    with tempfile.TemporaryDirectory() as temp:
-        Fixture(args, Path(temp).resolve()).convenience()
+    run_fixture(args, Fixture.exercise)
+    run_fixture(args, Fixture.convenience)
     (args.out / "result.json").write_bytes(
         canonical(
             dict(

@@ -126,3 +126,75 @@ def test_snapshot_with_committed_wal(spec):
         c.commit()
         assert (spec.root / "bus.db-wal").stat().st_size > 32
         assert schema.snapshot(db, spec.root / "copy.db")["ids"]["messages"] == 1
+
+
+def test_crash_inside_migration(spec):
+    import subprocess
+    import sys
+
+    legacy(spec)
+    source = """
+import os,sys
+from pathlib import Path
+from agent_bus_mcp import _schema as schema,_bootstrap as boot
+original=schema.integrity
+def crash(db):
+    if db.in_transaction and db.execute("PRAGMA user_version").fetchone()[0]==1:
+        os._exit(9)
+    original(db)
+schema.integrity=crash
+spec=boot.Spec(Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]),dark_reader_notify="seat-c")
+boot.ensure_initialized(spec,True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", source, str(spec.root), spec.bus, str(spec.audit_checkpoint_dir)],
+        timeout=45,
+    )
+    assert result.returncode == 9 and list(spec.root.glob(".migration-*-journal"))
+    assert schema.preflight(spec.root / "bus.db") == 0
+    initialized(spec)
+    initialized(spec)
+    assert not list(spec.root.glob(".migration-*"))
+    with serve(spec) as bus:
+        assert call(bus)["message_id"] == 2
+
+
+def test_bounded_instability(spec, monkeypatch):
+    db = initialized(spec)
+    attempts = []
+
+    def unstable(path):
+        attempts.append(path)
+        raise ManagedError("unstable database")
+
+    monkeypatch.setattr(schema, "_preflight", unstable)
+    with pytest.raises(ManagedError, match="bus_busy") as exc:
+        schema.preflight(db)
+    assert len(attempts) == 4 and exc.value.exit_code == 1
+
+
+def test_invalid_wal_tail_keeps_last_commit(spec):
+    from io import BytesIO
+
+    path = initialized(spec)
+    wal = spec.root / "bus.db-wal"
+    for sidecar in (wal, spec.root / "bus.db-shm"):
+        if not sidecar.exists():
+            io.create(sidecar)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA user_version=1")
+        offset = wal.stat().st_size
+        db.execute("PRAGMA user_version=8")
+        data = wal.read_bytes()
+        size = int.from_bytes(data[8:12], "big")
+        assert schema._wal(BytesIO(data), size, 0) == 8
+        assert schema._wal(BytesIO(data[:-1]), size, 0) == 1
+        for changed in (offset + 8, offset + 16, offset + 24):
+            damaged = bytearray(data)
+            damaged[changed] ^= 1
+            assert schema._wal(BytesIO(damaged), size, 0) == 1
+        damaged = bytearray(data)
+        damaged[24] ^= 1
+        with pytest.raises(ManagedError, match="header checksum"):
+            schema._wal(BytesIO(damaged), size, 0)

@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -62,6 +63,7 @@ def bind(bus, logs, facade_seat):
         root = policy.root.parent
         check(_schema.preflight(bus.db_path) == 1)
         policy.bus = bus
+        policy.locations = {p: p.stat() for p in (root, policy.root, logs)}
         policy.pins.enter_context(io.pinned(root))
         policy.owner = policy.pins.enter_context(io.lease(root / ".maintenance.lock"))
         match(not (root / "journal/maintenance.json").exists())
@@ -74,6 +76,7 @@ def bind(bus, logs, facade_seat):
         policy.checkpoint_dir = Path(profile["audit_checkpoint_dir"])
         match(policy.checkpoint_dir == (policy.requested_dir or policy.checkpoint_dir))
         policy.pins.enter_context(io.pinned(policy.checkpoint_dir))
+        policy.locations[policy.checkpoint_dir] = policy.checkpoint_dir.stat()
         policy.security_alert_recipients = ",".join(profile["security_alert_recipients"])
         policy.read_byte_budget = profile["read_byte_budget"]
         policy.dark_reader_notify = profile["dark_reader_notify"]
@@ -194,11 +197,44 @@ class WriteAdmission:
         self.latch = threading.Lock()
         self.worker_limiter = anyio.CapacityLimiter(1)
         self.errors = []
-        self.proof_drops = _audit.ProofDrops()
+        self.proof_drops = _audit.ProofDrops(lambda: len(getattr(self.admission, "by_peer", {})))
+        self.dropped_alarms = 0
+        self.timer_stop = threading.Event()
+        self.timer = None
         self.owner = None
         self.pins = ExitStack()
 
+    def _refresh(self):
+        while not self.timer_stop.wait(_audit.PROOF_INTERVAL):
+            try:
+                self.proof_drops.publish(self.root, self.bus.audit_logger.log_alarm)
+            except Exception as exc:
+                self.fail("proof_health", exc)
+                break
+
+    def _stop_refresh(self):
+        self.timer_stop.set()
+        if self.timer:
+            self.timer.join()
+
+    def lost_alarm(self):
+        with self.latch:
+            self.dropped_alarms += 1
+            try:
+                sys.stderr.write("storage_blocked: security alarm dropped\n")
+            except OSError:
+                pass
+            try:
+                marker = self.root / "blocked.json"
+                doc = io.read(marker) if marker.exists() else {}
+                doc["dropped_alarms"] = doc.get("dropped_alarms", 0) + self.dropped_alarms
+                io.persist(marker, doc)
+                self.dropped_alarms = 0
+            except Exception:
+                pass
+
     def abort(self):
+        self._stop_refresh()
         if self.owner:
             logger = getattr(self.bus, "audit_logger", None)
             if logger:
@@ -218,20 +254,25 @@ class WriteAdmission:
 
     def start(self, bus):
         self.clean = self.root / "clean_shutdown.json"
-        with bus._conn() as conn:
+        with _schema.inspect(bus.db_path) as conn:
+            bus._db_is_utf8 = conn.execute("PRAGMA encoding").fetchone()[0].upper() == "UTF-8"
             try:
                 check(not (self.root / "blocked.json").exists(), "blocked")
-                report = health.verify(conn, self.logs, self.checkpoint_dir)
+                report = health.verify(conn, self.logs, self.checkpoint_dir, health_root=self.root)
                 check(not (self.root.parent / "journal/rotation.json").exists(), "rotation")
                 check(io.read(self.clean) == report, "unclean")
                 check(self.bus_epoch == report["bus_epoch"], "epoch")
                 io.move(self.clean, self.root / "active.json", overwrite=True)
+                bus._init_db()
                 self.proof_drops.publish(self.root, bus.audit_logger.log_alarm)
+                self.timer = threading.Thread(target=self._refresh, daemon=True)
+                self.timer.start()
             except Exception as error:
                 self.fail("startup", error)
 
     def shutdown(self, bus=None):
         bus = self.bus
+        self._stop_refresh()
         with self.serial, _audit.MUTEX:
             if self.owner.closed:
                 return not self.stopped.is_set()
@@ -242,6 +283,14 @@ class WriteAdmission:
                 if not self.stopped.is_set():
                     with bus._conn() as conn:
                         report = health.verify(conn, self.logs, self.checkpoint_dir)
+                    for path, info in self.locations.items():
+                        check(os.path.samestat(info, path.lstat()), "directory changed")
+                    check(
+                        os.path.samestat(
+                            os.fstat(self.owner.fileno()),
+                            (self.root.parent / ".maintenance.lock").lstat(),
+                        )
+                    )
                     io.persist(self.clean, report)
             except Exception as error:
                 self.fail("shutdown", error)
@@ -308,9 +357,11 @@ async def non_db(bus, fn, *args, **kwargs):
     )
 
 
-def diagnostic(bus, tool, ctx):
+def diagnostic(bus, tool, ctx, alarm=False):
     if not blocked(bus):
         return False
+    if alarm:
+        bus.write_admission.lost_alarm()
     try:
         sys.stderr.write(
             json.dumps(dict(diagnostic_only=True, tool=tool[:64], auth_mode=ctx.auth_mode)) + "\n"
@@ -325,3 +376,50 @@ def verify_header(bus, header):
         return bus.key_store.verify_bearer(header)
     with bus.write_admission.registry_lock:
         return bus.key_store.verify_bearer(header)
+
+
+class RegistryUnavailable(RuntimeError):
+    """A proof must fail closed if registry freshness cannot be established."""
+
+
+def managed_lookup(store):
+    policy = _CONSTRUCTION.get()
+
+    def lookup(kid, now=None):
+        path = store._path
+        try:
+            with policy.registry_lock, io.lease(path.with_name("." + path.name + ".lock")):
+                info = io.identity(path)
+                check(info.st_size <= 4 * 1024**2)
+                fingerprint = (info.st_mtime_ns, io.digest(path))
+                if (
+                    getattr(store, "_proof_revision", None) != fingerprint
+                    or store.last_reload_error
+                ):
+                    store.reload()
+                    check(fingerprint == (io.identity(path).st_mtime_ns, io.digest(path)))
+                    store._proof_revision = fingerprint
+                record = store._records.get(kid)
+                if record and store._is_active(record, time.time() if now is None else now):
+                    return record.principal
+                return None
+        except Exception as error:
+            raise RegistryUnavailable("registry_unavailable") from error
+
+    return lookup
+
+
+def conflict_audit(bus, conflict_id, ctx, seat, already_audited):
+    if bus.write_admission is not None and conflict_id is not None and not already_audited:
+        bus.record_audit(
+            ctx=ctx,
+            tool="send_message",
+            claimed_agent=seat,
+            target_message_id=conflict_id,
+            auth_result="idempotency_key_conflict",
+            alarm=False,
+        )
+
+
+def notice_column(bus):
+    return ",completion_notice_id " if bus.write_admission is not None else " "

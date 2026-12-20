@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Journaled listener identity publication. No key or pin bytes in intent records."""
 
-import base64
 import hmac
 import os
-import re
 import secrets
 import time
 from contextlib import ExitStack
+from functools import lru_cache
 from types import MappingProxyType
 
 from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
-from . import _schema
+from . import _proof, _schema
 from ._errors import ManagedError, check, match
+from ._proof import derive_pin
 
 __all__ = [
     "load_generation_view",
@@ -25,14 +25,8 @@ __all__ = [
 ]
 
 
-def derive_pin(bik, key_id):
-    check(len(bik) == 32 and re.fullmatch("[!-~]{1,64}", key_id))
-    return hmac.digest(bik, b"agent-bus/listener-pin/v1\0" + key_id.encode("ascii"), "sha256")
-
-
 def _pin(key, kid, generation):
-    encoded = base64.urlsafe_b64encode(derive_pin(key, kid)).rstrip(b"=")
-    return dict(v=1, bik_gen=generation, pin=encoded.decode("ascii"))
+    return io.decode(_proof.encode_pin_document(generation, derive_pin(key, kid)))
 
 
 def _key(root, g):
@@ -50,19 +44,64 @@ def _keys(root, profile):
     return MappingProxyType(result)
 
 
+def _signature(path):
+    info = io.identity(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _generations(root, profile_bytes):
+    profile = io.decode(profile_bytes)
+    check(io.canonical(profile) == profile_bytes)
+    paths.validate(profile, root, profile["bus_epoch"])
+    return tuple(g for g in profile["listener"].values() if g is not None)
+
+
+@lru_cache(maxsize=1)
+def _cached_view(root, stamp, profile_bytes, pairs):
+    # Include the full validated publication in the cache key, even on coarse filesystems.
+    check(all(len(key) == 32 for _, key in pairs), "invalid_listener_key")
+    return MappingProxyType(dict(pairs))
+
+
+def _read_view(root):
+    path = root / "profile.json"
+    raw = io.load(path)
+    gens = _generations(root, raw)
+    files = [path, *(_key(root, g) for g in gens)]
+    stamps = tuple(map(_signature, files))
+    values = (raw, *(io.load(p) for p in files[1:]))
+    if tuple(map(io.sha, values)) != tuple(map(io.digest, files)) or stamps != tuple(
+        map(_signature, files)
+    ):
+        return None
+    return _cached_view(root, stamps, raw, tuple(zip(gens, values[1:], strict=True)))
+
+
 def load_generation_view(state_root):
-    """Snapshot only the published generations. No SQLite access on the proof path."""
-    with io.lease(state_root / ".generation.lock"):
-        match(not (state_root / "journal/maintenance.json").exists())
-        profile = io.read(state_root / "profile.json")
-        paths.validate(profile, state_root, profile["bus_epoch"])
-        return _keys(state_root, profile)
+    """Read one verified publication without acquiring the writer lease."""
+    ticket = state_root / "journal/maintenance.json"
+    for attempt in range(5):
+        match(not ticket.exists())
+        before = _signature(state_root / "profile.json")
+        try:
+            view = _read_view(state_root)
+        except (FileNotFoundError, ManagedError) as exc:
+            if before == _signature(state_root / "profile.json") and getattr(
+                exc, "code", None
+            ) not in ("unstable read", "unstable handle"):
+                raise
+        else:
+            if view is not None and not ticket.exists():
+                return view
+        time.sleep(0.004 * (attempt + 1))
+    raise ManagedError("bus_busy", 1)
 
 
 def _registry(root, row):
     from .auth_server import AuthKeyStore
 
-    registry = io.decode(io.load(root / "auth/auth_keys.json"))
+    registry = io.decode(io.load(root / "auth/auth_keys.json", limit=4 * 1024**2))
     check(registry["version"] == 1)
     AuthKeyStore.validate_records(registry["keys"])
     record = next((k for k in registry["keys"] if k["key_id"] == row["key_id"]), None)
@@ -248,12 +287,14 @@ def _publication_boundary(root, locks):
 
 
 def _change(root, kind, g, apply, seat=None, role=None, force=False):
-    check(_schema.preflight(root / "bus.db") == 1)
+    if (root / "health/clean_shutdown.json").exists():
+        check(_schema.preflight(root / "bus.db") == 1)
     ticket = root / "journal/generation.json"
     with ExitStack() as locks:
-        live = False
-        if apply:
+        live = not (root / "health/clean_shutdown.json").exists()
+        if apply or live:
             live = _publication_boundary(root, locks)
+        if apply:
             if kind == "refresh":
                 locks.enter_context(io.lease(root / "auth/.auth_keys.json.lock"))
             locks.enter_context(io.lease(root / ".generation.lock"))
@@ -262,10 +303,11 @@ def _change(root, kind, g, apply, seat=None, role=None, force=False):
             not (root / "health/blocked.json").exists()
             and (live or (root / "health/clean_shutdown.json").exists())
         )
-        with _schema.inspect(root / "bus.db") as conn:
-            epoch = _schema.epoch_of(conn)
         if live:
-            match(io.read(root / "health/active.json")["bus_epoch"] == epoch)
+            epoch = io.read(root / "health/active.json")["bus_epoch"]
+        else:
+            with _schema.inspect(root / "bus.db") as conn:
+                epoch = _schema.epoch_of(conn)
         profile = paths.profile(root, epoch)
         actual = _digest(profile)
         active = profile["listener"]["active_gen"]

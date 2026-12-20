@@ -256,8 +256,8 @@ def test_generation_lock_and_dry_run(spec, monkeypatch):
             rotate(root)
         assert caught.value.exit_code == 5
         assert not (root / "listener/bik.2").exists()
-    with io.lease(root / ".generation.lock"), pytest.raises(ManagedError):
-        gen.load_generation_view(root)
+    with io.lease(root / ".generation.lock"):
+        assert set(gen.load_generation_view(root)) == {1}
     assert rotate(root)["changed"]
     with io.lease(root / "auth/.auth_keys.json.lock"), pytest.raises(ManagedError):
         refresh(root)
@@ -330,3 +330,14 @@ if __name__ == "__main__":
 
     io.move = stop_after
     rotate(Path(sys.argv[1]))
+
+
+def test_warm_view_revalidates_key(spec, monkeypatch):
+    setup_state(spec, monkeypatch)
+    root = spec.root
+    key = root / "listener/bik.1"
+    view = gen.load_generation_view(root)
+    assert gen.load_generation_view(root) is view
+    io.replace(key, b"bad")
+    with pytest.raises(ValueError):
+        gen.load_generation_view(root)

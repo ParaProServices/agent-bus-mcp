@@ -181,6 +181,8 @@ def handler_class(base, policy):
                         if self.shouldRollover(record):
                             self.doRollover()
                         logging.FileHandler.emit(self, record)
+                    elif policy.stopped.is_set() and Path(self.baseFilename).name == seg.ALARM:
+                        policy.lost_alarm()
             except Exception:
                 self.handleError(record)
 
@@ -199,31 +201,42 @@ def handler_class(base, policy):
     return ManagedHandler
 
 
+PROOF_INTERVAL = 60
+
+
 class ProofDrops:
     """No I/O in the drop path. The listener schedules publication."""
 
-    def __init__(self):
+    def __init__(self, active_connections_fn=None):
+        self.active_connections = active_connections_fn or (lambda: 0)
         self.totals = dict.fromkeys(("malformed", "rate", "admission", "deadline", "internal"), 0)
-        self.generation = secrets.token_hex(16)
+        self.instance_id = secrets.token_hex(16)
+        self.generation = 0
+        self.reported = None
         self.saturated = self.report_loss = False
         self.last = None
         self.lock = threading.Lock()
 
-    def __call__(self, category):
+    def record(self, category):
         with self.lock:
             if self.totals[category] == 2**64 - 1:
                 self.saturated = True
             else:
                 self.totals[category] += 1
 
+    __call__ = record
+
     def publish(self, root, alarm):
         with self.lock:
             now = time.monotonic()
-            if self.last is not None and now - self.last < 60:
+            if self.last is not None and now - self.last < PROOF_INTERVAL:
                 return
             self.last = now
+            self.generation += 1
             report = dict(
                 v=1,
+                instance_id=self.instance_id,
+                active_connections=self.active_connections(),
                 generation=self.generation,
                 ts=time.time(),
                 totals=self.totals.copy(),
@@ -232,8 +245,9 @@ class ProofDrops:
             )
         try:
             io.persist(root / "proof.json", report)
-            if any(report["totals"].values()):
+            if any(report["totals"].values()) and report["totals"] != self.reported:
                 alarm(report)
+                self.reported = report["totals"]
         except Exception:
             self.report_loss = True
             raise

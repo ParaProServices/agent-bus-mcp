@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Attested host edits. The caller supplies the launcher and RECORD digest verified at entry."""
 
+import hashlib
 import json
 import math
 import os
@@ -81,7 +82,10 @@ def _snapshot(path):
     if not os.path.lexists(path):
         return b"", [parent, None]
     info = io.identity(path)
-    raw = io.load(path)
+    try:
+        raw = io.load(path, limit=4 * 1024**2)
+    except PermissionError:
+        raise ManagedError("unsafe_host_config") from None
     check(raw, "invalid_host_config")
     _require(os.path.samestat(info, io.identity(path)))
     return raw, [parent, _id(info)]
@@ -91,7 +95,9 @@ def _entry(cfg, root, seat):
     exe = io.safe(cfg.executable)
     check(exe.is_file() and exe.resolve() == exe and os.access(exe, os.X_OK), "launcher_unverified")
     check(not {"archive-v0", "uvx", "_uv_cache"}.intersection(exe.parts))
-    check(io.sha(exe.read_bytes()) == cfg.installed_sha256, "launcher_unverified")
+    with exe.open("rb") as source:
+        actual = hashlib.file_digest(source, "sha256").hexdigest()
+    check(actual == cfg.installed_sha256, "launcher_unverified")
     if cfg.profile is None:
         selector = ["--state-root", str(root)]
     else:
