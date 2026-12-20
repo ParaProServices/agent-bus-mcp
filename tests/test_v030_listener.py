@@ -255,10 +255,11 @@ class ManagedClient:
         return chunk
 
     # ---------------------------------------------------------------------- proof ----
-    def _connect_and_prove(self, limit: float) -> None:
+    def _connect_and_prove(self, limit: float, *, prior_overload: bool = False) -> None:
         """One socket, one absolute 2 s deadline (never past ``limit``), classified outcome."""
         self.close()
-        deadline = min(time.monotonic() + PROOF_DEADLINE_S, limit)
+        proof_deadline = time.monotonic() + PROOF_DEADLINE_S
+        deadline = min(proof_deadline, limit)
         try:
             self.sock = socket.create_connection(
                 self.addr, timeout=max(0.001, deadline - time.monotonic())
@@ -303,11 +304,13 @@ class ManagedClient:
             raise overloaded(f"closed before any response byte ({exc})") from exc
         except _Silent as exc:
             self.close()
-            if self.silent_timeout == "overloaded":
+            if self.silent_timeout == "overloaded" or (prior_overload and limit < proof_deadline):
                 raise overloaded("no response byte within 2 s") from exc
             raise unverified("no proof within 2 s") from exc
         except socket.timeout as exc:
             self.close()
+            if prior_overload and limit < proof_deadline:
+                raise overloaded("caller deadline expired during overload retry") from exc
             raise unverified("incomplete proof within 2 s") from exc
         except ValueError as exc:
             self.close()
@@ -365,7 +368,7 @@ class ManagedClient:
         attempt = 0
         while True:
             try:
-                self._connect_and_prove(deadline)
+                self._connect_and_prove(deadline, prior_overload=attempt > 0)
                 break
             except ClientError as exc:
                 if not exc.retryable:
@@ -1959,8 +1962,10 @@ def test_control_platform_default_loop_under_the_same_reset_storm(server_factory
     outcome = _reset_storm(plain, 2000)
     record("outcome", outcome)
     listener_lost = not outcome["alive_after"]
-    assert listener_lost == (sys.platform == "win32")
-    assert (outcome["listener_fileno"] == -1) == (sys.platform == "win32")
+    # CPython 3.14 fixed ProactorEventLoop closing the listening socket on accept reset storms.
+    proactor_closes = sys.platform == "win32" and sys.version_info < (3, 14)
+    assert listener_lost == proactor_closes
+    assert (outcome["listener_fileno"] == -1) == proactor_closes
     assert plain.thread.is_alive()  # the process keeps running either way
 
 
@@ -1999,7 +2004,7 @@ def test_default_256_connection_ceiling_lifecycle(server_factory, record):
     application, every held connection still answers, one release admits exactly one
     newcomer, and shutdown returns every slot and connection."""
     _raise_descriptor_limit(2 * DEFAULT_CEILING + 256)
-    server = server_factory(rate_per_sec=1e6, burst=1e6)
+    server = server_factory(rate_per_sec=1e6, burst=1e6, timeout_keep_alive=300)
     assert server.admission.policy.max_connections == DEFAULT_CEILING == 256
     connections = server.server.server_state.connections
     idle: list[socket.socket] = []

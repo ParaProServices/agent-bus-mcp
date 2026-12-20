@@ -94,10 +94,11 @@ def open_listener(host: str, port: int, *, backlog: int = 32) -> socket.socket:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if family == socket.AF_INET6:
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        sock.bind((host, port))
+        bind_host = "127.0.0.1" if family == socket.AF_INET else "::1"
+        sock.bind((bind_host, port))
         sock.listen(backlog)
         actual_host, actual_port = sock.getsockname()[:2]
-        if actual_host != host or not actual_port or (port and actual_port != port):
+        if actual_host != bind_host or not actual_port or (port and actual_port != port):
             raise ListenerError("the bound address is not the requested literal")
     except BaseException:
         sock.close()

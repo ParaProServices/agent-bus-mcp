@@ -274,17 +274,22 @@ def test_serve_pre_import_scrub_and_quiet_signal_stop(tmp_path: Path) -> None:
     try:
         deadline = time.monotonic() + 15.0
         ready = False
+        probe_req = f"GET / HTTP/1.1\r\nHost: {bind}\r\nConnection: close\r\n\r\n".encode("ascii")
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 break
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    ready = True
-                    break
+                # Wait for an actual HTTP reply so Uvicorn's loop and signal handlers are active
+                # (the listening socket is bound before capture_signals() runs).
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5) as conn:
+                    conn.settimeout(0.5)
+                    conn.sendall(probe_req)
+                    if conn.recv(64).startswith(b"HTTP/1.1 "):
+                        ready = True
+                        break
             except OSError:
                 time.sleep(0.05)
         assert ready, f"serve subprocess failed to listen (poll={proc.poll()})"
-        time.sleep(0.15)
         proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
         stdout_s, stderr_s = proc.communicate(timeout=15.0)
     finally:

@@ -151,10 +151,54 @@ def verify_parent(path):
 
 def replace_host(src, dst):
     # ReplaceFile preserves the existing target DACL. Never ignore merge errors.
+    # Capture and restore the raw target DACL by handle so Windows Server auto-inheritance
+    # never duplicates inherited (I) ACEs onto unprotected explicit-ACE host configs.
+    kernel, _ = acl._get_win_dlls()
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.GetKernelObjectSecurity.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    adv.GetKernelObjectSecurity.restype = ctypes.c_int
+    adv.SetKernelObjectSecurity.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    adv.SetKernelObjectSecurity.restype = ctypes.c_int
+
+    h_before = _open(dst, 0x00020000)  # READ_CONTROL
+    try:
+        needed = ctypes.c_uint32(0)
+        adv.GetKernelObjectSecurity(
+            ctypes.c_void_p(h_before), acl._DACL_SECURITY_INFORMATION, None, 0, byref(needed)
+        )
+        if not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        sd = ctypes.create_string_buffer(needed.value)
+        if not adv.GetKernelObjectSecurity(
+            ctypes.c_void_p(h_before),
+            acl._DACL_SECURITY_INFORMATION,
+            sd,
+            needed.value,
+            byref(needed),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(h_before))
+
     replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
     replace.argtypes = [ctypes.c_wchar_p] * 3 + [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
     if not replace(str(dst), str(src), None, 0, None, None):
         raise ctypes.WinError(ctypes.get_last_error())
+
+    h_after = _open(dst, 0x00040000)  # WRITE_DAC
+    try:
+        if not adv.SetKernelObjectSecurity(
+            ctypes.c_void_p(h_after), acl._DACL_SECURITY_INFORMATION, sd
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(h_after))
 
 
 def _sid(pointer):

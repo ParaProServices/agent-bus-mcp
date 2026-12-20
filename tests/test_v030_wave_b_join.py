@@ -45,6 +45,9 @@ def child(root, schedule):
     gate = h11.Admission(h11.AdmissionPolicy(expected_host=addr.encode()))
     policy = admission.WriteAdmission(admission=gate)
     sock = listener.bind_listener(addr)
+    bus_kwargs = (
+        {"per_key_rate_per_sec": 1000.0, "per_key_burst": 1000.0} if schedule == "load" else {}
+    )
     with admission._managed_context(policy):
         bus = auth_server.AuthenticatedBusInstance(
             db_path=root / "bus.db",
@@ -52,6 +55,7 @@ def child(root, schedule):
             log_dir=root / "audit",
             port=sock.getsockname()[1],
             mode="enforce",
+            **bus_kwargs,
         )
     proof = listener.ListenerProof(
         bound=addr,

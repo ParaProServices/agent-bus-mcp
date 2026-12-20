@@ -137,6 +137,13 @@ def test_broadcast_allowlist_parity_between_server_and_exit_wake():
         assert srv_hit is expected, f"server mismatch on ({thread!r}, {subject!r})"
 
 
+def _liveness_supported() -> bool:
+    return ew._proc_ctime(os.getpid()) is not None
+
+
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 def test_heartbeat_status_never_and_armed(tmp_path):
     bus_dir = str(tmp_path)
     row = ew.wake_row(bus_dir, "agent-a")
@@ -269,11 +276,17 @@ def test_heartbeat_bad_beat_at_is_unreadable(tmp_path, bad):
     assert _write_hb(tmp_path, _armed(beat_at=bad))["state"] == "UNREADABLE"
 
 
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 @pytest.mark.parametrize("bad", _BAD_NUMBERS)
 def test_heartbeat_bad_heartbeat_every_is_unreadable(tmp_path, bad):
     assert _write_hb(tmp_path, _armed(heartbeat_every=bad))["state"] == "UNREADABLE"
 
 
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 def test_heartbeat_good_numbers_still_read(tmp_path):
     """Controls: the same records with sane numbers read as before."""
     assert _write_hb(tmp_path, _armed())["state"] == "ARMED"

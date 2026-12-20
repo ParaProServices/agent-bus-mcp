@@ -14,8 +14,11 @@ def pytest_configure(config):
     local = os.environ.get("LOCALAPPDATA")
     if not local:
         return
-    from agent_bus_mcp._errors import ManagedError
-    from agent_bus_mcp._private_io import inspect_parent
+    try:
+        from agent_bus_mcp._errors import ManagedError
+        from agent_bus_mcp._private_io import inspect_parent
+    except ModuleNotFoundError:
+        return
 
     try:
         inspect_parent(Path(tempfile.gettempdir()))
