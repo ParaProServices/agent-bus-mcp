@@ -299,6 +299,35 @@ def authorize(ledger, phase, identity, roots):
         )
 
 
+def consume(path, ledger):
+    """Spend the ledger. Approvals sign the unconsumed body, so a spent copy authorizes nothing."""
+    ledger["body"]["consumed"] = True
+    path.write_bytes(canonical(ledger))
+
+
+def gate_evidence(folder, source, tree, recorded):
+    """Bind the release to the signed protected-gate receipt for this exact source tree.
+
+    The ledger names evidence by digest. Without this the digest is only checked for its shape,
+    and the link between published bytes and the gate rests on the approvers alone.
+    """
+    import receipts
+
+    path = folder / "protected.jsonl"
+    identity = read(folder / "identity.json")
+    require(path.is_file() and not path.is_symlink(), "gate evidence missing")
+    require(not receipts.verify_receipt_file(path, profile="protected"), "gate evidence signature")
+    start = json.loads(path.read_bytes().splitlines()[0])
+    require(
+        start["input_sha256"] == hashlib.sha256(canonical(identity)).hexdigest()
+        and start["ref"] == source
+        and identity["head_sha"] == source
+        and identity["integrated_tree_sha"] == tree,
+        "gate evidence is for another source",
+    )
+    require(recorded == digest(path), "ledger names other gate evidence")
+
+
 def provenance(path, folder, source):
     for subject in [path, *folder.iterdir()]:
         predicates = ["https://slsa.dev/provenance/v1"]
@@ -353,8 +382,17 @@ def verify(path, folder, phase):
         artifact_id=os.environ["ARTIFACT_ID"],
         draft_id=os.environ["DRAFT_ID"],
     )
-    authorize(
-        read(Path(os.environ["LEDGER"])), phase, identity, json.loads(os.environ["APPROVAL_ROOTS"])
+    ledger_path = Path(os.environ["LEDGER"])
+    ledger = read(ledger_path)
+    authorize(ledger, phase, identity, json.loads(os.environ["APPROVAL_ROOTS"]))
+    consume(ledger_path, ledger)
+    tree = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", doc["source"] + "^{tree}"],
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+    ).strip()
+    gate_evidence(
+        Path(os.environ["GATE_EVIDENCE"]), doc["source"], tree, ledger["body"]["evidence"]["protected-gate"]
     )
     provenance(path, folder, doc["source"])
     if phase != "prepare":

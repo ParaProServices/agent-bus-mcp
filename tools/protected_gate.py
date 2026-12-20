@@ -7,6 +7,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
+import tomllib
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -21,10 +24,34 @@ DELTA = "tests/contracts/v030-delta.json"
 ROOT = Path(__file__).resolve().parents[1]
 SELECT = "T02,T03::test_actual_old_wheel,T03::test_schema_equality_v022"
 BUILD = "main-build.json"
+SCAN = "denylist-scan.json"
+SCHEMA_ROWS = "t03-schema-rows.json"
+T01 = "tests/test_v030_hygiene.py::test_private_denylist_receipt"
+# Everything that decides a verdict lives under these paths. A candidate may not change them
+# unless custody approved the exact resulting bytes.
+PROTECTED_PREFIXES = (".github/", "tools/", "tests/contracts/")
+APPROVED_PATHS = "protected-paths.json"
+PACKAGE = "src/agent_bus_mcp/"
+MAX_JUNIT = 1 << 20
+RELAY_FILES = (
+    "tools/check_contract.py",
+    "tools/receipts.py",
+    "tools/requirements-uv0580.lock",
+    "tests/conftest.py",
+    "tests/_v030_fixtures.py",
+    "tests/test_v030_schema.py",
+    "tests/test_v030_contract.py",
+)
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def redact(node):
+    """A node ID without its parameter text. Parameters are free text; the gate needs only names."""
+    name, bracket, rest = node.partition("[")
+    return name + "[" + sha(rest.encode())[:16] + "]" if bracket else name
 
 
 def build(folder):
@@ -37,7 +64,8 @@ def build(folder):
         run=os.environ["GITHUB_RUN_ID"],
     )
     (folder / BUILD).write_bytes(canonical(doc))
-    nodes = contract.collect(ROOT)
+    nodes = [redact(node) for node in contract.collect(ROOT)]
+    require(len(set(nodes)) == len(nodes), "duplicate collection")
     contract.validate_ids(read(ROOT / DELTA), nodes)
     (folder / "collection.json").write_bytes(canonical(nodes))
 
@@ -45,24 +73,126 @@ def build(folder):
 def tracked(commit):
     files = {}
     for name in matrix.git("ls-tree", "--name-only", "-rz", commit).split("\0")[:-1]:
-        files[name] = subprocess.check_output(["git", "show", f"{commit}:{name}"])
+        files[name] = subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT)
     return files
 
 
 def policy(files, folder):
-    approved = {}
-    for name in ("vulture_whitelist.py", "privacy-rules.toml", "vulture-ledger.json"):
-        raw = (folder / name).read_bytes()
-        if name != "vulture-ledger.json":
-            require(raw == files["tools/" + name], "policy changed")
-        approved[name] = sha(raw)
-    rows = read(folder / "vulture-ledger.json")
+    for name in quality.POLICY_NAMES:
+        approved = quality.policy_file(folder, name).read_bytes()
+        require(approved == files["tools/" + name], "policy changed: " + name)
+    rows = read(quality.policy_file(folder, quality.POLICY_LEDGER))
     require(rows, "empty protected ledger")
     for row in rows:
         symbol = row["qualname"].split(".")[-1]
         actual = quality.resolve_qualname_and_fragment(files[row["rel_path"]], row["line"], symbol)
         require(actual == (row["qualname"], row["source_fragment_sha256"]), "fragment drift")
-    return sha(canonical(approved))
+    return quality.compute_policy_sha256(folder)
+
+
+def protected_drift(base, files):
+    """Protected paths whose bytes differ from the base: name -> new SHA-256, or None if removed."""
+    names = {name for name in base.keys() | files.keys() if name.startswith(PROTECTED_PREFIXES)}
+    return {
+        name: sha(files[name]) if name in files else None
+        for name in sorted(names)
+        if base.get(name) != files.get(name)
+    }
+
+
+def bind_protected(base, files, approved):
+    """Refuse a tree whose gate code, workflows or contracts differ from the base unapproved.
+
+    Public receipts are unsigned and are produced by the candidate's own tools and workflows, so
+    a candidate that edits them can report anything. Each changed path needs the exact resulting
+    digest in the custody approval list; an approval for other bytes is no approval.
+    """
+    require(isinstance(approved, dict), "protected path approvals")
+    drift = protected_drift(base, files)
+    for name, value in drift.items():
+        require(name in approved and approved[name] == value, "unapproved protected path: " + name)
+    return drift
+
+
+def entry_points(project):
+    require(not project.get("gui-scripts") and not project.get("entry-points"), "entry point groups")
+    scripts = project.get("scripts") or {}
+    require(scripts, "no console scripts")
+    rows = "".join(f"{name} = {target}\n" for name, target in sorted(scripts.items()))
+    return ("[console_scripts]\n" + rows).encode()
+
+
+def bind_wheel(entries, files, wheel_name):
+    """The wheel holds exactly the tracked package, its declared metadata and nothing else."""
+    project = tomllib.loads(files["pyproject.toml"].decode())["project"]
+    info = "{}-{}.dist-info/".format(project["name"].replace("-", "_"), project["version"])
+    members = {}
+    for name, body in entries:
+        outer, _, inner = name.partition("/")
+        require(outer == wheel_name and inner and inner not in members, "wheel member " + name)
+        members[inner] = body
+    expected = {
+        "agent_bus_mcp/" + name[len(PACKAGE) :]: body
+        for name, body in files.items()
+        if name.startswith(PACKAGE)
+    }
+    require(any(name.endswith(".py") for name in expected), "no package source")
+    expected[info + "entry_points.txt"] = entry_points(project)
+    expected[info + "top_level.txt"] = b"agent_bus_mcp\n"
+    for name in project["license-files"]:
+        expected[info + "licenses/" + name] = files[name]
+    generated = {info + name for name in ("METADATA", "WHEEL", "RECORD")}
+    extra = sorted(set(members) - set(expected) - generated)
+    missing = sorted((set(expected) | generated) - set(members))
+    require(not extra and not missing, f"wheel member set: extra={extra} missing={missing}")
+    for name, body in expected.items():
+        require(members[name] == body, "wheel member differs from the tree: " + name)
+
+
+def denied(forbidden, name, content):
+    data = (name.encode() + b"\0" + content).lower()
+    return any(word.encode().lower() in data for word in forbidden)
+
+
+def scan_denylist(forbidden, items):
+    """Scan every item, then prove the matcher on a seeded entry. Returns the redacted counts."""
+    require(
+        isinstance(forbidden, list) and forbidden and all(isinstance(w, str) and w for w in forbidden),
+        "empty denylist",
+    )
+    count = 0
+    for name, content in items:
+        require(not denied(forbidden, name, content), "private material")
+        count += 1
+    control = dict(
+        seeded_detected=denied(forbidden, "control", b"x " + forbidden[0].swapcase().encode() + b" y"),
+        clean_passed=not denied(forbidden, "", b""),
+    )
+    require(control == receipts.SCAN_CONTROL, "denylist control")
+    return count, control
+
+
+def privacy(base, files, source):
+    """Scan the integrated tree under the candidate's policy and under the base's as well."""
+    with tempfile.TemporaryDirectory() as work:
+        paths = {}
+        for label, tree in (("base", base), ("head", files)):
+            for name in ("privacy-rules.toml", "privacy-allowlist.toml"):
+                paths[label, name] = Path(work) / f"{label}-{name}"
+                paths[label, name].write_bytes(tree["tools/" + name])
+        command = [sys.executable, str(ROOT / "tools/privacy_guard.py")]
+        command += ["--rules", paths["head", "privacy-rules.toml"]]
+        command += ["--allowlist", paths["head", "privacy-allowlist.toml"]]
+        command += ["--base-rules", paths["base", "privacy-rules.toml"]]
+        command += ["--base-allowlist", paths["base", "privacy-allowlist.toml"]]
+        result = subprocess.run([*command, "tree", "--rev", source], cwd=ROOT, stdout=subprocess.DEVNULL)
+        require(result.returncode == 0, "privacy scan")
+
+
+def seal(relay):
+    """One digest over everything the isolated and signing jobs take from the scan job."""
+    parts = [read(relay / "identity.json"), digest(relay / "inputs.json"), digest(relay / SCAN)]
+    return sha(canonical(parts))
 
 
 def scan(folder, custody, relay):
@@ -71,6 +201,11 @@ def scan(folder, custody, relay):
     source = os.environ["INTEGRATION_SHA"]
     require(doc["source"] == source and doc["run"] == os.environ["BUILD_RUN"], "stale CI run")
     files = tracked(source)
+    # A push is main itself. Anything else is a merge whose first parent the workflow proved to be
+    # main, so that parent is what the protected paths are held to.
+    base = files if os.environ["GITHUB_EVENT_NAME"] == "push" else tracked(source + "^1")
+    approvals = custody / "policy" / APPROVED_PATHS
+    bind_protected(base, files, read(approvals) if approvals.is_file() else {})
     expected = matrix.binding(
         os.environ["HEAD_SHA"],
         matrix.git("rev-parse", source + "^{tree}"),
@@ -83,43 +218,18 @@ def scan(folder, custody, relay):
         expected,
         {**{k: doc[k] for k in expected if k in doc}, "policy_sha256": expected["policy_sha256"]},
     )
-    forbidden = read(custody / "denylist.json")
-    require(
-        forbidden and all(isinstance(item, str) and item for item in forbidden), "empty denylist"
-    )
+    privacy(base, files, source)
     entries = inspect_archive_file(wheel)
-    for name, content in [
-        *files.items(),
-        *entries,
-        (wheel.name, wheel.read_bytes()),
-        (BUILD, canonical(doc)),
-    ]:
-        data = name.encode() + b"\0" + content
-        require(
-            not any(word.encode().lower() in data.lower() for word in forbidden), "private material"
-        )
-    for rev in matrix.git("rev-list", "--max-count=1", source).splitlines():
-        raw = subprocess.check_output(
-            ["git", "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", rev]
-        )
-        require(
-            not any(word.encode().lower() in raw.lower() for word in forbidden), "private commit"
-        )
-    modules = {
-        name.split("/", 1)[1]: body
-        for name, body in entries
-        if "/agent_bus_mcp/" in name and name.endswith(".py")
-    }
-    require(
-        modules
-        == {
-            p[4:]: v
-            for p, v in files.items()
-            if p.startswith("src/agent_bus_mcp/") and p.endswith(".py")
-        }
-        and modules,
-        "wrong wheel source",
+    commits = [
+        (rev, subprocess.check_output(["git", "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", rev], cwd=ROOT))
+        for rev in matrix.git("rev-list", "--max-count=1", source).splitlines()
+    ]
+    forbidden = read(custody / "denylist.json")
+    scanned, control = scan_denylist(
+        forbidden,
+        [*files.items(), *entries, (wheel.name, wheel.read_bytes()), (BUILD, canonical(doc)), *commits],
     )
+    bind_wheel(entries, files, wheel.name)
     relay.mkdir()
     bundle = relay / "P6"
     bundle.mkdir()
@@ -139,46 +249,71 @@ def scan(folder, custody, relay):
     )
     (relay / "approval.json").write_bytes(canonical(approval))
     contract.verify_approval(bundle, relay / "approval.json")
-    code = sha(
-        b"".join(
-            name.encode() + b"\0" + sha(files[name].replace(b"\r\n", b"\n")).encode() + b"\n"
-            for name in sorted(files)
-        )
-    )
+    file_map = {name: sha(files[name].replace(b"\r\n", b"\n")) for name in sorted(files)}
     locks = {
         leg: sha(files["tools/requirements-uv" + ("0311" if leg == "0311" else "0580") + ".lock"])
         for leg in ("default", "0311", "0580")
     }
-    (relay / "inputs.json").write_bytes(canonical(dict(code=code, locks=locks, source=source)))
+    inputs = dict(code=receipts.file_map_hash(file_map), files=file_map, locks=locks, source=source)
+    (relay / "inputs.json").write_bytes(canonical(inputs))
     (relay / "identity.json").write_bytes(canonical(expected))
-    for name in (
-        "tools/check_contract.py",
-        "tools/requirements-uv0580.lock",
-        "tests/conftest.py",
-        "tests/_v030_fixtures.py",
-        "tests/test_v030_schema.py",
-        "tests/test_v030_contract.py",
-    ):
+    (relay / SCAN).write_bytes(canonical(receipts.scan_receipt(expected, len(forbidden), scanned, control)))
+    for name in RELAY_FILES:
         (relay / name).parent.mkdir(exist_ok=True)
         shutil.copyfile(ROOT / name, relay / name)
     (relay / "tests/contracts").mkdir()
     (relay / DELTA).write_bytes(files[DELTA])
-    Path(os.environ["GITHUB_OUTPUT"]).open("a").write("identity=" + sha(canonical(expected)) + "\n")
+    Path(os.environ["GITHUB_OUTPUT"]).open("a").write("identity=" + seal(relay) + "\n")
+
+
+def junit(path):
+    """Parse untrusted junit output without entity expansion or unbounded input."""
+    raw = path.read_bytes()
+    require(len(raw) <= MAX_JUNIT, "oversized test report")
+    lowered = raw.lower()
+    require(b"<!doctype" not in lowered and b"<!entity" not in lowered, "test report declares entities")
+    return ElementTree.fromstring(raw)
 
 
 def tests(raw):
-    result = ElementTree.parse(raw / "tests.xml")
-    rows = result.findall(".//testcase")
+    rows = junit(raw / "tests.xml").findall(".//testcase")
     require(len(rows) == 8 and not any(len(row) for row in rows), "incomplete qualification")
     require(
         {r.attrib["name"] for r in rows} == {n.split("::")[-1] for n in matrix.select(SELECT)},
         "wrong tests",
     )
+    # A test name is a claim. The schema verdict is recomputed here from the uploaded rows.
+    require((raw / SCHEMA_ROWS).is_file(), "schema rows missing")
+    problems = receipts.verify_schema_rows(read(raw / SCHEMA_ROWS), contract.SCHEMA)
+    require(not problems, "schema rows: " + "; ".join(problems))
+
+
+def denylist_case(relay, work):
+    """Run protected T01 against the relayed scan receipt, in an environment without secrets."""
+    env = matrix.clean_environment()
+    report = work / "t01.xml"
+    env.update(
+        MATRIX_PROFILE="protected",
+        SCAN_RECEIPT=str((relay / SCAN).resolve()),
+        SCAN_BINDING=str((relay / "identity.json").resolve()),
+        PYTHONPATH=str(ROOT / "src"),
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", T01, "--junitxml", str(report)]
+    result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.DEVNULL)
+    rows = junit(report).findall(".//testcase") if report.is_file() else []
+    require(
+        result.returncode == 0
+        and len(rows) == 1
+        and not len(rows[0])
+        and rows[0].attrib["name"] == T01.split("::")[-1],
+        "protected denylist receipt",
+    )
+    return digest(relay / SCAN)
 
 
 def evidence(relay, raw, out):
     current = read(relay / "identity.json")
-    require(sha(canonical(current)) == os.environ["IDENTITY"], "identity changed")
+    require(seal(relay) == os.environ["IDENTITY"], "identity changed")
     expected = matrix.binding(
         os.environ["HEAD_SHA"],
         os.environ["TREE_SHA"],
@@ -200,6 +335,7 @@ def evidence(relay, raw, out):
         "approval binding",
     )
     public = read(relay / "inputs.json")
+    require(receipts.file_map_hash(public["files"]) == public["code"], "file map")
     folder = Path("tested")
     tested = read(folder / BUILD)
     require(
@@ -219,6 +355,8 @@ def evidence(relay, raw, out):
     }
     matrix.aggregate(Path("public"), public["code"], inputs)
     out.mkdir()
+    scanned = denylist_case(relay, out)
+    (out / "t01.xml").unlink()
     path = out / "protected.jsonl"
     writer = receipts.ReceiptWriter(
         path,
@@ -227,6 +365,13 @@ def evidence(relay, raw, out):
         sha(canonical(current)),
         "gate",
         "protected",
+        header=dict(
+            ref=public["source"],
+            contract_sha256=digest(relay / "delta.json"),
+            lock_sha256=public["locks"]["default"],
+            file_map=public["files"],
+            origins={"agent_bus_mcp": "wheel:" + expected["artifact_sha256"]},
+        ),
     )
     matrix.record(
         writer,
@@ -238,6 +383,7 @@ def evidence(relay, raw, out):
             receipts=sorted(digest(p) for p in Path("public").rglob("*.jsonl")),
         ),
     )
+    matrix.record(writer, T01, "pass", dict(scan=scanned, binding=current))
     for mode in ("paired", "sealed"):
         folder = raw / mode
         require(read(folder / "binding.json") == dict(approval, mode=mode), "stale evidence")

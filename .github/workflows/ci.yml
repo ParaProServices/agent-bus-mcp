@@ -36,8 +36,16 @@ jobs:
           python tools/verify_hygiene.py spdx
           python tools/verify_hygiene.py action-pins
           python tools/gen_sha256sums.py --check
-          python tools/privacy_guard.py tree --rev HEAD
-          python tools/privacy_guard.py range --base "$BASE" --head "$HEAD" --event "$GITHUB_EVENT_PATH"
+          # The base's reviewed policy is evaluated as well as the candidate's, on the same inputs,
+          # so a change that edits the rules cannot be what makes its own scan pass.
+          reviewed=()
+          if git cat-file -e "$BASE:tools/privacy-rules.toml" 2>/dev/null; then
+            git show "$BASE:tools/privacy-rules.toml" > "$RUNNER_TEMP/base-rules.toml"
+            git show "$BASE:tools/privacy-allowlist.toml" > "$RUNNER_TEMP/base-allowlist.toml"
+            reviewed=(--base-rules "$RUNNER_TEMP/base-rules.toml" --base-allowlist "$RUNNER_TEMP/base-allowlist.toml")
+          fi
+          python tools/privacy_guard.py "${reviewed[@]}" tree --rev HEAD
+          python tools/privacy_guard.py "${reviewed[@]}" range --base "$BASE" --head "$HEAD" --event "$GITHUB_EVENT_PATH"
           grep -Fx 'mcp-name: io.github.ParaProServices/agent-bus-server' README.md
 
   quality:
@@ -68,7 +76,7 @@ jobs:
       - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
       - name: Validate Registry document
         run: |
-          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
+          curl --max-time 30 -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
           echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  $RUNNER_TEMP/publisher.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
           export PATH="$RUNNER_TEMP:$PATH"

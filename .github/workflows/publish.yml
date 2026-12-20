@@ -58,7 +58,7 @@ jobs:
           python tools/privacy_guard.py release --tag "$TAG" --notes "$RUNNER_TEMP/notes"
           if [ "$PHASE" = prepare ]; then
             test -z "$RUN$ARTIFACT$DRAFT_ID$MANIFEST_SHA"
-            test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' https://pypi.org/pypi/agent-bus-server/0.3.0/json)" = 404
+            test "$(curl --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' https://pypi.org/pypi/agent-bus-server/0.3.0/json)" = 404
           else
             [[ "$RUN" =~ ^[0-9]+$ && "$ARTIFACT" =~ ^[0-9]+$ && "$DRAFT_ID" =~ ^[0-9]+$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
@@ -74,6 +74,8 @@ jobs:
     permissions: {contents: read, id-token: write}
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - name: Require a separately provisioned staging bundle
         env:
           URL: ${{ vars.STAGING_BUNDLE_URL }}
@@ -81,7 +83,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           [[ "$URL" = https://* && "$HASH" =~ ^[0-9a-f]{64}$ ]]
-          curl -fsS "$URL" -o stage.zip
+          curl --max-time 30 -fsS "$URL" -o stage.zip
           echo "$HASH  stage.zip" | sha256sum -c -
           unzip -q stage.zip -d stage
           jq -e --arg version "${TAG#v}" '.version==$version and .packages[0].version==$version and .packages[0].identifier!="agent-bus-server"' stage/server.json
@@ -101,13 +103,15 @@ jobs:
     permissions: {id-token: write}
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {name: staging-only}
       - env:
           STAGING: ${{ vars.REGISTRY_STAGING_URL }}
         run: |
           [[ "$STAGING" = https://* && "$STAGING" != *registry.modelcontextprotocol.io* ]]
-          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
+          curl --max-time 30 -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
           echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  $RUNNER_TEMP/publisher.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
           export PATH="$RUNNER_TEMP:$PATH"
@@ -158,6 +162,8 @@ jobs:
       ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -227,21 +233,30 @@ jobs:
           echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
           python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
           python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
+      - name: Qualify the stored distributions
+        if: inputs.phase == 'prepare'
+        run: |
+          mv bundle "$RUNNER_TEMP/qualification"
+          python tools/run_matrix.py --profile public --mode both --wheel "$RUNNER_TEMP"/qualification/payload/*.whl --sdist "$RUNNER_TEMP"/qualification/payload/*.tar.gz --out "$RUNNER_TEMP/run"
+          mv "$RUNNER_TEMP/qualification" bundle
+      - name: Fetch the signed protected-gate evidence for this source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/protected-gate.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name signed-evidence --dir "$RUNNER_TEMP/gate"
       - name: Check signed authorization ledger and exact subjects
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVAL_ROOTS: ${{ vars.RELEASE_APPROVAL_ROOTS }}
           LEDGER_JSON: ${{ vars.RELEASE_LEDGER }}
-          LEDGER: ledger.json
+          LEDGER: ${{ runner.temp }}/ledger.json
+          GATE_EVIDENCE: ${{ runner.temp }}/gate
+          RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
         run: |
-          printf '%s' "$LEDGER_JSON" > ledger.json
+          printf '%s' "$LEDGER_JSON" > "$LEDGER"
           python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE"
-      - name: Qualify the stored distributions
-        if: inputs.phase == 'prepare'
-        run: |
-          mv bundle "$RUNNER_TEMP/qualification"
-          mv ledger.json "$RUNNER_TEMP/ledger.json"
-          python tools/run_matrix.py --profile public --mode both --wheel "$RUNNER_TEMP"/qualification/payload/*.whl --sdist "$RUNNER_TEMP"/qualification/payload/*.tar.gz --out "$RUNNER_TEMP/run"
       - if: inputs.phase == 'registry' || inputs.phase == 'promote'
         name: Repeat cold PyPI verification
         run: |
@@ -262,6 +277,8 @@ jobs:
       ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -302,6 +319,8 @@ jobs:
       ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -338,6 +357,8 @@ jobs:
       ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -364,7 +385,7 @@ jobs:
           mkdir registry
           cd registry
           cp ../bundle/payload/server.json .
-          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
+          curl --max-time 30 -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
           echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  $RUNNER_TEMP/publisher.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
           export PATH="$RUNNER_TEMP:$PATH"
@@ -422,6 +443,8 @@ jobs:
       ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
       MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
     steps:
+      - name: Refuse a re-run of a write job
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -443,20 +466,31 @@ jobs:
           echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
           python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
           python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
+      - name: Fetch the signed protected-gate evidence for this source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/protected-gate.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name signed-evidence --dir "$RUNNER_TEMP/gate"
       - name: Check signed authorization ledger and exact subjects
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVAL_ROOTS: ${{ vars.RELEASE_APPROVAL_ROOTS }}
           LEDGER_JSON: ${{ vars.RELEASE_LEDGER }}
-          LEDGER: ledger.json
+          LEDGER: ${{ runner.temp }}/ledger.json
+          GATE_EVIDENCE: ${{ runner.temp }}/gate
+          RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
         run: |
-          printf '%s' "$LEDGER_JSON" > ledger.json
+          printf '%s' "$LEDGER_JSON" > "$LEDGER"
           python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE"
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" --jq .body > notes
-          python tools/privacy_guard.py release --tag v0.3.0 --notes notes
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" > "$RUNNER_TEMP/draft.json"
+          jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.0" and .target_commitish==$sha' "$RUNNER_TEMP/draft.json"
+          jq -r '.body // ""' "$RUNNER_TEMP/draft.json" > "$RUNNER_TEMP/notes"
+          python tools/privacy_guard.py release --tag v0.3.0 --notes "$RUNNER_TEMP/notes"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" -F draft=false
           gh release download v0.3.0 --dir check
           for f in bundle/manifest.json bundle/payload/*; do cmp "$f" "check/$(basename "$f")"; done
@@ -496,4 +530,4 @@ jobs:
           OBSERVATIONS: ${{ vars.RELEASE_OBSERVATIONS }}
         run: |
           printf '%s' "$OBSERVATIONS" > observations.json
-          python tools/reconcile_release.py --manifest bundle/manifest.json --observations observations.json
+          python tools/reconcile_release.py --manifest bundle/manifest.json --dir bundle/payload --observations observations.json

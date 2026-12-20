@@ -1,0 +1,6 @@
+# Paths that decide a gate verdict: workflows, gate tooling and the reviewed contracts.
+# A change here needs a code-owner review. The protected gate also holds these paths to main
+# unless custody approved the exact resulting bytes (tools/protected_gate.py, bind_protected).
+/.github/ @BreBryBro
+/tools/ @BreBryBro
+/tests/contracts/ @BreBryBro

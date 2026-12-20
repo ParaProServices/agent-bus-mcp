@@ -234,17 +234,38 @@ class ProofDrops:
     """Five process-wide unsigned 64-bit drop counters with no per-key labels.
 
     A counter stops at ``COUNTER_MAX``; the first increment that is lost sets ``saturated``.
-    A snapshot that could not be written sets ``report_lost``. Both flags are sticky, and
-    every snapshot is bound to this process's instance."""
+    A snapshot that could not be written sets ``report_loss``. Both flags are sticky, and
+    every snapshot is bound to this process's instance and listener generation.
 
-    def __init__(self, instance_id: bytes, *, counts: Any = None, clock: Any = time.time):
+    The snapshot is the one ``health/proof.json`` document the doctor reads::
+
+        {"v":1,"generation":<int>,"instance_id":"<hex32>","ts":<float>,
+         "totals":{"malformed":n,"rate":n,"admission":n,"deadline":n,"internal":n},
+         "saturated":<bool>,"report_loss":<bool>,"active_connections":<int>}
+
+    ``active_connections`` is an integer or a zero-argument callable returning one. It is
+    ``null`` when no source was given or the source failed, which the doctor reports as
+    unknown and never as healthy. ``generation`` is a positive integer; zero reads as stale."""
+
+    def __init__(
+        self,
+        instance_id: bytes,
+        *,
+        generation: int = 1,
+        counts: Any = None,
+        clock: Any = time.time,
+        active_connections: Any = None,
+    ):
         self.instance_id = _sized(instance_id, 16, "instance_id")
+        _require(type(generation) is int and 1 <= generation <= COUNTER_MAX, "generation")
+        self.generation = generation
         self._counts = dict.fromkeys(DROP_KINDS, 0)
         for kind, value in (counts or {}).items():
             _require(kind in self._counts and type(value) is int, "initial counts")
             _require(0 <= value <= COUNTER_MAX, "initial counts")
             self._counts[kind] = value
-        self.saturated = self.report_lost = False
+        self.saturated = self.report_loss = False
+        self._active = active_connections
         self._clock, self._lock = clock, threading.Lock()
 
     def record(self, kind: str) -> None:
@@ -254,33 +275,49 @@ class ProofDrops:
             self.saturated = self.saturated or self._counts[kind] >= COUNTER_MAX
             self._counts[kind] = min(COUNTER_MAX, self._counts[kind] + 1)
 
-    def snapshot(self) -> dict[str, Any]:
+    __call__ = record  # the storage sink spells the same operation as a call
+
+    @staticmethod
+    def _connections(source: Any) -> int | None:
+        """A non-negative integer from ``source`` (a value or a callable), else ``None``."""
+        try:
+            value = source() if callable(source) else source
+        except Exception:
+            return None
+        return value if type(value) is int and value >= 0 else None
+
+    def snapshot(self, active_connections: Any = None) -> dict[str, Any]:
+        source = self._active if active_connections is None else active_connections
+        active = self._connections(source)
         with self._lock:
             return {
                 "v": 1,
+                "generation": self.generation,
                 "instance_id": self.instance_id.hex(),
-                "written_at": int(self._clock()),
-                "drops": dict(self._counts),
+                "ts": float(self._clock()),
+                "totals": dict(self._counts),
                 "saturated": self.saturated,
-                "report_lost": self.report_lost,
+                "report_loss": self.report_loss,
+                "active_connections": active,
             }
 
-    def publish(self, health_dir: Path) -> bool:
+    def publish(self, health_dir: Path, *, active_connections: Any = None) -> bool:
         """Atomically replace ``<health_dir>/proof.json`` in an existing, owner-protected
-        directory. A failure is latched in ``report_lost`` and returned as ``False``."""
+        directory. A failure is latched in ``report_loss`` and returned as ``False``."""
         target = Path(health_dir) / "proof.json"
         scratch = target.with_name(f"proof.json.{secrets.token_hex(8)}.tmp")
         try:
             fd = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as stream:
-                stream.write(json.dumps(self.snapshot(), sort_keys=True).encode("ascii") + b"\n")
+                document = self.snapshot(active_connections)
+                stream.write(json.dumps(document, sort_keys=True).encode("ascii") + b"\n")
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(scratch, target)
             return True
         except OSError:
             with self._lock:
-                self.report_lost = True
+                self.report_loss = True
             with contextlib.suppress(OSError):
                 os.unlink(scratch)
             return False

@@ -15,7 +15,9 @@ the outer ASGI application that is served on it.
   Code placed after the server's ``run`` call is not reached on a signal stop, so this is
   the only place a clean-stop certificate can be written reliably.
 * ``serve_managed`` composes the admission adapter's configuration and runner and returns
-  the process exit status: 0 for a certified clean stop, 1 otherwise.
+  the process exit status: 0 for a certified clean stop, 1 otherwise. It requires the
+  certification callback: without one it serves nothing and returns 1, unless the caller
+  states ``allow_uncertified_fixture=True`` (unit fixtures with no managed storage).
 
 Standard library and uvicorn only.
 """
@@ -217,10 +219,18 @@ class ManagedLifespan:
     returns exactly ``True``; any other value, an exception, a wrapped application that
     reports ``lifespan.shutdown.failed`` or raises, and a shutdown that never ran all leave
     it uncertified. The callback is not called after a failed inner shutdown. Without a
-    callback, a completed inner shutdown is certified."""
+    callback nothing can vouch for the store, so a completed inner shutdown is uncertified
+    unless ``allow_uncertified_fixture`` is true, which is for fixtures without storage."""
 
-    def __init__(self, app: Any, on_shutdown: Callable[[], Any] | None = None) -> None:
+    def __init__(
+        self,
+        app: Any,
+        on_shutdown: Callable[[], Any] | None = None,
+        *,
+        allow_uncertified_fixture: bool = False,
+    ) -> None:
         self.app, self.on_shutdown = app, on_shutdown
+        self.allow_uncertified_fixture = allow_uncertified_fixture is True
         self.certified: bool | None = None
 
     def certification_ok(self) -> bool:
@@ -228,7 +238,7 @@ class ManagedLifespan:
 
     async def _certify(self) -> bool:
         if self.on_shutdown is None:
-            return True
+            return self.allow_uncertified_fixture
         try:
             result = self.on_shutdown()
             if inspect.isawaitable(result):
@@ -260,15 +270,20 @@ def build_managed_server(
     timeout_keep_alive: int = 30,
     backlog: int = 32,
     on_lifespan_shutdown: Callable[[], Any] | None = None,
+    allow_uncertified_fixture: bool = False,
     **uvicorn_options: Any,
 ) -> tuple[uvicorn.Server, ManagedLifespan]:
     """The server and its lifespan wrapper. Raises ``SeamError`` if Uvicorn's protocol is
     not the verified one. Lifespan is always on; logging is left to the caller unless
-    ``log_config`` is given, so a clean stop writes nothing to the standard streams."""
+    ``log_config`` is given, so a clean stop writes nothing to the standard streams. A
+    server built without ``on_lifespan_shutdown`` can never report a certified stop unless
+    ``allow_uncertified_fixture`` is true."""
     options: dict[str, Any] = {"interface": "asgi3", "log_config": None, **uvicorn_options}
     if options.setdefault("lifespan", "on") != "on":
         raise ValueError("the managed listener requires lifespan='on'")
-    lifespan = ManagedLifespan(app, on_lifespan_shutdown)
+    lifespan = ManagedLifespan(
+        app, on_lifespan_shutdown, allow_uncertified_fixture=allow_uncertified_fixture
+    )
     config = build_config(
         lifespan, admission, timeout_keep_alive=timeout_keep_alive, backlog=backlog, **options
     )
@@ -283,17 +298,27 @@ def serve_managed(
     timeout_keep_alive: int = 30,
     backlog: int = 32,
     on_lifespan_shutdown: Callable[[], Any] | None = None,
+    allow_uncertified_fixture: bool = False,
     **uvicorn_options: Any,
 ) -> int:
     """Serve ``app`` on ``sock`` until stopped and return the exit status: 0 after a
-    certified clean stop (signal stops included), 1 otherwise. ``sock`` is closed."""
+    certified clean stop (signal stops included), 1 otherwise. ``sock`` is closed.
+
+    Managed mode requires ``on_lifespan_shutdown``. Without it nothing is served and the
+    status is 1, because a stop nobody certifies must not look clean to the next start.
+    ``allow_uncertified_fixture=True`` is the explicit opt-out for fixtures."""
     try:
+        if on_lifespan_shutdown is None and allow_uncertified_fixture is not True:
+            return 1
+        if on_lifespan_shutdown is not None:
+            allow_uncertified_fixture = False  # a callback is the only authority when given
         server, lifespan = build_managed_server(
             app,
             admission,
             timeout_keep_alive=timeout_keep_alive,
             backlog=backlog,
             on_lifespan_shutdown=on_lifespan_shutdown,
+            **({"allow_uncertified_fixture": True} if allow_uncertified_fixture else {}),
             **uvicorn_options,
         )
         return run_managed_server(server, sock, certification_ok=lifespan.certification_ok)

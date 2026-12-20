@@ -17,11 +17,19 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 
-SPDX_TAG = "SPDX-License-Identifier: Apache-2.0"
-NOQA_RE = re.compile(r"#\s*noqa\b", re.IGNORECASE)
+from verify_hygiene import NOQA_RE, has_spdx_header
+
 C901_MSG_RE = re.compile(r"`([^`]+)` is too complex \((\d+) > (\d+)\)")
-VULTURE_RE = re.compile(r"^(.+?):(\d+):\s+unused\s+([a-z ]+?)\s+'([^']+)'\s+\((\d+)% confidence\)$")
+# Every finding Vulture prints, not only the "unused ..." ones: unreachable code and
+# unsatisfiable conditions use other wording and must not fall through the parser.
+VULTURE_RE = re.compile(
+    r"^(.+?):(\d+):\s+(.+?)\s+'([^']+)'(?:[^()]*)\((\d+)% confidence(?:, \d+ lines?)?\)$"
+)
 DEFAULT_MAX_C901 = 35
+# The reviewed inputs a protected run takes from custody instead of from the candidate tree.
+POLICY_NAMES = ("privacy-allowlist.toml", "privacy-rules.toml", "quality.py", "vulture_whitelist.py")
+POLICY_LEDGER = "vulture-ledger.json"
+VULTURE_SCOPES = ("src/", "plugins/")
 BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {
     ("src/agent_bus_mcp/auth_admin.py", "_validate_and_mint"): 36,
     ("src/agent_bus_mcp/auth_server.py", "AuthKeyStore._parse_entries"): 51,
@@ -70,9 +78,10 @@ def _discover_python_files(root: Path, use_git: bool) -> list[str]:
             capture_output=True,
             check=False,
         )
-        if proc.returncode == 0:
-            files = [p.decode("utf-8") for p in proc.stdout.split(b"\0") if p]
-            return sorted(p for p in files if p.endswith(".py"))
+        if proc.returncode != 0:
+            raise RuntimeError(f"git ls-files failed (rc={proc.returncode}); refusing to guess the file set")
+        files = [p.decode("utf-8") for p in proc.stdout.split(b"\0") if p]
+        return sorted(p for p in files if p.endswith(".py"))
     out: list[str] = []
     for top in ("src", "plugins", "tests", "tools"):
         base = root / top
@@ -152,8 +161,8 @@ def check_noqa_and_spdx(root: Path, rel_paths: list[str]) -> list[str]:
     for rel in rel_paths:
         raw = (root / rel).read_bytes()
         text = raw.decode("utf-8", errors="strict")
-        if not any(SPDX_TAG in line for line in text.splitlines()[:3]):
-            errors.append(f"spdx:{rel}: missing Apache-2.0 SPDX header in lines 1-3")
+        if not has_spdx_header(text):
+            errors.append(f"spdx:{rel}: missing exact Apache-2.0 SPDX comment line in lines 1-3")
         for tok in tokenize.tokenize(io.BytesIO(raw).readline):
             if tok.type == tokenize.COMMENT and NOQA_RE.search(tok.string):
                 errors.append(f"noqa:{rel}:{tok.start[0]}: forbidden inline noqa directive")
@@ -217,6 +226,7 @@ def check_c901_isolated(
         return [f"c901: ruff exited {proc.returncode}: {proc.stderr.strip()}"]
     items = json.loads(proc.stdout or "[]")
     errors: list[str] = []
+    observed: set[tuple[str, str]] = set()
     for item in items:
         rel = Path(item["filename"]).resolve().relative_to(root.resolve()).as_posix()
         lineno = int(item["location"]["row"])
@@ -227,10 +237,19 @@ def check_c901_isolated(
         sym, score = m.group(1), int(m.group(2))
         qual, _ = resolve_qualname_and_fragment((root / rel).read_bytes(), lineno, sym)
         allowed = limits.get((rel, qual))
+        observed.add((rel, qual))
         if allowed is None:
             errors.append(f"c901:{rel}:{qual}: complexity {score} > {max_complexity}")
         elif score > allowed:
             errors.append(f"c901:{rel}:{qual}: complexity {score} exceeds ceiling {allowed}")
+        elif score < allowed:
+            errors.append(f"c901:{rel}:{qual}: ceiling {allowed} is stale; lower it to {score}")
+    # A ceiling is a debt record. Once its function is under the limit, renamed or gone, the
+    # record must go too, or it would silently re-admit the same complexity later.
+    scanned = set(rel_paths)
+    for rel, qual in sorted(set(limits) - observed):
+        if rel in scanned:
+            errors.append(f"c901:{rel}:{qual}: stale ceiling; no function over {max_complexity} has this name")
     return errors
 
 
@@ -248,12 +267,14 @@ def _run_vulture_raw(root: Path, targets: list[str]) -> list[FindingKey]:
         raise RuntimeError(f"vulture exited {proc.returncode}: {proc.stderr.strip()}")
     findings: list[FindingKey] = []
     for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
         m = VULTURE_RE.match(line.strip())
         if not m:
-            continue
+            raise RuntimeError(f"vulture printed a line this gate cannot parse: {line.strip()[:200]}")
         rel = m.group(1).replace("\\", "/")
         ln = int(m.group(2))
-        kind = m.group(3)
+        kind = m.group(3).removeprefix("unused ").strip()
         sym = m.group(4)
         conf = int(m.group(5))
         qual, frag_sha = resolve_qualname_and_fragment((root / rel).read_bytes(), ln, sym)
@@ -316,26 +337,38 @@ def check_vulture_two_pass(
     all_prod = sorted(src_files + plugin_files)
     if not all_prod:
         return [*errors, "vulture: empty src/plugins scope"]
-    # Pass 1: unwhitelisted raw scan over explicit shipped paths
-    pass1 = Counter(_run_vulture_raw(root, all_prod))
     allowed = Counter(baseline) + disp_counts
-    for key, count in pass1.items():
-        if count > allowed.get(key, 0):
-            errors.append(
-                f"vulture:pass1 unexpected finding {key[0]}:{key[2]} ({key[1]}, frag={key[4][:12]})"
-            )
+    outside = sorted({key[0] for key in allowed if not key[0].startswith(VULTURE_SCOPES)})
+    errors.extend(f"vulture:ledger row outside src/ and plugins/: {rel}" for rel in outside)
+    # Pass 1: unwhitelisted raw scans. Each tree is scanned alone and then together, because a
+    # reference from the other tree can keep a dead symbol looking alive in the union.
+    pass1 = Counter(_run_vulture_raw(root, all_prod))
+    scopes = (("src", src_files), ("plugins", plugin_files), ("union", all_prod))
+    for label, files in scopes:
+        prefix = VULTURE_SCOPES if label == "union" else (label + "/",)
+        expected = Counter({key: n for key, n in allowed.items() if key[0].startswith(prefix)})
+        found = pass1 if label == "union" else Counter(_run_vulture_raw(root, files))
+        errors.extend(_ledger_mismatch(f"pass1[{label}]", found, expected))
     # Pass 2: whitelisted scan (whitelist file itself is policy input, not shipped code)
     wl_arg = whitelist_path.resolve().relative_to(root.resolve()).as_posix()
     pass2 = Counter(f for f in _run_vulture_raw(root, [*all_prod, wl_arg]) if f[0] != wl_arg)
     removed = pass1 - pass2
     if removed != disp_counts:
         errors.append("vulture:pass2 whitelist removals do not match approved DISPOSITIONS")
-    base_counts = Counter(baseline)
-    for key, count in pass2.items():
-        if count > base_counts.get(key, 0):
-            errors.append(f"vulture:pass2 unapproved finding {key[0]}:{key[2]} ({key[1]})")
-    if sum(pass2.values()) > len(baseline):
-        errors.append(f"vulture:pass2 total {sum(pass2.values())} exceeds baseline {len(baseline)}")
+    errors.extend(_ledger_mismatch("pass2", pass2, Counter(baseline)))
+    return errors
+
+
+def _ledger_mismatch(label: str, found: Counter[FindingKey], expected: Counter[FindingKey]) -> list[str]:
+    """Exact multiset equality: a finding without a row fails, and so does a row without a finding."""
+    errors: list[str] = []
+    for key in sorted(set(found) | set(expected)):
+        have, want = found.get(key, 0), expected.get(key, 0)
+        where = f"{key[0]}:{key[2]} ({key[1]}, frag={key[4][:12]})"
+        if have > want:
+            errors.append(f"vulture:{label} unexpected finding {where}")
+        elif have < want:
+            errors.append(f"vulture:{label} stale ledger row {where}: {want} recorded, {have} observed")
     return errors
 
 
@@ -384,12 +417,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def verify_policy(root, policy):
-    for name in ("vulture_whitelist.py", "privacy-rules.toml"):
-        expected = policy / name
-        if not expected.exists():
-            expected = policy / "tools" / name
-        if expected.read_bytes() != (root / "tools" / name).read_bytes():
+def policy_file(policy: Path, name: str) -> Path:
+    """An approved policy input, stored flat or under tools/ in the custody folder."""
+    flat = policy / name
+    return flat if flat.exists() else policy / "tools" / name
+
+
+def compute_policy_sha256(policy: Path) -> str:
+    """The one policy digest a protected binding carries.
+
+    It covers every reviewed input the gates read (the privacy rules and exceptions, the Vulture
+    whitelist, this file with its complexity ceilings) and the protected Vulture ledger. The
+    matrix and the protected gate both call this, so they cannot disagree about what was approved.
+    """
+    approved = {
+        name: hashlib.sha256(policy_file(policy, name).read_bytes()).hexdigest()
+        for name in (*POLICY_NAMES, POLICY_LEDGER)
+    }
+    body = json.dumps(approved, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def verify_policy(root: Path, policy: Path) -> None:
+    """Refuse a candidate whose policy inputs differ from the approved copies in any byte."""
+    for name in POLICY_NAMES:
+        if policy_file(policy, name).read_bytes() != (root / "tools" / name).read_bytes():
             raise ValueError("unapproved policy: " + name)
 
 
@@ -412,7 +464,7 @@ def _check_revision(args, root):
         ).strip()
         if rev != git("rev-parse", "HEAD").strip() or git("diff", "--name-only", "HEAD", "--"):
             raise ValueError("gate requires a clean checkout of the requested revision")
-        git("ls-files", "--error-unmatch", "tools/vulture_whitelist.py", "tools/privacy-rules.toml")
+        git("ls-files", "--error-unmatch", *("tools/" + name for name in POLICY_NAMES))
         if args.mode == "protected":
             if args.policy is None:
                 raise ValueError("protected policy required")

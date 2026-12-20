@@ -24,7 +24,6 @@ BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
     ("src/agent_bus_mcp/auth_server.py", "property", "_AnonymousRejectionTracker.total_recorded", 60, "a717055860f8b1ee0be8473a1ff5f8282a2ee3044d04f477369fb0e2bfcb045f"),
     ("src/agent_bus_mcp/auth_server.py", "attribute", "BusAuthMiddleware.__init__.inner_call_count", 60, "c4e7edda69e7e79f921bfe16f1916b62532cd1150ad2b703c834fb861c52204d"),
     ("src/agent_bus_mcp/auth_server.py", "attribute", "BusAuthMiddleware.__call__.inner_call_count", 60, "3eb9e967aa3bd4c554c7572615f1e8f657daabaa656c4943f3650b7a3768f4c0"),
-    ("src/agent_bus_mcp/auth_server.py", "method", "AuthenticatedBusInstance.lifespan", 60, "b075f7a7c3e86e3407abec0b63f4fb24116c07ab9106a7134dda3a8c1b34a260"),
     ("src/agent_bus_mcp/auth_server.py", "attribute", "AuthenticatedBusInstance._conn.row_factory", 60, "df8137b94d2d009f826e2f6d660712c96f15bbcd2872ee0dff032fe7976d2cdc"),
     ("src/agent_bus_mcp/auth_server.py", "function", "build_scratch_authenticated_app", 60, "6adcdf912b890db8f09d3385dfa8b14f4cacc56443e04afef0221f1a1039cd31"),
     ("src/agent_bus_mcp/exit_wake.py", "function", "wake_status", 60, "4e20cb4fa9fae9bf8b90948082b2cafa50150e73a21f5709e1bbb202a7043425"),

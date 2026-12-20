@@ -30,9 +30,28 @@ SCRUB_SPEC = {
         "sha256": "2c9b79324ebf046599ce409434761ebd40752e652a82f7ae5ee9004fba6651c0",
     },
 }
-NOQA_RE = re.compile(r"#\s*noqa\b", re.IGNORECASE)
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+SPDX_LINE = "# " + SPDX_TAG
+# The line-level directive and both file-level spellings (the ruff- and flake8-prefixed ones).
+NOQA_RE = re.compile(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa\b", re.IGNORECASE)
+# The key in every YAML spelling: block ("uses: x"), flow ("{uses: x}") and quoted ('"uses": x').
+USES_KEY_RE = re.compile(r"""(?<![A-Za-z0-9_.-])(["']?)uses\1\s*:(?![^\s])""")
+USES_VALUE_RE = re.compile(r"""\s*(?:"([^"]*)"|'([^']*)'|([^\s,}\]"']+))""")
+USES_WORD_RE = re.compile(r"(?<![A-Za-z0-9_-])uses(?![A-Za-z0-9_-])")
+YAML_INDIRECTION_RE = re.compile(
+    r"(?:(?:^\s*-|:|[\[{,])\s+|^\s*)[&*][A-Za-z_][A-Za-z0-9_-]*(?:\s|[,}\]]|$)|(?:^|[\s{,])<<\s*:"
+)
+YAML_KEY_ESCAPE_RE = re.compile(r"\\[xuU0-7]")
 FULL_SHA_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+RUFF_CONFIG_NAMES = frozenset({"ruff.toml", ".ruff.toml"})
+RUFF_WEAKENING_KEYS = (
+    "ignore",
+    "extend-ignore",
+    "per-file-ignores",
+    "extend-per-file-ignores",
+    "exclude",
+    "extend-exclude",
+    "extend",
+)
 
 
 def _git_bytes(repo: Path, *args: str) -> bytes:
@@ -151,11 +170,41 @@ def verify_directives(repo: Path, rev: str, base: str | None = None) -> list[str
                 ex = {tokenize.COMMENT, tokenize.ENCODING}
                 if _tokens_filtered(old_blob, ex) != _tokens_filtered(blob, ex):
                     errors.append(f"{rel}: directive cleanup altered non-comment tokens")
-    pyproject = tomllib.loads(_git_bytes(repo, "show", f"{rev}:pyproject.toml").decode("utf-8"))
-    ruff_lint = pyproject.get("tool", {}).get("ruff", {}).get("lint", {})
-    if ruff_lint.get("per-file-ignores") or ruff_lint.get("ignore"):
-        errors.append("pyproject.toml defines forbidden ruff ignore/per-file-ignores")
+    errors.extend(verify_ruff_config(repo, rev))
     return errors
+
+
+def ruff_weakening(pyproject_text: str) -> list[str]:
+    """Every key in a pyproject that silences a rule, skips a file or inherits another config."""
+    ruff = tomllib.loads(pyproject_text).get("tool", {}).get("ruff", {})
+    if not isinstance(ruff, dict):
+        return ["tool.ruff"]
+    lint = ruff.get("lint", {})
+    found = [f"tool.ruff.{key}" for key in RUFF_WEAKENING_KEYS if key in ruff]
+    if isinstance(lint, dict):
+        found += [f"tool.ruff.lint.{key}" for key in RUFF_WEAKENING_KEYS if key in lint]
+    return found
+
+
+def verify_ruff_config(repo: Path, rev: str) -> list[str]:
+    """One Ruff configuration, in the root pyproject, with nothing ignored or excluded."""
+    errors: list[str] = []
+    for rel in _tracked_files(repo, rev):
+        name = rel.rsplit("/", 1)[-1]
+        if name in RUFF_CONFIG_NAMES:
+            errors.append(f"{rel}: standalone ruff configuration file is forbidden")
+        elif name == "pyproject.toml":
+            text = _git_bytes(repo, "show", f"{rev}:{rel}").decode("utf-8")
+            for key in ruff_weakening(text):
+                errors.append(f"{rel}: forbidden ruff setting {key}")
+            if rel != "pyproject.toml" and "ruff" in tomllib.loads(text).get("tool", {}):
+                errors.append(f"{rel}: nested ruff configuration is forbidden")
+    return errors
+
+
+def has_spdx_header(text: str) -> bool:
+    """True when one of the first three lines is exactly the SPDX comment, nothing more."""
+    return any(line.rstrip("\r") == SPDX_LINE for line in text.split("\n")[:3])
 
 
 def verify_spdx(repo: Path, rev: str) -> list[str]:
@@ -164,9 +213,50 @@ def verify_spdx(repo: Path, rev: str) -> list[str]:
         if not rel.endswith(".py"):
             continue
         text = _git_bytes(repo, "show", f"{rev}:{rel}").decode("utf-8")
-        if not any(SPDX_TAG in line for line in text.splitlines()[:3]):
-            errors.append(f"{rel}: missing SPDX header in first 3 lines")
+        if not has_spdx_header(text):
+            errors.append(f"{rel}: missing exact SPDX comment line in first 3 lines")
     return errors
+
+
+def _strip_yaml_comment(line: str) -> str:
+    quote = ""
+    for index, char in enumerate(line):
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1].isspace()):
+            return line[:index]
+    return line
+
+
+def workflow_uses(text: str) -> tuple[list[tuple[int, str]], list[str]]:
+    """Every action reference in a workflow, and every line that could hide one.
+
+    The lock holds no YAML parser, so this reads the key in each spelling YAML allows and
+    refuses what it cannot read: a key with no inline value, an anchor, alias or merge key
+    (which can splice a step in from elsewhere), an escaped key, and any appearance of the
+    word that did not parse as a key. A refusal is an error, never a skip.
+    """
+    refs: list[tuple[int, str]] = []
+    problems: list[str] = []
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        line = _strip_yaml_comment(raw_line)
+        if YAML_INDIRECTION_RE.search(line):
+            problems.append(f"{number}: YAML anchor, alias or merge key is not allowed in a workflow")
+        parsed = 0
+        for key in USES_KEY_RE.finditer(line):
+            value = USES_VALUE_RE.match(line, key.end())
+            if value is None:
+                problems.append(f"{number}: uses key without an inline value")
+            else:
+                refs.append((number, next(group for group in value.groups() if group is not None)))
+            parsed += 1
+        if len(USES_WORD_RE.findall(line)) != parsed:
+            problems.append(f"{number}: unparsed appearance of the uses key")
+        if YAML_KEY_ESCAPE_RE.search(line) and ":" in line.split("\\", 1)[1]:
+            problems.append(f"{number}: escaped text before a key separator")
+    return refs, problems
 
 
 def verify_action_pins(repo: Path, rev: str, lock_rel: str = "tools/toolchain.lock.json") -> list[str]:
@@ -180,11 +270,9 @@ def verify_action_pins(repo: Path, rev: str, lock_rel: str = "tools/toolchain.lo
         if not rel.startswith(".github/workflows/") or not rel.endswith((".yml", ".yaml")):
             continue
         text = _git_bytes(repo, "show", f"{rev}:{rel}").decode("utf-8")
-        for idx, line in enumerate(text.splitlines(), start=1):
-            m = USES_RE.match(line)
-            if not m:
-                continue
-            ref = m.group(1).strip("'\"")
+        refs, problems = workflow_uses(text)
+        errors.extend(f"{rel}:{problem}" for problem in problems)
+        for idx, ref in refs:
             if ref.startswith("./"):
                 errors.append(f"{rel}:{idx}: unpinned local/composite action ref")
                 continue

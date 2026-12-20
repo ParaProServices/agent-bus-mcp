@@ -37,7 +37,7 @@
       "step-security/contributor-assistant-github-action": {
           "tag": "pinned-cla",
           "commit": "e78a04d5e8120e03ae6de2eb4ef6e4682c79e926",
-          "runtime": "node20"
+          "runtime": "node24"
       }
   },
   "mcp_publisher": {

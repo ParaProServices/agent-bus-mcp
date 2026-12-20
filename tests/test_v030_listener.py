@@ -695,8 +695,11 @@ class ServerHarness:
         backlog: int = 32,
         loop_kind: str | None = None,
         on_lifespan_shutdown: Any = None,
+        allow_uncertified_fixture: bool | None = None,
         **policy: Any,
     ) -> None:
+        if allow_uncertified_fixture is None:  # a stub bus has no store to certify
+            allow_uncertified_fixture = on_lifespan_shutdown is None
         self.loop_kind = loop_kind or os.environ.get(LOOP_ENV, "managed")
         self.sock = make_exclusive_listener(sock_class=sock_class)
         self.port = self.sock.getsockname()[1]
@@ -718,6 +721,7 @@ class ServerHarness:
                 timeout_keep_alive=timeout_keep_alive,
                 backlog=backlog,
                 on_lifespan_shutdown=on_lifespan_shutdown,
+                allow_uncertified_fixture=allow_uncertified_fixture,
                 loop=loop,
             )
         else:  # control: Uvicorn's own H11Protocol, no admission
@@ -1989,6 +1993,76 @@ def test_total_connection_ceiling_refuses_at_accept(server_factory, record):
             sock.close()
 
 
+def test_default_256_connection_ceiling_lifecycle(server_factory, record):
+    """The whole life of the default ceiling, with no ``max_connections`` override: fill to
+    256 authenticated kept-alive connections, the 257th is refused at accept and reaches no
+    application, every held connection still answers, one release admits exactly one
+    newcomer, and shutdown returns every slot and connection."""
+    _raise_descriptor_limit(2 * DEFAULT_CEILING + 256)
+    server = server_factory(rate_per_sec=1e6, burst=1e6)
+    assert server.admission.policy.max_connections == DEFAULT_CEILING == 256
+    connections = server.server.server_state.connections
+    idle: list[socket.socket] = []
+    try:
+        for _ in range(DEFAULT_CEILING):  # one at a time: the anonymous ceiling is separate
+            sock = connect(server.port)
+            idle.append(sock)
+            sock.sendall(mcp_request(server.bound, "tools/list", {}))
+            assert read_reply(sock).status == 200
+        assert len(connections) == DEFAULT_CEILING
+        assert server.admission.counts["marked_authenticated"] == DEFAULT_CEILING
+        assert not server.admission.unauthenticated
+        wait_for(lambda: server.slots.in_use == 0, what="no slot held by idle sockets")
+
+        before = dispatch_counts(server)
+        for _ in range(3):  # the refusal repeats and never grows the connection set
+            status, raw, how = exchange(server.port, proof_request(server.bound))
+            assert status == 429 and reason_of(raw) == "connection_ceiling" and how == "eof"
+        assert dispatch_counts(server) == before and before["asgi_calls"] == DEFAULT_CEILING
+        wait_for(lambda: len(connections) == DEFAULT_CEILING, what="refused sockets gone")
+
+        for sock in (idle[0], idle[DEFAULT_CEILING // 2], idle[-1]):  # established ones serve
+            sock.sendall(mcp_request(server.bound, "tools/list", {}))
+            assert read_reply(sock).status == 200
+
+        idle.pop().close()
+        wait_for(lambda: len(connections) == DEFAULT_CEILING - 1, what="one connection gone")
+        counts = server.admission.counts
+        newcomer = connect(server.port)
+        idle.append(newcomer)
+        newcomer.sendall(proof_request(server.bound))
+        assert read_reply(newcomer).status == 200
+        wait_for(lambda: len(connections) == DEFAULT_CEILING, what="back at the ceiling")
+        assert len(server.admission.unauthenticated) == 1  # proven, not yet vouched for
+        evicted_before = counts["dropped:evicted_at_ceiling"]
+        with connect(server.port) as rival:  # the one unvouched socket is evicted for it
+            rival.sendall(proof_request(server.bound))
+            assert read_reply(rival).status == 200
+            _, how, _ = read_to_end(newcomer, timeout=3.0)
+            assert how in ("eof", "reset")
+            assert counts["dropped:evicted_at_ceiling"] == evicted_before + 1
+            assert len(connections) <= DEFAULT_CEILING
+        idle.pop().close()
+        wait_for(lambda: len(connections) == DEFAULT_CEILING - 1, what="rival gone")
+        seat = connect(server.port)
+        idle.append(seat)
+        seat.sendall(mcp_request(server.bound, "tools/list", {}))
+        assert read_reply(seat).status == 200  # vouched for: no longer evictable
+        wait_for(lambda: len(connections) == DEFAULT_CEILING, what="full of seats again")
+        assert not server.admission.unauthenticated
+        status, raw, _ = exchange(server.port, proof_request(server.bound))
+        assert status == 429 and reason_of(raw) == "connection_ceiling"
+        record("connections_at_ceiling", len(connections))
+    finally:
+        for sock in idle:
+            sock.close()
+    wait_for(lambda: len(connections) == 0, timeout=15, what="every connection released")
+    snapshot = server.admission.snapshot()
+    assert snapshot["in_use"] == 0, snapshot
+    server.stop()
+    assert server.exit_status in (0, None) and not connections
+
+
 # -------------------------------------------------------------------- idle keep-alive ----
 def test_idle_kept_alive_socket_is_closed_at_the_configured_timeout(server_factory, record):
     server = server_factory(timeout_keep_alive=1)
@@ -2709,9 +2783,40 @@ def test_proof_responder_backstop_refuses_a_proof_that_skipped_admission(server_
     server.app.admission = None  # the control harness tracks no connections
 
 
+DEFAULT_CEILING = 256
+
+
+def _raise_descriptor_limit(needed: int) -> None:
+    """POSIX only: lift the soft descriptor limit to the hard one when it is below need."""
+    try:
+        import resource
+    except ImportError:  # Windows has no per-process descriptor limit of this kind
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < needed:
+        target = needed if hard == resource.RLIM_INFINITY else min(needed, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        soft = target
+    if soft != resource.RLIM_INFINITY and soft < needed:
+        pytest.skip(f"POSIX descriptor limit {soft} is below the {needed} this case opens")
+
+
 def test_accept_burst_at_the_ceiling_stays_bounded(server_factory, record):
+    """The acceptance case runs at the default ceiling of 256, with no override."""
+    _raise_descriptor_limit(2 * DEFAULT_CEILING + 512)
+    _accept_burst_stays_bounded(server_factory, record, None)
+
+
+def test_accept_burst_at_a_scaled_ceiling_stays_bounded(server_factory, record):
+    _accept_burst_stays_bounded(server_factory, record, 40)
+
+
+def _accept_burst_stays_bounded(server_factory, record, ceiling: int | None) -> None:
     """Every newcomer admitted over the ceiling frees exactly one descriptor."""
-    server = server_factory(max_connections=40, rate_per_sec=1e6, burst=1e6)
+    override = {} if ceiling is None else {"max_connections": ceiling}
+    server = server_factory(rate_per_sec=1e6, burst=1e6, **override)
+    ceiling = server.admission.policy.max_connections
+    assert ceiling == (DEFAULT_CEILING if not override else override["max_connections"])
     connections = server.server.server_state.connections
     peak = {"n": 0, "run": True}
 
@@ -2723,11 +2828,12 @@ def test_accept_burst_at_the_ceiling_stays_bounded(server_factory, record):
     held: list[socket.socket] = []
     lock = threading.Lock()
     try:
-        for _ in range(40):
+        for _ in range(ceiling):
             sock = connect(server.port)
             held.append(sock)
             sock.sendall(f"GET /x HTTP/1.1\r\nhost: {server.bound}\r\n\r\n".encode("ascii"))
             assert read_reply(sock).status == 404
+        assert len(connections) == ceiling
         server.app.loop.call_soon_threadsafe(sample)
         go, outcomes = threading.Event(), []
 
@@ -2756,8 +2862,10 @@ def test_accept_burst_at_the_ceiling_stays_bounded(server_factory, record):
         record("outcomes", {str(k): outcomes.count(k) for k in set(outcomes)})
         record("peak_connections", peak["n"])
         record("settled_connections", settled)
-        assert settled <= 40
-        assert peak["n"] <= 40 + 2 * 32  # one or two accept batches of `backlog` in flight
+        record("ceiling", ceiling)
+        assert len(outcomes) == 160
+        assert settled <= ceiling
+        assert peak["n"] <= ceiling + 2 * 32  # one or two accept batches of `backlog` in flight
     finally:
         peak["run"] = False
         for sock in held:
@@ -3083,14 +3191,14 @@ def test_every_refusal_and_drop_is_counted_once_in_its_drop_class(server_factory
             sock.close()
     wait_for(lambda: server.slots.in_use == 0, what="slots back to 0")
     snapshot = server.app.drops.snapshot()
-    assert snapshot["drops"] == {
+    assert snapshot["totals"] == {
         "malformed": 2,
         "rate": 1,
         "admission": 1,
         "deadline": 1,
         "internal": 0,
     }
-    assert snapshot["saturated"] is False and snapshot["report_lost"] is False
+    assert snapshot["saturated"] is False and snapshot["report_loss"] is False
 
 
 # --------------------------------------------------------------- canonical wire format ----
@@ -3388,14 +3496,14 @@ def test_drop_counter_saturates_at_two_to_the_64_minus_one_and_stays_flagged():
     drops = wire.ProofDrops(bytes(16), counts={"malformed": top - 1})
     assert wire.DROP_KINDS == ("malformed", "rate", "admission", "deadline", "internal")
     drops.record("malformed")
-    assert drops.snapshot()["drops"]["malformed"] == top and drops.saturated is False
+    assert drops.snapshot()["totals"]["malformed"] == top and drops.saturated is False
     drops.record("malformed")  # the second drop is the first one lost
-    assert drops.snapshot()["drops"]["malformed"] == top and drops.saturated is True
-    drops.record("rate")
+    assert drops.snapshot()["totals"]["malformed"] == top and drops.saturated is True
+    drops("rate")  # the storage sink's call spelling is the same operation
     drops.record("no such kind")
     snapshot = drops.snapshot()
     assert snapshot["saturated"] is True  # sticky, although the later drops were counted
-    assert snapshot["drops"] == {
+    assert snapshot["totals"] == {
         "malformed": top,
         "rate": 1,
         "admission": 0,
@@ -3412,27 +3520,44 @@ def test_drop_counter_saturates_at_two_to_the_64_minus_one_and_stays_flagged():
             wire.ProofDrops(bytes(16), counts=bad)
     with pytest.raises(wire.ProofError):
         wire.ProofDrops(bytes(15))
+    for generation in (0, -1, True, "1", 2**64):  # zero would read as stale to the doctor
+        with pytest.raises(wire.ProofError):
+            wire.ProofDrops(bytes(16), generation=generation)
+
+
+PROOF_HEALTH_FIELDS = {
+    "v",
+    "generation",
+    "instance_id",
+    "ts",
+    "totals",
+    "saturated",
+    "report_loss",
+    "active_connections",
+}
 
 
 def test_drop_snapshot_is_published_atomically_and_a_lost_report_is_latched(tmp_path):
     instance = secrets.token_bytes(16)
-    drops = wire.ProofDrops(instance, clock=lambda: 1_700_000_000.9)
+    drops = wire.ProofDrops(instance, generation=7, clock=lambda: 1_700_000_000.9)
     drops.record("deadline")
     health = tmp_path / "health"
     assert drops.publish(health) is False  # the directory is the owner's to create
-    assert drops.report_lost is True and not health.exists()
+    assert drops.report_loss is True and not health.exists()
     health.mkdir()
-    assert drops.publish(health) is True
+    assert drops.publish(health, active_connections=3) is True
     assert [path.name for path in health.iterdir()] == ["proof.json"]
     published = json.loads((health / "proof.json").read_bytes())
+    assert set(published) == PROOF_HEALTH_FIELDS
     assert (
         published
-        == drops.snapshot()
+        == drops.snapshot(3)
         == {
             "v": 1,
+            "generation": 7,
             "instance_id": instance.hex(),
-            "written_at": 1_700_000_000,
-            "drops": {
+            "ts": 1_700_000_000.9,
+            "totals": {
                 "malformed": 0,
                 "rate": 0,
                 "admission": 0,
@@ -3440,13 +3565,80 @@ def test_drop_snapshot_is_published_atomically_and_a_lost_report_is_latched(tmp_
                 "internal": 0,
             },
             "saturated": False,
-            "report_lost": True,
+            "report_loss": True,
+            "active_connections": 3,
         }
     )
+    assert type(published["generation"]) is int and type(published["ts"]) is float
     drops.record("rate")
     assert drops.publish(health) is True  # replaces the previous snapshot
-    assert json.loads((health / "proof.json").read_bytes())["drops"]["rate"] == 1
+    replaced = json.loads((health / "proof.json").read_bytes())
+    assert replaced["totals"]["rate"] == 1 and replaced["active_connections"] is None
     assert [path.name for path in health.iterdir()] == ["proof.json"]
+
+
+def test_active_connections_is_an_integer_a_callable_or_unknown():
+    calls: list[int] = []
+
+    def live() -> int:
+        calls.append(1)
+        return 5
+
+    drops = wire.ProofDrops(bytes(16), active_connections=live)
+    assert drops.snapshot()["active_connections"] == 5 and calls == [1]
+    assert drops.snapshot(9)["active_connections"] == 9  # the per-publish value wins
+    assert drops.snapshot(lambda: 0)["active_connections"] == 0
+    for unknown in (-1, True, 1.5, "3", lambda: -2, lambda: None, lambda: 1 / 0):
+        assert drops.snapshot(unknown)["active_connections"] is None
+    assert wire.ProofDrops(bytes(16)).snapshot()["active_connections"] is None
+
+
+def test_the_real_publisher_is_read_by_the_real_doctor_classifier(tmp_path):
+    """One document, written here and classified by ``_diagnostics.proof`` unchanged: zero,
+    pressure, the ceiling, saturation, a lost report, stale age, a restart and an unknown
+    connection count each read as the state they are."""
+    from agent_bus_mcp import _diagnostics as diag
+
+    now = [1_700_000_000.0]
+    health = tmp_path / "health"
+    health.mkdir()
+
+    def verdict(drops: Any, **publish: Any) -> tuple[str, str]:
+        assert drops.publish(health, **publish) is True
+        return diag.proof(json.loads((health / "proof.json").read_bytes()), now[0])
+
+    def fresh(**options: Any) -> Any:
+        return wire.ProofDrops(secrets.token_bytes(16), clock=lambda: now[0], **options)
+
+    drops = fresh()
+    assert verdict(drops, active_connections=0) == ("pass", "proof_current")
+    assert verdict(drops) == ("unknown", "connections_unknown")  # never healthy by default
+    assert verdict(drops, active_connections=256) == ("warn", "proof_pressure")
+    assert verdict(drops, active_connections=257) == ("fail", "proof_health")
+    drops("rate")
+    assert verdict(drops, active_connections=1) == ("warn", "proof_pressure")
+    assert verdict(drops) == ("warn", "proof_pressure")
+
+    saturated = fresh(counts={"malformed": wire.COUNTER_MAX}, active_connections=lambda: 2)
+    saturated.record("malformed")
+    assert verdict(saturated) == ("fail", "proof_health")
+
+    lost = fresh(active_connections=0)
+    assert lost.publish(tmp_path / "absent") is False  # the write failure is latched
+    assert verdict(lost) == ("fail", "proof_health")
+
+    stale = fresh(active_connections=0)
+    assert verdict(stale) == ("pass", "proof_current")
+    now[0] += 121
+    assert diag.proof(json.loads((health / "proof.json").read_bytes()), now[0]) == (
+        "unknown",
+        "proof_stale",
+    )
+    restarted = fresh(generation=2, active_connections=0)  # a new process, a new instance
+    assert verdict(restarted) == ("pass", "proof_current")
+    document = json.loads((health / "proof.json").read_bytes())
+    assert document["generation"] == 2 and document["instance_id"] != stale.instance_id.hex()
+    assert set(document) == PROOF_HEALTH_FIELDS
 
 
 # ------------------------------------------------------------ listener literal and bind ----
@@ -3631,7 +3823,7 @@ def test_hit_and_every_miss_run_the_same_four_stages_and_two_hmacs(monkeypatch, 
     rows = _assert_equal_work(responder, state)
     record("status_len_fields_gen_key_hmac", rows)
     assert rows["hit"][1] <= wire.MAX_RESPONSE_BYTES
-    assert state.drops.snapshot()["drops"] == dict.fromkeys(wire.DROP_KINDS, 0)
+    assert state.drops.snapshot()["totals"] == dict.fromkeys(wire.DROP_KINDS, 0)
 
 
 def test_early_return_control_breaks_the_equal_work_assertion(monkeypatch):
@@ -3697,7 +3889,7 @@ def test_invalid_generation_is_400_before_any_lookup_or_derivation(monkeypatch, 
     responder, state = _responder(monkeypatch)
     assert responder.respond(_request_json(bik_gen=literal)) == (400, b"{}")
     assert state.stages == Counter() and state.hmacs == []
-    assert state.drops.snapshot()["drops"]["malformed"] == 1
+    assert state.drops.snapshot()["totals"]["malformed"] == 1
 
 
 @pytest.mark.parametrize("literal", ["0", "2147483647"])
@@ -3721,7 +3913,7 @@ def test_invalid_backing_state_fails_the_whole_responder_closed_with_503(monkeyp
     for label, overrides in cases.items():
         responder, state = _responder(monkeypatch, **overrides)
         assert responder.respond(_request_json(bik_gen="7")) == (503, b"{}"), label
-        assert state.drops.snapshot()["drops"]["internal"] == 1, label
+        assert state.drops.snapshot()["totals"]["internal"] == 1, label
     for bad in (
         {"bound": "localhost:1"},
         {"bus_epoch": b"short"},
@@ -3745,7 +3937,7 @@ def test_real_server_answers_malformed_body_400_and_keeps_the_stage_count(server
         assert server.app.stages == {"generation_lookup": 1, "key_lookup": 1}
         response = wire.parse_response(reply.body)
         assert response.bound == server.bound and response.bus_epoch.hex() == server.app.bus_epoch
-    assert server.app.drops.snapshot()["drops"]["malformed"] == 1
+    assert server.app.drops.snapshot()["totals"]["malformed"] == 1
 
 
 # ------------------------------------------------- outer application and lifespan wrapper ----
@@ -3844,10 +4036,22 @@ def test_failed_or_raising_inner_shutdown_is_never_certified_and_skips_the_callb
     assert wrapper.certified is None and wrapper.certification_ok() is False and calls == []
 
 
-def test_without_a_callback_a_completed_inner_shutdown_is_certified():
+def test_without_a_callback_only_a_declared_fixture_is_certified():
     wrapper = lst.ManagedLifespan(LifespanApp([]))
     _drive_lifespan(wrapper, [])
-    assert wrapper.certification_ok() is True
+    assert wrapper.certified is False and wrapper.certification_ok() is False
+    for truthy in (1, "yes", object()):  # only the literal True opts out
+        loose = lst.ManagedLifespan(LifespanApp([]), allow_uncertified_fixture=truthy)
+        _drive_lifespan(loose, [])
+        assert loose.certification_ok() is False
+    fixture = lst.ManagedLifespan(LifespanApp([]), allow_uncertified_fixture=True)
+    _drive_lifespan(fixture, [])
+    assert fixture.certification_ok() is True
+    refused = lst.ManagedLifespan(  # the opt-out never overrides a callback that refuses
+        LifespanApp([]), lambda: False, allow_uncertified_fixture=True
+    )
+    _drive_lifespan(refused, [])
+    assert refused.certification_ok() is False
     never_ran = lst.ManagedLifespan(LifespanApp([]))
     assert never_ran.certification_ok() is False
 
@@ -3900,13 +4104,14 @@ def test_managed_server_requires_lifespan_and_the_signal_seam(tmp_path):
 @pytest.mark.parametrize(
     "callback,expected",
     [
-        (None, 0),
+        (None, 1),
+        ("fixture", 0),
         (lambda: True, 0),
         (lambda: False, 1),
         (lambda: None, 1),
         (_raising, 1),
     ],
-    ids=["no-callback", "certified", "refused", "none", "raises"],
+    ids=["no-callback", "declared-fixture", "certified", "refused", "none", "raises"],
 )
 def test_run_managed_server_returns_zero_only_for_a_certified_stop(
     server_factory, callback, expected
@@ -3919,7 +4124,11 @@ def test_run_managed_server_returns_zero_only_for_a_certified_stop(
         calls.append(len(server.app.asgi_calls))
         return callback()
 
-    server = server_factory(on_lifespan_shutdown=None if callback is None else on_shutdown)
+    if callback in (None, "fixture"):
+        server = server_factory(allow_uncertified_fixture=callback == "fixture")
+        callback = None
+    else:
+        server = server_factory(on_lifespan_shutdown=on_shutdown)
     assert (
         exchange(server.port, proof_request(server.bound, extra=("connection: close",)))[0] == 200
     )
@@ -3942,12 +4151,35 @@ def test_a_server_that_never_started_is_exit_one(tmp_path):
     sock = lst.open_listener("127.0.0.1", 0)
     outcome: list[int] = []
     thread = threading.Thread(
-        target=lambda: outcome.append(lst.serve_managed(no_lifespan, admission, sock))
+        target=lambda: outcome.append(
+            lst.serve_managed(no_lifespan, admission, sock, allow_uncertified_fixture=True)
+        )
     )
     thread.start()
     thread.join(20)
     assert outcome == [1]
     assert sock.fileno() == -1  # serve_managed closes the socket it was given
+
+
+@pytest.mark.parametrize("opt_out", [None, False, 1, "true"], ids=repr)
+def test_managed_serving_without_a_certification_callback_is_exit_one(opt_out):
+    """Managed mode needs the callback. Without it nothing is served: the application is
+    never called, the socket is closed and the status is 1. Only the literal ``True``
+    opts a fixture out."""
+    admission = adm.Admission(adm.AdmissionPolicy(expected_host=b"127.0.0.1:1"))
+    seen: list[str] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        seen.append(scope["type"])
+
+    sock = lst.open_listener("127.0.0.1", 0)
+    options = {} if opt_out is None else {"allow_uncertified_fixture": opt_out}
+    assert lst.serve_managed(app, admission, sock, **options) == 1
+    assert seen == [] and sock.fileno() == -1
+    for function in (lst.build_managed_server, lst.serve_managed):
+        parameters = inspect.signature(function).parameters
+        assert parameters["on_lifespan_shutdown"].default is None
+        assert parameters["allow_uncertified_fixture"].default is False
 
 
 # --------------------------------------------------------------- clean stop by signal ----
@@ -3962,6 +4194,21 @@ from agent_bus_mcp import _listener as lst
 
 out, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
 certificate = out / "clean_shutdown.json"
+store = None
+if len(sys.argv) > 5:  # a real managed store: the health gate is opened before serving
+    from agent_bus_mcp import _bootstrap, auth_server
+    from agent_bus_mcp import _write_admission as storage
+
+    state = _bootstrap.Spec(pathlib.Path(sys.argv[4]), audit_checkpoint_dir=pathlib.Path(sys.argv[5]))
+    policy = storage.WriteAdmission(checkpoint_dir=state.audit_checkpoint_dir)
+    with storage._managed_context(policy):
+        store = auth_server.AuthenticatedBusInstance(
+            db_path=state.root / "bus.db",
+            log_dir=state.root / "audit",
+            mode="enforce",
+            allow_missing_keys=True,
+        )
+    assert not policy.stopped.is_set(), policy.errors
 if sys.platform != "win32":  # as started from an interactive shell
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -3991,6 +4238,8 @@ def certify():
         raise RuntimeError("store is latched")
     if mode not in ("certified", "early"):
         return False
+    if store is not None and policy.shutdown() is not True:
+        return False
     certificate.write_text("{}")
     return True
 
@@ -4013,6 +4262,8 @@ if mode == "close_only":
             server.run(sockets=[sock])
     finally:
         certificate.write_text("{}")
+        if store is not None:
+            store.close()  # the close step that used to follow the run call
     (out / "returned").write_text("control")
     sys.exit(0)
 status = lst.serve_managed(bus, admission, sock, on_lifespan_shutdown=certify)
@@ -4022,8 +4273,9 @@ sys.exit(status)
 STOP_SIGNALS = ["CTRL_BREAK_EVENT"] if sys.platform == "win32" else ["SIGTERM", "SIGINT"]
 
 
-def _signal_stop(tmp_path: Path, mode: str, signal_name: str) -> dict[str, Any]:
-    """Start the child, wait until its lifespan has started, send one signal, collect."""
+def _signal_stop(tmp_path: Path, mode: str, signal_name: str, store: Any = None) -> dict[str, Any]:
+    """Start the child, wait until its lifespan has started, send one signal, collect.
+    ``store`` is a bootstrap ``Spec`` whose real managed store the child opens first."""
     out = tmp_path / f"{mode}-{signal_name}"
     raised = "SIGBREAK" if signal_name == "CTRL_BREAK_EVENT" else signal_name
     out.mkdir()
@@ -4043,8 +4295,9 @@ def _signal_stop(tmp_path: Path, mode: str, signal_name: str) -> dict[str, Any]:
         if sys.platform == "win32"
         else {"start_new_session": True}
     )
+    extra = [] if store is None else [str(store.root), str(store.audit_checkpoint_dir)]
     process = subprocess.Popen(
-        [interpreter, "-B", str(child), str(out), mode, raised],
+        [interpreter, "-B", str(child), str(out), mode, raised, *extra],
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -4161,3 +4414,48 @@ def test_control_close_only_path_with_uvicorns_reraise_does_not_stop_cleanly(
         expected = 3 if sys.platform == "win32" else -signal.SIGTERM
         assert result["returncode"] == expected
         assert result["markers"] == ["inner_shutdown"]  # certificate absent
+
+
+@pytest.mark.parametrize("signal_name", STOP_SIGNALS)
+def test_close_only_stop_leaves_no_certificate_and_the_restart_is_storage_blocked(
+    tmp_path, spec, record, signal_name
+):
+    """The same close-only control against a real managed store, then a restart of that
+    store. A certified stop leaves ``clean_shutdown.json`` and the next start accepts writes.
+    The close-only shape exits nonzero; where the signal kills the process before its close
+    step, no certificate exists and every mutating call on the next start, and the one after
+    it, is ``storage_blocked``."""
+    from _v030_fixtures import BLOCKED, call, initialized, serve
+
+    initialized(spec)
+    clean, active = spec.root / "health/clean_shutdown.json", spec.root / "health/active.json"
+
+    certified = _signal_stop(tmp_path, "certified", signal_name, store=spec)
+    assert certified["returncode"] == 0, certified  # the real bus logs; streams not compared
+    assert clean.exists() and certified["returned"] == "1"
+    with serve(spec) as bus:  # positive control: the certified store restarts writable
+        assert not bus.write_admission.stopped.is_set()
+        assert call(bus)["ok"]
+
+    result = _signal_stop(tmp_path, "close_only", signal_name, store=spec)
+    record(
+        "receipt",
+        {**result, "stdout": len(result["stdout"]), "stderr": len(result["stderr"])},
+    )
+    assert result["returncode"] != 0 and result["returned"] is None
+    assert "callback" not in result["markers"]
+    if signal_name == "SIGINT":
+        # KeyboardInterrupt reaches the close step: a certificate is written although the
+        # caller saw the process die by signal. This is the hazard the callback removes.
+        assert result["returncode"] == -signal.SIGINT and clean.exists()
+        return
+    assert active.exists() and not clean.exists()  # opened, never certified
+    for attempt in range(2):  # blocked on restart, and it stays blocked
+        with serve(spec) as bus:
+            assert bus.write_admission.stopped.is_set()
+            stage, fault, _ = bus.write_admission.errors[0]
+            # first the certificate is missing; after that the blocked marker refuses
+            assert (stage, fault) == ("startup", "ManagedError" if attempt else "FileNotFoundError")
+            assert call(bus) == BLOCKED
+            assert call(bus, "ping") == BLOCKED
+        assert (spec.root / "health/blocked.json").exists() and not clean.exists()

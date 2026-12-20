@@ -13,6 +13,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import quality
 import receipts
 from check_contract import canonical, digest, read, require
 
@@ -41,8 +42,12 @@ PLATFORM = (
     "agent-bus-exit-wake not installed",
     "::1 is not available",
     "127.0.0.1 is not available",
+    "workflows are checked from the source tree",
 )
 __all__ = ["pytest_collection_finish", "pytest_runtest_logreport"]
+DELTA = "tests/contracts/v030-delta.json"
+# Every cell runs with one recorded hash seed, so a receipt names the seed that produced it.
+SEED = "0"
 
 
 def git(*args):
@@ -66,11 +71,14 @@ def qualify(profile, custody, expected, observed):
 
 
 def sign(writer, key):
+    """A signer for writer.finish; it signs the digest that covers run.end, not the body alone."""
     if key is None:
         return None
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key)).sign(writer._hasher.digest()).hex()
+    require(not writer._closed, "receipt already closed")
+    private = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key))
+    return lambda covered: private.sign(covered).hex()
 
 
 def utc():
@@ -259,11 +267,14 @@ def run_cell(args, mode, files, writer):
     nodes = work / "nodes.json"
     events = work / "events.txt"
     env.update(TEST_MODE=mode, NODE_FILE=str(nodes), EVENT_FILE=str(events), MATRIX_PROFILE=args.profile)
+    env["PYTHONHASHSEED"] = SEED
     if args.profile == "protected":
         env.update(
             CONTRACT_RAW=str(args.out / "raw"),
             CONTRACT_BUNDLE=str(args.custody / "P6"),
             P6_REVIEW_ROOTS=os.environ["P6_REVIEW_ROOTS"],
+            SCAN_RECEIPT=str(args.custody / "denylist-scan.json"),
+            SCAN_BINDING=str(args.custody / "binding.json"),
         )
     result = subprocess.run([exe, "-s", "tools/run_matrix.py", "--worker", *select(args.only)], cwd=base, env=env)
     ingest(writer, nodes, events)
@@ -291,15 +302,13 @@ def protected(args, head):
         head,
         git("rev-parse", "HEAD^{tree}"),
         digest(args.wheel),
-        digest(policy / "vulture-ledger.json"),
+        quality.compute_policy_sha256(policy),
     )
     qualify(args.profile, args.custody, expected, proof)
-    quality = [sys.executable, "tools/quality.py", "--rev", "HEAD", "--mode", "protected", "--policy", policy]
-    subprocess.run(quality, check=True)
+    gate = [sys.executable, "tools/quality.py", "--rev", "HEAD", "--mode", "protected", "--policy", policy]
+    subprocess.run(gate, check=True)
     runner = [sys.executable, "tools/check_contract.py", "--sealed" if os.name == "nt" else "--paired"]
-    runner.extend(
-        ["--bundle", args.custody / "P6", "--wheel", args.wheel, "--delta", ROOT / "tests/contracts/v030-delta.json"]
-    )
+    runner.extend(["--bundle", args.custody / "P6", "--wheel", args.wheel, "--delta", ROOT / DELTA])
     subprocess.run([*runner, "--out", args.out / "raw"], check=True)
 
 
@@ -317,7 +326,7 @@ def execute(args):
     key = os.environ.pop("RECEIPT_SIGNING_KEY", None) if args.profile == "protected" else None
     files = tuple(git("ls-files", "-z").split("\0")[:-1])
     head = git("rev-parse", "HEAD")
-    code = receipts.source_hash(ROOT, files)[1]
+    file_map, code = receipts.source_hash(ROOT, files)
     modes = {
         "both": ["source", "installed", "sdist"],
         "installed": ["installed", "sdist"],
@@ -350,6 +359,14 @@ def execute(args):
             ).hexdigest(),
             phase,
             args.profile,
+            header=dict(
+                ref=head,
+                seed=SEED,
+                contract_sha256=digest(ROOT / DELTA),
+                lock_sha256=digest(args.lock),
+                file_map=file_map,
+                origins={"agent_bus_mcp": mode},
+            ),
         )
         status = 1
         try:
