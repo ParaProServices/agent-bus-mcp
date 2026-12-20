@@ -536,28 +536,39 @@ class _AdmissionMixin:
         self._adm_abort()
 
     def _adm_evict_one(self) -> bool:
-        """At the connection ceiling, free a descriptor for the newcomer.
+        """At the connection ceiling, free enough descriptors to admit the newcomer.
 
         First abort every connection that Uvicorn is closing but that has not been lost
         (its peer is not reading); one already aborted frees nothing more and is not
-        counted. Otherwise abort the oldest connection the application has not vouched for
-        that holds no slot: idle, inside an ordinary request, or in a kept-alive head."""
-        admission, freed = self._admission, False
+        counted. Aborting a closing refusal only admits the newcomer if the remaining
+        non-aborted connections are at or below ``max_connections``. Otherwise abort the
+        oldest connections the application has not vouched for that hold no slot: idle,
+        inside an ordinary request, or in a kept-alive head."""
+        admission = self._admission
+        limit = admission.policy.max_connections
         for other in list(self.connections):  # type: ignore[attr-defined]
             transport = other.transport
             closing = transport is not None and transport.is_closing()
             if closing and other is not self and not other._adm_aborted:
                 other._adm_abort()
                 admission.counts["aborted_stuck_close"] += 1
-                freed = True
-        if freed:
+        active = sum(
+            1 for other in self.connections if not other._adm_aborted  # type: ignore[attr-defined]
+        )
+        if active <= limit:
             return True
-        for other in admission.unauthenticated:
+        for other in list(admission.unauthenticated):
             state = other._adm_state
             unslotted_head = state is _HEAD and not other._adm_slot
-            if other is not self and (state in (_IDLE, _PASS) or unslotted_head):
+            if (
+                other is not self
+                and not other._adm_aborted
+                and (state in (_IDLE, _PASS) or unslotted_head)
+            ):
                 other._adm_drop("evicted_at_ceiling")
-                return True
+                active -= 1
+                if active <= limit:
+                    return True
         return False
 
     # ---------------------------------------------------------------------- parsing ----

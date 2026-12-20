@@ -1998,6 +1998,29 @@ def test_total_connection_ceiling_refuses_at_accept(server_factory, record):
             sock.close()
 
 
+def test_lingering_ceiling_refusal_cannot_admit_next_newcomer(server_factory):
+    """A closing/lingering refused connection must not let the next newcomer bypass max_connections."""
+    server = server_factory(max_connections=8, rate_per_sec=1e6, burst=1e6)
+    idle: list[socket.socket] = []
+    try:
+        for _ in range(8):
+            sock = connect(server.port)
+            idle.append(sock)
+            sock.sendall(mcp_request(server.bound, "tools/list", {}))
+            assert read_reply(sock).status == 200
+        assert not server.admission.unauthenticated
+        wait_for(lambda: server.slots.in_use == 0, what="no slot held by idle sockets")
+        # Open a burst of rapid refused connections back-to-back while prior refusals are closing.
+        before = dispatch_counts(server)
+        for _ in range(25):
+            status, raw, how = exchange(server.port, proof_request(server.bound))
+            assert status == 429 and reason_of(raw) == "connection_ceiling" and how == "eof"
+        assert dispatch_counts(server) == before and before["asgi_calls"] == 8
+    finally:
+        for sock in idle:
+            sock.close()
+
+
 def test_default_256_connection_ceiling_lifecycle(server_factory, record):
     """The whole life of the default ceiling, with no ``max_connections`` override: fill to
     256 authenticated kept-alive connections, the 257th is refused at accept and reaches no

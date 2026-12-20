@@ -8,6 +8,7 @@ import secrets
 import shutil
 import stat
 import sys
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import PureWindowsPath
@@ -257,7 +258,20 @@ def move(src, dst, *, overwrite=False):
         if host and os.name == "nt":
             win.replace_host(src, dst)
         elif os.name == "nt":
-            os.replace(src, dst)
+            # Windows readers open handles without FILE_SHARE_DELETE, so os.replace can
+            # hit a brief sharing violation (WinError 5/32) during concurrent reads.
+            for attempt in range(10):
+                try:
+                    os.replace(src, dst)
+                    break
+                except PermissionError as exc:
+                    if (
+                        not overwrite
+                        or getattr(exc, "winerror", None) not in (5, 32)
+                        or attempt == 9
+                    ):
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
         else:
             os.replace(src.name, dst.name, src_dir_fd=a, dst_dir_fd=b)
             os.fsync(b)

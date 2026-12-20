@@ -393,11 +393,12 @@ def test_health_refresh_and_alarm_loss(spec, monkeypatch, capsys):
         policy.proof_drops.record("rate")
         policy.proof_drops("internal")
         policy.admission.by_peer.clear()
+        base = private.read(path)["generation"]
         end = time.monotonic() + 3
         while time.monotonic() < end:
             time.sleep(0.02)
             data = private.read(path)
-            if data["generation"] >= start["generation"] + 2:
+            if data["generation"] >= base + 2:
                 break
         assert (
             data["active_connections"] == 0
