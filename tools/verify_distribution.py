@@ -305,7 +305,7 @@ def verify_archives_privacy(repo: Path, archives: tuple[Path, ...]) -> list[str]
         for logical, raw in members:
             mapped = _canonical_member_path(arc.name, logical)
             rep = pg.ScanReport(mode="payload", rule_ids=[r.id for r in rules])
-            digest = _sha256_hex(raw)
+            digest = _sha256_hex(raw.replace(b"\r\n", b"\n"))
             pg._scan_text(logical, "path", mapped, digest, rules, allowlist, rep)
             pg._scan_text(raw.decode("utf-8", errors="strict"), "archive", mapped, digest, rules, allowlist, rep)
             for rule_id, count in sorted(rep.finding_counts.items()):

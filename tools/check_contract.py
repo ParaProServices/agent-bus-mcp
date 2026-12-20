@@ -10,6 +10,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import venv
 from pathlib import Path
 
@@ -340,14 +341,16 @@ def execute(args):
     reference = _collect(bundle, bundle / OLD, out, "reference")
     _reference(out, read(bundle / "oracle_v022.json")["observed"] if args.sealed else None)
     candidate = _collect(bundle, wheel, out, "candidate")
-    db = out / "legacy" / "bus.db"
-    candidate(
-        "-c",
-        "from pathlib import Path; from agent_bus_mcp._private_io import private; import sys; private(Path(sys.argv[1]))",
-        db.parent,
-    )
-    reference("-c", OLD_DB, db, out / "schema-before.json")
-    candidate("-c", UPGRADE, db, out / "schema-after.json")
+    parent = os.environ.get("LOCALAPPDATA") if os.name == "nt" else None
+    with tempfile.TemporaryDirectory(dir=parent) as scratch:
+        db = Path(scratch) / "legacy" / "bus.db"
+        candidate(
+            "-c",
+            "from pathlib import Path; from agent_bus_mcp._private_io import private; import sys; private(Path(sys.argv[1]))",
+            db.parent,
+        )
+        reference("-c", OLD_DB, db, out / "schema-before.json")
+        candidate("-c", UPGRADE, db, out / "schema-after.json")
     require(
         verify_bundle(bundle, delta) == files and digest(wheel) == binding["wheel"], "input drift"
     )
