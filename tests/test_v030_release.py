@@ -349,6 +349,7 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     assert 'doc["artifacts"]' in text
 
     # Full verify() integration control: reads wheel digest from doc["artifacts"] and preserves unconsumed ledger on gate mismatch.
+    monkeypatch.setenv("RECEIPT_PUBLIC_KEY", key.public_key().public_bytes_raw().hex())
     real_source, real_tree = "a" * 40, "b" * 40
     monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: real_tree + "\n")
     dist_dir = tmp_path / "dist"
@@ -384,20 +385,22 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     (real_gate / "identity.json").write_bytes(release.canonical(real_id))
     keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
     roots = {f"r{i}": k.public_key().public_bytes_raw().hex() for i, k in enumerate(keys)}
-    body = dict(
-        v=1,
+    _, base_body = ledger_body()
+    ident = dict(
         source=real_source,
         manifest=release.digest(man_path),
         workflow="f" * 40,
         run_id="1",
-        attempt=1,
         artifact_id="2",
         draft_id="3",
-        previous="qualified",
-        phase="prepare",
-        evidence={"protected-gate": release.digest(real_gate / "protected.jsonl")},
-        consumed=False,
     )
+    body = {
+        **base_body,
+        "identity": ident,
+        "previous": "qualified",
+        "phase": "prepare",
+        "evidence": {**base_body["evidence"], "protected-gate": release.digest(real_gate / "protected.jsonl")},
+    }
     approvals = {f"r{i}": k.sign(release.canonical(body)).hex() for i, k in enumerate(keys)}
     ledger_path = tmp_path / "ledger.json"
     ledger_path.write_bytes(release.canonical(dict(body=body, approvals=approvals)))
@@ -415,7 +418,10 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(release, "provenance", lambda *a: None)
     # Wrong wheel in gate must fail BEFORE consuming the single-spend ledger.
     wrong_gate = gate_folder(tmp_path / "wrong_gate", key, real_source, real_tree)
-    bad_body = {**body, "evidence": {"protected-gate": release.digest(wrong_gate / "protected.jsonl")}}
+    bad_body = {
+        **body,
+        "evidence": {**base_body["evidence"], "protected-gate": release.digest(wrong_gate / "protected.jsonl")},
+    }
     bad_approvals = {f"r{i}": k.sign(release.canonical(bad_body)).hex() for i, k in enumerate(keys)}
     bad_ledger = tmp_path / "bad_ledger.json"
     bad_ledger.write_bytes(release.canonical(dict(body=bad_body, approvals=bad_approvals)))
