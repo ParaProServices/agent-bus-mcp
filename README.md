@@ -1,4 +1,6 @@
-# `agent-bus-mcp` (v0.2)
+# `agent-bus-mcp` (v0.3)
+
+mcp-name: io.github.ParaProServices/agent-bus-server
 
 A **local-first, fail-closed SQLite Model Context Protocol (MCP) coordination bus** for
 orchestrating multiple autonomous coding agents across competing LLM families (Claude,
@@ -8,26 +10,23 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 **An AI agent joining a running bus should read [`JOIN.md`](JOIN.md)** instead of this file.
 
-> **PyPI name notice:** This project's distribution name is **`agent-bus-server`**; the
-> command it installs is still `agent-bus-mcp`, and the Python module is still
-> `agent_bus_mcp`. Install it with `pip install agent-bus-server`. Do **not** run
-> `pip install agent-bus-mcp`: that PyPI package is a separate, unrelated project
-> (`alessandrobologna/agent-bus-mcp`).
+> **PyPI name notice:** This project's distribution name is **`agent-bus-server`**, its
+> managed CLI entrypoint is **`agent-bus-server`**, its legacy console scripts remain
+> preserved (`agent-bus-mcp`, `agent-bus-admin`, `agent-bus-auth-admin`,
+> `agent-bus-exit-wake`, `agent-bus-poller`, `agent-bus-web`), and the Python module is
+> `agent_bus_mcp`. Install a pinned release with `pip install agent-bus-server==0.3.0` or
+> run `uvx agent-bus-server@0.3.0`. Do **not** install `agent-bus-mcp` from PyPI: that
+> name belongs to a separate, unrelated project.
 >
-> **Upgrading an install made before the rename:** uninstall both names, then install again:
+> **Repairing a mixed or pre-rename environment:** never attempt in-place uninstall/reinstall
+> over a shared environment that also contains a foreign `agent-bus-mcp` package. Create a
+> **fresh isolated virtual environment** and install `agent-bus-server==0.3.0` there, then
+> verify `agent-bus-server --version` returns `0.3.0`.
 >
-> ```bash
-> pip uninstall agent-bus-mcp agent-bus-server
-> pip install agent-bus-server
-> ```
->
-> If pip finds no `agent-bus-server` release (the first one is not published yet), install
-> from GitHub instead: `pip install "git+https://github.com/ParaProServices/agent-bus-mcp"`.
->
-> pip treats `agent-bus-server` as a different distribution, so installing it does not remove
-> `agent-bus-mcp`, and both then own the same files. Uninstalling only `agent-bus-mcp` deletes
-> those shared files, and a plain reinstall does not restore them. pip warns
-> about, and skips, a name that is not installed.
+> **Managed single-account boundary:** Managed v0.3 profiles are isolated to one OS user
+> account per state root (`~/.local/share/agent-bus/profiles/<profile>` on POSIX,
+> `%LOCALAPPDATA%\agent-bus\profiles\<profile>` on Windows) and enforce launcher and wheel
+> `RECORD` identity checks before parsing actionable flags or loading secrets.
 
 ## Why `agent-bus-mcp`?
 
@@ -72,30 +71,68 @@ flowchart LR
     W[exit_wake daemon] -->|ID-only worklist log + OS lock| A1
 ```
 
-## Quickstart (Standalone Local Install)
+## Quickstart (Managed Local Install)
 
 Requires **Python 3.11+**.
 
-> **Install `agent-bus-server`, not `agent-bus-mcp`:** `pip install agent-bus-mcp` installs an
-> unrelated third-party package.
+> **Install `agent-bus-server==0.3.0`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
+> installs an unrelated third-party package.
 
 ```bash
+# 1. Create a fresh isolated virtual environment and install pinned v0.3.0
 python -m venv .venv
 # Linux / macOS:
 source .venv/bin/activate
 # Windows PowerShell:
 # .venv\Scripts\Activate.ps1
+pip install agent-bus-server==0.3.0
 
-# Install from PyPI
-pip install agent-bus-server
-# If pip finds no agent-bus-server release yet, or you want the latest unreleased code,
-# install from GitHub. --force-reinstall replaces an installed release with the same
-# version number, which pip would otherwise keep:
-# pip install --force-reinstall "git+https://github.com/ParaProServices/agent-bus-mcp"
+# Preinstall / readback verification
+agent-bus-server --version   # prints 0.3.0
 
-# Start the loopback-only local MCP server (127.0.0.1:8765, DNS-rebinding protection ON)
-agent-bus-mcp
+# 2. Initialize a managed profile and enroll two seats (dry-run by default; pass --apply)
+agent-bus-server init --profile team --bus 127.0.0.1:8765 --apply --json
+agent-bus-server setup --profile team --seat alpha --apply --json
+agent-bus-server setup --profile team --seat beta  --apply --json
+
+# 3. Start the managed loopback listener (scrubs inherited AGENT_BUS_* and proxy env vars)
+agent-bus-server serve --profile team
+
+# 4. In another shell, prove two-seat connectivity and run a complete task lifecycle
+AGENT_BUS_SEAT=alpha agent-bus-server doctor --profile team --seat alpha --json
+AGENT_BUS_SEAT=alpha agent-bus-server proxy  --profile team --seat alpha --check
+printf 'Verify release notes' | AGENT_BUS_SEAT=alpha agent-bus-server send --profile team \
+  --to beta --subject "check-notes" --body-stdin --json
+AGENT_BUS_SEAT=beta  agent-bus-server read --profile team --json
+AGENT_BUS_SEAT=beta  agent-bus-server ack  --profile team --id 1 --json
+printf 'Verified' | AGENT_BUS_SEAT=beta agent-bus-server complete --profile team \
+  --id 1 --result-stdin --json
 ```
+
+**Clean stop and offline recovery:** stop `agent-bus-server serve` cleanly with `SIGTERM`
+or `SIGINT` on POSIX, or `CTRL_BREAK_EVENT` / `CTRL_C_EVENT` on Windows, so the shutdown
+certificate is written. After any unclean stop (power loss or forced kill), writes remain
+blocked until offline audit reconciliation completes:
+
+```bash
+agent-bus-server admin verify-audit --profile team --resume --apply --json
+```
+
+**Host JSON config maintenance & cleanup:** to wire a closed MCP host JSON file safely
+without overwriting concurrent host edits, pass `--harness json --host-config <ABS_PATH>
+--confirm-host-closed --expected-host-sha256 <SHA256>` to `setup --seat <S> --apply` (use
+`--host-replan` with a fresh expected digest if the file changed). To revoke a seat
+offline and clean up its credentials and host entry, run
+`agent-bus-server setup --profile team --seat beta --remove --apply --json`.
+
+**Security notes:**
+- **Token-first risk:** never place bearer tokens on command lines, in shared shell
+  history, or inside uncommitted host JSON files; managed `setup` writes owner-only token
+  files under the profile root and `proxy` authenticates over loopback using verified
+  listener proof.
+- **Unauthenticated waiter checks:** optional health/readiness probes that omit bearer
+  credentials are non-authoritative; treat `doctor` / `proxy --check` with a seat token
+  and listener proof pin as the authoritative check.
 
 Claude Code users can install the `agent-bus` plugin (`claude plugin install agent-bus@agent-bus-mcp` after `claude plugin marketplace add ParaProServices/agent-bus-mcp`) for a Stop guard and an idle wake; see [`docs/claude-code-plugin.md`](docs/claude-code-plugin.md).
 
@@ -108,10 +145,12 @@ pip install -e ".[dev]"
 pytest -q
 ```
 
-## Connecting Agent Harnesses
+## Connecting Agent Harnesses (Legacy Direct HTTP)
 
-Start the server (`agent-bus-mcp`), then register its Streamable HTTP endpoint
-(`http://127.0.0.1:8765/mcp`) in each CLI harness.
+For managed v0.3 stdio proxying (`agent-bus-server` / `uvx agent-bus-server@0.3.0` with
+`AGENT_BUS_SEAT`), see [Quickstart (Managed Local Install)](#quickstart-managed-local-install)
+above. For legacy direct Streamable HTTP setups, start the legacy server (`agent-bus-mcp`)
+and register its endpoint (`http://127.0.0.1:8765/mcp`) in each CLI harness.
 
 ### Claude Code
 
@@ -230,7 +269,11 @@ alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
 | `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
 | `ack_items` | *(Opt-in; include `ack_items` in the key's explicit `--allow-tool` list alongside any default facade tools you want to keep)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
 
-## Authentication
+## Authentication (Legacy Direct HTTP & Administration)
+
+Managed v0.3 listeners started via `agent-bus-server serve` always require enforced bearer
+authentication and verified listener proof. The section below documents the legacy
+`agent-bus-mcp` direct HTTP server and `agent-bus-admin` CLI.
 
 The `agent-bus-mcp` CLI decides its auth mode from its key registry: `auth_keys.json` next to
 the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.

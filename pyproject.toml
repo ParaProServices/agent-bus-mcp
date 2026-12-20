@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bus-server"
-version = "0.2.2"
+version = "0.3.0"
 description = "Fail-closed local SQLite MCP coordination bus for multi-LLM agent fleets"
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ authors = [{ name = "David O'Rourke" }]
 dependencies = [
     "mcp>=1.30.0,<2",
     "pydantic>=2.0.0",
-    "uvicorn>=0.30.0",
+    "uvicorn>=0.31.1,<0.59",
 ]
 
 [project.urls]
@@ -36,6 +36,7 @@ agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
 agent-bus-poller = "agent_bus_mcp.poller:main"
 agent-bus-web = "agent_bus_mcp.web_view:main"
+agent-bus-server = "agent_bus_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
