@@ -273,7 +273,7 @@ class IdOnlyBusClient:
             headers["Mcp-Session-Id"] = self._session_id
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
-        req = urllib.request.Request(  # noqa: S310 -- localhost validated in __init__
+        req = urllib.request.Request(  # localhost validated in __init__
             self.bus_url,
             data=json.dumps(payload).encode("utf-8"),
             headers=headers,
@@ -710,7 +710,7 @@ def poll_once(
             cursor = max(cursor, max(page_ids))
             if len(page_ids) < _PAGE_LIMIT:
                 break
-    except Exception as exc:  # noqa: BLE001 -- isolate directed error from broadcasts
+    except Exception as exc:  # isolate directed error from broadcasts
         errors.append((agent, exc))
     if directed_emit:
         pending_lines.append(format_worklist_line(agent, directed_emit, delivery="directed"))
@@ -767,7 +767,7 @@ def poll_once(
                         break
                 elif len(page_ids) < _PAGE_LIMIT or b_cursor == prev_b_cursor:
                     break
-        except Exception as exc:  # noqa: BLE001 -- isolate per-inbox broadcast error
+        except Exception as exc:  # isolate per-inbox broadcast error
             errors.append((b_inbox, exc))
 
         # Pages already returned are kept even if a stop arrived mid-paging (D6kLX):
@@ -1124,7 +1124,7 @@ def main(argv: list[str] | None = None) -> int:
                     written=written,
                 )
                 consecutive_failures = 0
-            except Exception as exc:  # noqa: BLE001 -- poll loop reports and retries
+            except Exception as exc:  # poll loop reports and retries
                 consecutive_failures += 1
                 err_name = type(exc).__name__
                 print(

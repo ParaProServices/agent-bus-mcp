@@ -264,7 +264,7 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
             headers["Authorization"] = f"Bearer {cfg.token}"
         if session:
             headers["Mcp-Session-Id"] = session
-        req = urllib.request.Request(  # noqa: S310 -- loopback http only, checked in load_config
+        req = urllib.request.Request(  # loopback http only, checked in load_config
             cfg.bus_url, data=json.dumps(payload).encode(), headers=headers, method="POST"
         )
         try:

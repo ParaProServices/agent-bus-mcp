@@ -70,7 +70,7 @@ def _serve(bus: _Bus):
         def log_message(self, *a) -> None:
             pass
 
-        def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+        def do_POST(self) -> None:  # http.server's name
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             bus.auth.append(self.headers.get("Authorization"))
             if "id" not in req:
@@ -208,7 +208,7 @@ def _raw_server(respond) -> http.server.ThreadingHTTPServer:
         def log_message(self, *a) -> None:
             pass
 
-        def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+        def do_POST(self) -> None:  # http.server's name
             self.req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             try:
                 respond(self)

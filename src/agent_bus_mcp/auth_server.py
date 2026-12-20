@@ -2976,7 +2976,7 @@ class AuthenticatedBusInstance:
             if anchor is not None:
                 try:
                     anchor.close()
-                except Exception:  # noqa: BLE001 -- best-effort shutdown cleanup
+                except Exception:  # best-effort shutdown cleanup
                     pass
 
     def __del__(self) -> None:
@@ -2984,7 +2984,7 @@ class AuthenticatedBusInstance:
         if anchor is not None:
             try:
                 anchor.close()
-            except Exception:  # noqa: BLE001 -- best-effort GC cleanup
+            except Exception:  # best-effort GC cleanup
                 pass
 
     def _log_key_reload_failure(self, error_type: str) -> None:
@@ -3066,13 +3066,13 @@ class AuthenticatedBusInstance:
             try:
                 try:
                     self._protect_db_files()
-                except Exception as exc:  # noqa: BLE001 -- never turn a committed write into an error
+                except Exception as exc:  # never turn a committed write into an error
                     try:
                         sys.stderr.write(
                             f"agent-bus-mcp: post-commit DB file protection failed "
                             f"({type(exc).__name__})\n"
                         )
-                    except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                    except Exception:  # stderr may be closed/unwritable
                         pass
             finally:
                 c.close()
@@ -3506,14 +3506,14 @@ class AuthenticatedBusInstance:
                     raise
                 else:
                     self.audit_logger.commit_bus_alert(alert_key, now=now)
-        except Exception as exc:  # noqa: BLE001 -- best-effort only for non-alarm post-commit logging
+        except Exception as exc:  # best-effort only for non-alarm post-commit logging
             if not swallow_errors or alarm:
                 raise
             try:
                 sys.stderr.write(
                     f"agent-bus audit log emission failed ({type(exc).__name__})\n"
                 )
-            except Exception:  # noqa: BLE001 -- never fail a committed write on stderr error
+            except Exception:  # never fail a committed write on stderr error
                 pass
 
     def record_audit(
@@ -3984,7 +3984,7 @@ class AuthenticatedBusInstance:
                         (status, now, status_until, agent),
                     )
                 c.execute("COMMIT")
-        except Exception as exc:  # noqa: BLE001 -- best-effort only for post-commit callers
+        except Exception as exc:  # best-effort only for post-commit callers
             if not swallow_errors:
                 raise
             err_name = type(exc).__name__
@@ -3995,7 +3995,7 @@ class AuthenticatedBusInstance:
                     agent,
                     err_name,
                 )
-            except Exception:  # noqa: BLE001 -- never fail a committed write on logging error
+            except Exception:  # never fail a committed write on logging error
                 pass
 
     @staticmethod
@@ -4082,7 +4082,7 @@ class AuthenticatedBusInstance:
             c.execute("SAVEPOINT dark_reader_notice")
             try:
                 self._dark_reader_notice(c, agent, now)
-            except Exception as exc:  # noqa: BLE001 -- best-effort notice never breaks poller
+            except Exception as exc:  # best-effort notice never breaks poller
                 _LOGGER.error(
                     "dark-reader notice for %r failed and was rolled back: %s",
                     agent,
@@ -4703,7 +4703,7 @@ class AuthenticatedBusInstance:
                 "done,done_ts,done_by,result,authenticated_from_principal,client_class,hop"
             )
             cols += ",LENGTH(body) AS body_chars" if headers_only else ",body"
-            q = f"SELECT {cols} FROM messages WHERE to_agent=?"  # noqa: S608 -- literal column list
+            q = f"SELECT {cols} FROM messages WHERE to_agent=?"  # literal column list
             params: list[Any] = [eff]
             if unread_only:
                 q += " AND acked=0"
@@ -5094,7 +5094,7 @@ class AuthenticatedBusInstance:
         @mcp.tool()
         def read_inbox_status(
             agent: str = "",
-            ids: list[StrictInt] = [],  # noqa: B006 -- FastMCP schema default
+            ids: list[StrictInt] = [],  # FastMCP schema default
         ) -> dict[str, Any]:
             ctx = inst._current_ctx()
             eff, err, already_audited = inst._authorize_tool_and_seat(
@@ -5129,7 +5129,7 @@ class AuthenticatedBusInstance:
                 marks = ",".join("?" * len(asked))
                 with inst._conn() as c:
                     for r in c.execute(
-                        f"SELECT id, acked, done FROM messages WHERE to_agent=? AND id IN ({marks})",  # noqa: S608 -- placeholder marks only
+                        f"SELECT id, acked, done FROM messages WHERE to_agent=? AND id IN ({marks})",  # placeholder marks only
                         (eff, *asked),
                     ).fetchall():
                         found[int(r["id"])] = r
@@ -6367,13 +6367,13 @@ class AuthenticatedBusInstance:
                         inst.emit_audit_log(
                             quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True
                         )
-                    except Exception as exc:  # noqa: BLE001 -- audit committed; preserve structured refusal
+                    except Exception as exc:  # audit committed; preserve structured refusal
                         try:
                             sys.stderr.write(
                                 f"agent-bus facade quota alarm emission failed "
                                 f"({type(exc).__name__})\n"
                             )
-                        except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                        except Exception:  # stderr may be closed/unwritable
                             pass
                 return {
                     "ok": False,
@@ -6425,7 +6425,7 @@ class AuthenticatedBusInstance:
                 "FROM messages m "
                 "LEFT JOIN facade_receipts r "
                 "ON r.principal_id=? AND r.message_id=m.id "
-                f"WHERE {vis_clause} AND m.id>? "  # noqa: S608 -- parameterized clause
+                f"WHERE {vis_clause} AND m.id>? "  # parameterized clause
                 "ORDER BY m.id ASC LIMIT ?"
             )
             params: list[Any] = [
@@ -6585,7 +6585,7 @@ class AuthenticatedBusInstance:
                 row = c.execute(
                     "SELECT m.id, m.to_agent, m.body "
                     "FROM messages m "
-                    f"WHERE {vis_clause} AND m.id=?",  # noqa: S608 -- parameterized clause
+                    f"WHERE {vis_clause} AND m.id=?",  # parameterized clause
                     [*vis_params, mid],
                 ).fetchone()
                 exists_any = False
@@ -6614,13 +6614,13 @@ class AuthenticatedBusInstance:
                             inst.emit_audit_log(
                                 audit_row, ctx=ctx, alarm=True, swallow_errors=False
                             )
-                        except Exception as exc:  # noqa: BLE001 -- preserve anti-oracle reply
+                        except Exception as exc:  # preserve anti-oracle reply
                             try:
                                 sys.stderr.write(
                                     f"agent-bus read_item_chunk alarm delivery failed "
                                     f"({type(exc).__name__})\n"
                                 )
-                            except Exception:  # noqa: BLE001 -- never fail on stderr
+                            except Exception:  # never fail on stderr
                                 pass
                     else:
                         inst.emit_audit_log(
@@ -6838,13 +6838,13 @@ class AuthenticatedBusInstance:
                         inst.emit_audit_log(
                             quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True
                         )
-                    except Exception as exc:  # noqa: BLE001 -- audit committed; preserve structured refusal
+                    except Exception as exc:  # audit committed; preserve structured refusal
                         try:
                             sys.stderr.write(
                                 f"agent-bus facade quota alarm emission failed "
                                 f"({type(exc).__name__})\n"
                             )
-                        except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                        except Exception:  # stderr may be closed/unwritable
                             pass
                 return {
                     "ok": False,
@@ -6911,12 +6911,12 @@ class AuthenticatedBusInstance:
                             inst.emit_audit_log(
                                 audit_row, ctx=ctx, alarm=True, swallow_errors=False
                             )
-                        except Exception as exc:  # noqa: BLE001 -- rejection reply must stay identical to missing-ID not_found
+                        except Exception as exc:  # rejection reply must stay identical to missing-ID not_found
                             try:
                                 sys.stderr.write(
                                     f"agent-bus get_result alarm delivery failed ({type(exc).__name__})\n"
                                 )
-                            except Exception:  # noqa: BLE001 -- never fail on stderr
+                            except Exception:  # never fail on stderr
                                 pass
                     else:
                         inst.emit_audit_log(
@@ -6985,7 +6985,7 @@ class AuthenticatedBusInstance:
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
                 vis_rows = c.execute(
-                    f"SELECT m.id FROM messages m "  # noqa: S608 -- parameterized clause
+                    f"SELECT m.id FROM messages m "  # parameterized clause
                     f"WHERE {vis_clause} AND m.id IN ({id_placeholders})",
                     [*vis_params, *ordered_ids],
                 ).fetchall()
@@ -7006,7 +7006,7 @@ class AuthenticatedBusInstance:
                 if ignored_ids:
                     ign_ph = ",".join("?" for _ in ignored_ids)
                     existing_non_vis = c.execute(
-                        f"SELECT id FROM messages WHERE id IN ({ign_ph}) LIMIT 1",  # noqa: S608 -- parameterized
+                        f"SELECT id FROM messages WHERE id IN ({ign_ph}) LIMIT 1",  # parameterized
                         ignored_ids,
                     ).fetchone()
                     if existing_non_vis is not None:
@@ -7046,12 +7046,12 @@ class AuthenticatedBusInstance:
                     inst.emit_audit_log(
                         forbidden_audit_row, ctx=ctx, alarm=True, swallow_errors=False
                     )
-                except Exception as exc:  # noqa: BLE001 -- committed receipt must not become an error
+                except Exception as exc:  # committed receipt must not become an error
                     try:
                         sys.stderr.write(
                             f"agent-bus ack_items alarm delivery failed ({type(exc).__name__})\n"
                         )
-                    except Exception:  # noqa: BLE001 -- never fail on stderr
+                    except Exception:  # never fail on stderr
                         pass
             return {
                 "ok": True,

@@ -49,7 +49,7 @@ from typing import Any
 RC_AUTH_CONFIG = 2
 MAX_TOKEN_FILE_BYTES = 512
 MAX_SIDECAR_BYTES = 2048
-TOKEN_PREFIX = "agentbus_"  # noqa: S105 -- non-secret format prefix, not a credential
+TOKEN_PREFIX = "agentbus_"  # non-secret format prefix, not a credential
 TOKEN_RE = re.compile(r"^agentbus_([A-Za-z0-9_-]{4,24})\.([A-Za-z0-9_-]{24,128})$")
 SEAT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 CLIENT_INSTANCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")

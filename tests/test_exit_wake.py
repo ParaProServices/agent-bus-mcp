@@ -511,7 +511,7 @@ class _StalledConnect:
 
     attempts: list = []
 
-    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:  # noqa: A002
+    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:
         self._timeout = None
 
     def settimeout(self, value) -> None:
@@ -560,7 +560,7 @@ def test_dual_stack_connect_is_bounded_by_the_deadline_not_per_address(monkeypat
 class _NoIPv6Socket(_StalledConnect):
     """A host without IPv6: constructing an AF_INET6 socket fails; AF_INET connects at once."""
 
-    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:  # noqa: A002
+    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:
         if family == socket.AF_INET6:
             raise OSError(97, "Address family not supported by protocol")
         super().__init__(family, type, proto)
@@ -605,7 +605,7 @@ class _McpHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
-    def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+    def do_POST(self) -> None:  # http.server's name
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if "id" not in req:
             self.send_response(202)
