@@ -403,20 +403,21 @@ def verify(path, folder, phase):
     ledger_path = Path(os.environ["LEDGER"])
     ledger = read(ledger_path)
     authorize(ledger, phase, identity, json.loads(os.environ["APPROVAL_ROOTS"]))
-    consume(ledger_path, ledger)
     tree = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", doc["source"] + "^{tree}"],
         cwd=Path(__file__).resolve().parents[1],
         text=True,
     ).strip()
-    wheel_sha = doc["files"][next(name for name in doc["files"] if name.endswith(".whl"))]
+    wheels = [row["sha256"] for row in doc["artifacts"] if row["name"].endswith(".whl")]
+    require(len(wheels) == 1, "wheel missing from manifest")
     gate_evidence(
         Path(os.environ["GATE_EVIDENCE"]),
         doc["source"],
         tree,
-        wheel_sha,
+        wheels[0],
         ledger["body"]["evidence"]["protected-gate"],
     )
+    consume(ledger_path, ledger)
     provenance(path, folder, doc["source"])
     if phase != "prepare":
         draft = json.loads(

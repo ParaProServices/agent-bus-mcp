@@ -35,8 +35,11 @@ def _live(add, root, seat, role, tools, offline):
     live_instance = None
     try:
         with http.ManagedClient(root, seat, role, required=tools) as client:
-            client.request()
-            live_instance = client.proof[3] if client.proof else None
+            try:
+                client.request()
+            finally:
+                if client.proof:
+                    live_instance = client.proof[3]
     except OSError:
         add("proof","fail","upstream_connection_lost")
         return False, None
@@ -45,7 +48,7 @@ def _live(add, root, seat, role, tools, offline):
         for name in names[:index]:
             add(name, "pass", "verified")
         add(names[index], "unsafe" if error.exit_code == 2 else "fail", error.code)
-        return index > 0, None
+        return index > 0, live_instance if index > 0 else None
     for name in names:
         add(name, "pass", "verified")
     return True, live_instance

@@ -169,6 +169,9 @@ def test_online(spec, monkeypatch):
         )
         code, rows = observe(spec, False, require_tools=["ping"])
         assert code == 4 and rows["proof_drops"]["evidence"] == "proof_instance_mismatch"
+        # Even when grants fail after proof verification, mismatched proof.json must not report proof_current.
+        code, rows = observe(spec, False, require_tools=["other"])
+        assert code == 2 and rows["proof_drops"]["evidence"] == "proof_instance_mismatch"
         io.persist(
             spec.root / "health/proof.json",
             _health(time.time(), 1, instance_id=(b"i" * 16).hex()),
@@ -177,7 +180,7 @@ def test_online(spec, monkeypatch):
         assert observe(spec, False, require_tools=["other"])[0] == 2
         peer.fault = "tag"
         assert observe(spec, False)[0] == 2
-    assert list(map(len, peer.connections)) == [3, 3, 3, 3, 1]
+    assert list(map(len, peer.connections)) == [3, 3, 3, 3, 3, 1]
 
 
 def test_bus_busy_is_unknown(spec, monkeypatch):

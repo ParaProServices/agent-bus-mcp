@@ -96,19 +96,19 @@ def policy(files, folder):
         "review_date",
         "disposition",
     }
-    today = date.today().isoformat()
+    today = date.today()
     for row in rows:
         require(isinstance(row, dict) and required <= set(row), "incomplete protected ledger row")
         require(
             row["disposition"] in {"keep_with_whitelist", "baseline_v022"},
             "invalid ledger disposition",
         )
-        require(
-            isinstance(row["review_date"], str)
-            and len(row["review_date"]) == 10
-            and row["review_date"] >= today,
-            "expired protected ledger row",
-        )
+        raw_date = row["review_date"]
+        try:
+            parsed_date = date.fromisoformat(raw_date) if isinstance(raw_date, str) and len(raw_date) == 10 else None
+        except ValueError:
+            parsed_date = None
+        require(parsed_date is not None and parsed_date >= today, "invalid or expired protected ledger date")
         require(
             all(isinstance(row[k], str) and row[k].strip() for k in ("reason", "owner", "kind")),
             "empty protected ledger field",

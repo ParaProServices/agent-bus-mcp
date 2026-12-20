@@ -278,9 +278,10 @@ def test_policy_digest_is_one_function(tmp_path):
     (folder / gate.quality.POLICY_LEDGER).write_bytes(matrix.canonical([{k: row[k] for k in ("rel_path", "line", "qualname", "source_fragment_sha256")}]))
     with pytest.raises(ValueError, match="incomplete protected ledger row"):
         gate.policy(files, folder)
-    (folder / gate.quality.POLICY_LEDGER).write_bytes(matrix.canonical([{**row, "review_date": "2020-01-01"}]))
-    with pytest.raises(ValueError, match="expired protected ledger row"):
-        gate.policy(files, folder)
+    for bad_date in ("2020-01-01", "2099-02-30", "abcdefghij"):
+        (folder / gate.quality.POLICY_LEDGER).write_bytes(matrix.canonical([{**row, "review_date": bad_date}]))
+        with pytest.raises(ValueError, match="invalid or expired protected ledger date"):
+            gate.policy(files, folder)
     (folder / gate.quality.POLICY_LEDGER).write_bytes(b"[]")
     with pytest.raises(ValueError, match="empty protected ledger"):
         gate.policy(files, folder)

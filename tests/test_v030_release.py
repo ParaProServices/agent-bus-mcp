@@ -346,6 +346,86 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
         release.gate_evidence(folder, source, tree, wheel, recorded)
     text = (Path(release.__file__)).read_text(encoding="utf-8")
     assert 'os.environ["GATE_EVIDENCE"]' in text and '["evidence"]["protected-gate"]' in text
+    assert 'doc["artifacts"]' in text
+
+    # Full verify() integration control: reads wheel digest from doc["artifacts"] and preserves unconsumed ledger on gate mismatch.
+    real_source, real_tree = "a" * 40, "b" * 40
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: real_tree + "\n")
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    whl_path = dist_dir / "agent_bus_server-0.3.0-py3-none-any.whl"
+    sdist_path = dist_dir / "agent_bus_server-0.3.0.tar.gz"
+    whl_path.write_bytes(b"wheel-bytes")
+    sdist_path.write_bytes(b"sdist-bytes")
+    whl_sha = release.digest(whl_path)
+    man_path = tmp_path / "manifest.json"
+    man_path.write_bytes(release.canonical(release.manifest(dist_dir, real_source, "1")))
+    real_gate = gate_folder(tmp_path / "real_gate", key, real_source, real_tree, artifact_sha256=whl_sha)
+    # Re-sign receipt against the real wheel binding.
+    import receipts as _rc
+    import run_matrix as _mx
+
+    real_id = _mx.binding(real_source, real_tree, whl_sha, "d" * 64)
+    _files = {"src/a.py": "1" * 64}
+    (real_gate / "protected.jsonl").unlink()
+    _w = _rc.ReceiptWriter(
+        real_gate / "protected.jsonl",
+        "run",
+        _rc.file_map_hash(_files),
+        hashlib.sha256(release.canonical(real_id)).hexdigest(),
+        "gate",
+        "protected",
+        header=dict(ref=real_source, contract_sha256="e" * 64, lock_sha256="f" * 64, file_map=_files),
+    )
+    for case in sorted(release.PROTECTED_CASES):
+        _mx.record(_w, case, "pass", dict(ok=True))
+    _w.finish(exit_status=0, signature=_mx.sign(_w, key.private_bytes_raw().hex()))
+    (real_gate / "identity.json").write_bytes(release.canonical(real_id))
+    keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
+    roots = {f"r{i}": k.public_key().public_bytes_raw().hex() for i, k in enumerate(keys)}
+    body = dict(
+        v=1,
+        source=real_source,
+        manifest=release.digest(man_path),
+        workflow="f" * 40,
+        run_id="1",
+        attempt=1,
+        artifact_id="2",
+        draft_id="3",
+        previous="qualified",
+        phase="prepare",
+        evidence={"protected-gate": release.digest(real_gate / "protected.jsonl")},
+        consumed=False,
+    )
+    approvals = {f"r{i}": k.sign(release.canonical(body)).hex() for i, k in enumerate(keys)}
+    ledger_path = tmp_path / "ledger.json"
+    ledger_path.write_bytes(release.canonical(dict(body=body, approvals=approvals)))
+    monkeypatch.setenv("SOURCE_SHA", real_source)
+    monkeypatch.setenv("MANIFEST_SHA", release.digest(man_path))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_WORKFLOW_SHA", "f" * 40)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1")
+    monkeypatch.setenv("ARTIFACT_ID", "2")
+    monkeypatch.setenv("DRAFT_ID", "3")
+    monkeypatch.setenv("LEDGER", str(ledger_path))
+    monkeypatch.setenv("APPROVAL_ROOTS", json.dumps(roots))
+    monkeypatch.setenv("GATE_EVIDENCE", str(real_gate))
+    monkeypatch.setattr(release, "provenance", lambda *a: None)
+    # Wrong wheel in gate must fail BEFORE consuming the single-spend ledger.
+    wrong_gate = gate_folder(tmp_path / "wrong_gate", key, real_source, real_tree)
+    bad_body = {**body, "evidence": {"protected-gate": release.digest(wrong_gate / "protected.jsonl")}}
+    bad_approvals = {f"r{i}": k.sign(release.canonical(bad_body)).hex() for i, k in enumerate(keys)}
+    bad_ledger = tmp_path / "bad_ledger.json"
+    bad_ledger.write_bytes(release.canonical(dict(body=bad_body, approvals=bad_approvals)))
+    monkeypatch.setenv("LEDGER", str(bad_ledger))
+    monkeypatch.setenv("GATE_EVIDENCE", str(wrong_gate))
+    with pytest.raises(ValueError, match="another wheel"):
+        release.verify(man_path, dist_dir, "prepare")
+    assert release.read(bad_ledger)["body"]["consumed"] is False
+    monkeypatch.setenv("LEDGER", str(ledger_path))
+    monkeypatch.setenv("GATE_EVIDENCE", str(real_gate))
+    release.verify(man_path, dist_dir, "prepare")
+    assert release.read(ledger_path)["body"]["consumed"] is True
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
