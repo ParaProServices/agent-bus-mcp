@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read-only SQLite preflight and the sole schema-1 migration."""
+
+import os
+import re
+import sqlite3
+import struct
+from contextlib import closing, contextmanager
+
+from . import _private_io as io
+from ._errors import Evidence, check
+
+BUILD = "agent-bus-server 0.3.0"
+_META = "CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+
+
+def _page(data):
+    check(len(data) >= 100 and data[:16] == b"SQLite format 3\0", "invalid database")
+    size = int.from_bytes(data[16:18], "big")
+    size = 65536 if size == 1 else size
+    check(512 <= size <= 65536 and not (size & (size - 1)), "page size")
+    check(data[18] in (1, 2) and data[19] in (1, 2) and data[21:24] == b"@  ", "format")
+    return size, int.from_bytes(data[60:64], "big")
+
+
+def _sum(block, endian, total=(0, 0)):
+    a, b = total
+    for x, y in struct.iter_unpack(endian + "II", block):
+        a = (a + x + b) & 0xFFFFFFFF
+        b = (b + y + a) & 0xFFFFFFFF
+    return a, b
+
+
+def _wal(f, size, version, image=None):
+    header = f.read(32)
+    check(len(header) == 32, "short WAL")
+    magic, fmt, page, _, salt1, salt2, a, b = struct.unpack(">8I", header)
+    check(magic in (0x377F0682, 0x377F0683) and fmt == 3007000 and page == size, "WAL header")
+    endian = ">" if magic & 1 else "<"
+    total = _sum(header[:24], endian)
+    check(total == (a, b), "header checksum")
+    changes = {}
+    pending = version
+    while frame := f.read(24):
+        data = f.read(size)
+        check(len(frame) == 24 and len(data) == size, "torn WAL")
+        number, commit, s, t, a, b = struct.unpack(">6I", frame)
+        check(number > 0 and (s, t) == (salt1, salt2), "frame salts")
+        total = _sum(data, endian, _sum(frame[:8], endian, total))
+        check(total == (a, b), "frame checksum")
+        if number == 1:
+            n, pending = _page(data)
+            check(n == size)
+        if image is not None:
+            changes[number] = data
+            if commit:
+                check(commit <= len(image) // size + len(changes), "WAL extent")
+                del image[commit * size :]
+                image.extend(bytes(commit * size - len(image)))
+                for index, block in changes.items():
+                    if index <= commit:
+                        image[(index - 1) * size : index * size] = block
+                changes.clear()
+        if commit:
+            version = pending
+    return version
+
+
+def _stamp(path):
+    if not os.path.lexists(path):
+        return None
+    info = io.identity(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def preflight(db_path):
+    """Never open SQLite on a live WAL pair during inspection."""
+    io.safe(db_path)
+    wal, shm, journal = [db_path.with_name(db_path.name + x) for x in ("-wal", "-shm", "-journal")]
+
+    def stamps():
+        return tuple(_stamp(p) for p in (db_path, wal, shm, journal))
+
+    before = stamps()
+    db, w, _, j = before
+    if db is None:
+        check(not any(before), "orphan sidecar")
+        return None
+    with io.stream(db_path) as f:
+        size, version = _page(f.read(100))
+        check(version <= 1, Evidence.SCHEMA_TOO_NEW)
+        check(db[2] % size == 0 and not j, "invalid size or journal")
+        if w and w[2]:
+            with io.stream(wal) as frames:
+                version = _wal(frames, size, version)
+            check(version <= 1, Evidence.SCHEMA_TOO_NEW)
+        else:
+            with closing(
+                sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)
+            ) as conn:
+                check(conn.execute("PRAGMA user_version").fetchone()[0] == version)
+        check(before == stamps(), "unstable database")
+    return version
+
+
+@contextmanager
+def inspect(db):
+    wal = db.with_name(db.name + "-wal")
+    before = _stamp(db), _stamp(wal)
+    version = preflight(db)
+    check(version is not None)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        if before[1] and before[1][2]:
+            image = bytearray(io.load(db))
+            size, base = _page(image)
+            with io.stream(wal) as frames:
+                check(_wal(frames, size, base, image) == version)
+            # SQLite deserialize expects a rollback-mode in-memory image.
+            image[18:20] = b"\x01\x01"
+            conn.deserialize(image)
+            conn.execute("PRAGMA query_only=ON")
+            check(conn.execute("PRAGMA user_version").fetchone()[0] == version)
+            yield conn
+        else:
+            with closing(
+                sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
+            ) as snapshot:
+                yield snapshot
+        check(before == (_stamp(db), _stamp(wal)), "unstable read")
+
+
+def metadata(epoch):
+    return dict(bus_epoch=epoch, schema_version="1", created_by=BUILD, last_migrated_by=BUILD)
+
+
+def epoch_of(conn):
+    check(conn.execute("PRAGMA user_version").fetchone()[0] == 1)
+    meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
+    epoch = meta.get("bus_epoch", "")
+    check(re.fullmatch("[0-9a-f]{32}", epoch) and meta == metadata(epoch), "metadata")
+    return epoch
+
+
+def integrity(conn):
+    check([r[0] for r in conn.execute("PRAGMA integrity_check")] == ["ok"], "integrity")
+    check(not conn.execute("PRAGMA foreign_key_check").fetchone(), "foreign keys")
+
+
+def witnesses(conn):
+    return {
+        table: conn.execute(f"SELECT coalesce(max(id),0) FROM {table}").fetchone()[0]
+        for table in ("auth_audit", "messages", "auth_alerts")
+    }
+
+
+def snapshot(db, destination):
+    version = preflight(db)
+    io.reserve(destination.parent)
+    io.create(destination)
+    with inspect(db) as src, closing(sqlite3.connect(destination)) as out:
+        validate(src, version == 1)
+        ids = witnesses(src)
+        src.backup(out)
+        out.execute("PRAGMA journal_mode=DELETE")
+    with io.stream(destination, "r+b") as f:
+        os.fsync(f.fileno())
+    with inspect(destination) as copy:
+        integrity(copy)
+        validate(copy, version == 1)
+        check(witnesses(copy) == ids)
+    return dict(
+        v=1,
+        sha256=io.digest(destination),
+        length=destination.stat().st_size,
+        user_version=version,
+        ids=ids,
+        integrity="ok",
+    )
+
+
+def migrate(db, epoch, *, restore=False):
+    """Caller holds maintenance and has sealed the pre-image for an old store."""
+    check(preflight(db) is not None)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        check(version in (0, 1), Evidence.SCHEMA_TOO_NEW)
+        validate(conn, version == 1)
+        if not version:
+            conn.execute(_META)
+            conn.executemany("INSERT INTO bus_meta VALUES(?,?)", metadata(epoch).items())
+            conn.execute("PRAGMA user_version=1")
+        elif restore and epoch_of(conn) != epoch:
+            conn.execute("UPDATE bus_meta SET value=? WHERE key='bus_epoch'", (epoch,))
+        check(epoch_of(conn) == epoch, "epoch conflict")
+        validate(conn, True)
+        integrity(conn)
+        conn.commit()
+
+
+def stage_fresh_v0_db(db_path):
+    io.create(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        stage_fresh_v0_db_on(conn)
+
+
+def stage_fresh_v0_db_on(conn):
+    with conn, closing(conn.cursor()) as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts          REAL    NOT NULL,
+                    from_agent  TEXT    NOT NULL,
+                    to_agent    TEXT    NOT NULL,
+                    subject     TEXT    NOT NULL DEFAULT '',
+                    body        TEXT    NOT NULL DEFAULT '',
+                    thread      TEXT,
+                    acked       INTEGER NOT NULL DEFAULT 0,
+                    acked_ts    REAL,
+                    done        INTEGER NOT NULL DEFAULT 0,
+                    done_ts     REAL,
+                    done_by     TEXT,
+                    result      TEXT
+                )
+            """
+        )
+        for column in (
+            "authenticated_from_principal TEXT",
+            "auth_key_id TEXT",
+            "client_instance_id TEXT",
+            "correlation_id TEXT",
+            "auth_mode TEXT",
+            "done_auth_principal TEXT",
+            "done_auth_key_id TEXT",
+            "done_correlation_id TEXT",
+            "done_client_instance_id TEXT",
+            "acked_by_principal TEXT",
+            "acked_correlation_id TEXT",
+            "acked_client_instance_id TEXT",
+            "idempotency_key TEXT",
+            "notify_on_complete INTEGER NOT NULL DEFAULT 0",
+            "completion_notice_id INTEGER",
+            "client_class TEXT",
+            "hop INTEGER NOT NULL DEFAULT 0",
+        ):
+            c.execute("ALTER TABLE messages ADD COLUMN " + column)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_msg_to_unacked ON messages(to_agent, acked)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_msg_to_id ON messages(to_agent, id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_msg_done ON messages(done, done_ts)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_thread_ts "
+            "ON messages(thread, ts) WHERE thread IS NOT NULL"
+        )
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_idempotency "
+            "ON messages(from_agent, idempotency_key) "
+            "WHERE idempotency_key IS NOT NULL"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_auth_principal "
+            "ON messages(authenticated_from_principal) "
+            "WHERE authenticated_from_principal IS NOT NULL"
+        )
+        c.execute(
+            """
+                CREATE TABLE IF NOT EXISTS facade_receipts (
+                    principal_id TEXT NOT NULL,
+                    message_id   INTEGER NOT NULL,
+                    acked_ts     REAL NOT NULL,
+                    PRIMARY KEY (principal_id, message_id)
+                )
+            """
+        )
+        c.execute(
+            """
+                CREATE TABLE IF NOT EXISTS presence (
+                    agent     TEXT PRIMARY KEY,
+                    last_seen REAL NOT NULL,
+                    note      TEXT
+                )
+            """
+        )
+        for column in ("last_read_ts REAL", "status TEXT", "status_ts REAL", "status_until REAL"):
+            c.execute("ALTER TABLE presence ADD COLUMN " + column)
+        c.execute(
+            """
+                CREATE TABLE IF NOT EXISTS poller_presence (
+                    agent     TEXT PRIMARY KEY,
+                    last_seen REAL NOT NULL
+                )
+            """
+        )
+        c.execute(
+            """
+                CREATE TABLE IF NOT EXISTS auth_audit (
+                    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at                  REAL NOT NULL,
+                    correlation_id              TEXT NOT NULL,
+                    auth_mode                   TEXT NOT NULL,
+                    tool                        TEXT NOT NULL,
+                    http_method                 TEXT NOT NULL,
+                    peer_ip                     TEXT,
+                    authenticated_principal     TEXT,
+                    auth_key_id                 TEXT,
+                    client_instance_id          TEXT,
+                    claimed_agent_canonical     TEXT,
+                    claimed_agent_sha256_prefix TEXT,
+                    target_message_id           INTEGER,
+                    auth_result                 TEXT NOT NULL
+                )
+            """
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_auth_audit_created ON auth_audit(created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_auth_audit_result ON auth_audit(auth_result)")
+        c.execute(
+            """
+                CREATE TABLE IF NOT EXISTS auth_alerts (
+                    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts                          REAL NOT NULL,
+                    recipient                   TEXT NOT NULL,
+                    subject                     TEXT NOT NULL,
+                    body                        TEXT NOT NULL,
+                    auth_result                 TEXT NOT NULL,
+                    authenticated_principal     TEXT,
+                    auth_key_id                 TEXT,
+                    claimed_agent_canonical     TEXT,
+                    claimed_agent_sha256_prefix TEXT,
+                    target_message_id           INTEGER,
+                    repeat_count                INTEGER NOT NULL DEFAULT 1,
+                    correlation_id              TEXT NOT NULL,
+                    auth_mode                   TEXT NOT NULL,
+                    acknowledged                INTEGER NOT NULL DEFAULT 0,
+                    acked_ts                    REAL
+                )
+            """
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_auth_alerts_recip_ack "
+            "ON auth_alerts(recipient, acknowledged)"
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_auth_alerts_ts ON auth_alerts(ts)")
+        c.execute("COMMIT")
+
+
+def objects(conn):
+    return sorted(map(tuple, conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema")))
+
+
+def validate(conn, managed):
+    # Check schema SQL independently of data-dependent allocation of root pages.
+    with closing(sqlite3.connect(":memory:")) as reference:
+        stage_fresh_v0_db_on(reference)
+        if managed:
+            reference.execute(_META)
+        check(objects(reference) == objects(conn), "unsupported schema")
