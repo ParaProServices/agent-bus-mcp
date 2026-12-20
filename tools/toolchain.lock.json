@@ -4,6 +4,11 @@
   "base_commit": "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd",
   "python_requires": ">=3.11",
   "github_actions": {
+      "actions/attest": {
+          "tag": "v4.2.2",
+          "commit": "1e69f48acb82d1966a394da916b4c1698aa569d6",
+          "runtime": "node24"
+      },
       "actions/checkout": {
           "tag": "v7.0.1",
           "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -34,6 +39,16 @@
           "commit": "e78a04d5e8120e03ae6de2eb4ef6e4682c79e926",
           "runtime": "node20"
       }
+  },
+  "mcp_publisher": {
+    "version": "1.8.41",
+    "platform": "linux_amd64",
+    "url": "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz",
+    "sha256": "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821"
+  },
+  "compatibility_locks": {
+    "requirements-uv0311.lock": "7c91f0817fc60ae04b6b3265a244dad108edb95a305f50c4f52fb4ebb8079a8c",
+    "requirements-uv0580.lock": "8ea5a2bd0df5ca3a80bbab5643841bfcbd29a609f3b3ffe9d5a348e30f5d79ab"
   },
   "mcp_registry_schema": {
     "url": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",

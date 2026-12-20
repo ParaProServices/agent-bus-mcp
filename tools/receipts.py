@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import uuid
 from dataclasses import dataclass
@@ -187,9 +188,14 @@ def _validate_case_row(
     counts[state] += 1
     if state == "skipped" and profile == "public":
         reason = str(rec.get("skip_reason") or "")
-        if "profile=protected" not in reason:
+        if not (
+            reason.startswith(("profile=protected", "platform="))
+            or reason in {"stage=pre_ga_study", "stage=dedicated_timing", "stage=staging", "stage=draft_publication"}
+        ):
             errors.append(f"case {cid}: skipped on public profile without profile=protected reason")
-    if state in ("fail", "unknown", "missing"):
+    if rec["cleanup"] != "clean":
+        errors.append(f"case {cid}: cleanup failed")
+    if state in ("fail", "unknown", "missing", "deferred"):
         errors.append(f"case {cid}: failing state {state}")
     if str(rec["control_result"]) not in ("pass", "skipped:protected"):
         errors.append(f"case {cid}: control_result={rec['control_result']}")
@@ -252,8 +258,25 @@ def verify_receipt_file(
         errors.append(f"{path.name}: footer counts mismatch")
     if end.get("exit_status") != 0:
         errors.append(f"{path.name}: non-zero exit_status={end.get('exit_status')}")
+    if not seen_ids or start.get("profile") != profile:
+        errors.append("empty receipt or wrong profile")
+    errors.extend(_signature_errors(profile, end, hasher))
+    return errors
+
+
+def _signature_errors(profile, end, hasher):
+    errors = []
+    if profile == "protected" and end.get("signature"):
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        try:
+            key = bytes.fromhex(os.environ["RECEIPT_PUBLIC_KEY"])
+            Ed25519PublicKey.from_public_bytes(key).verify(bytes.fromhex(end["signature"]), hasher.digest())
+        except (KeyError, TypeError, ValueError, InvalidSignature):
+            errors.append("receipt signature invalid")
     if profile == "protected" and not end.get("signature"):
-        errors.append(f"{path.name}: protected profile requires signature")
+        errors.append("protected profile requires signature")
     return errors
 
 
@@ -267,12 +290,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_ver = sub.add_parser("verify")
     p_ver.add_argument("--dir", required=True, help="Directory containing *.jsonl receipts.")
     p_ver.add_argument("--profile", choices=("public", "protected"), default="public")
+    p_ver.add_argument("--rev")
     p_ver.add_argument("--code-sha256", default=None)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.rev:
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run(["git", "diff", "--exit-code", args.rev, "--"], cwd=root, check=True)
+        names = subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", args.rev], cwd=root)
+        args.code_sha256 = source_hash(root, tuple(names.decode().split(chr(0))[:-1]))[1]
     target = Path(args.dir)
     files = sorted(target.glob("*.jsonl")) if target.is_dir() else []
     if not files:

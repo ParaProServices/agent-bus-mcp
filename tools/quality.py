@@ -35,16 +35,26 @@ BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {
 FindingKey = tuple[str, str, str, int, str]
 
 
-def _load_whitelist_module(path: Path) -> tuple[tuple[FindingKey, ...], tuple[dict[str, object], ...]]:
+def _load_whitelist_module(
+    path: Path,
+) -> tuple[tuple[FindingKey, ...], tuple[dict[str, object], ...]]:
     tree = ast.parse(path.read_text(encoding="utf-8", errors="strict"))
     baseline: tuple[FindingKey, ...] = ()
     dispositions: tuple[dict[str, object], ...] = ()
     for node in tree.body:
         target_name: str | None = None
         value_node: ast.AST | None = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
             target_name, value_node = node.targets[0].id, node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+        ):
             target_name, value_node = node.target.id, node.value
         if target_name == "BASELINE_LEDGER" and value_node is not None:
             baseline = tuple(ast.literal_eval(value_node))
@@ -311,7 +321,9 @@ def check_vulture_two_pass(
     allowed = Counter(baseline) + disp_counts
     for key, count in pass1.items():
         if count > allowed.get(key, 0):
-            errors.append(f"vulture:pass1 unexpected finding {key[0]}:{key[2]} ({key[1]}, frag={key[4][:12]})")
+            errors.append(
+                f"vulture:pass1 unexpected finding {key[0]}:{key[2]} ({key[1]}, frag={key[4][:12]})"
+            )
     # Pass 2: whitelisted scan (whitelist file itself is policy input, not shipped code)
     wl_arg = whitelist_path.resolve().relative_to(root.resolve()).as_posix()
     pass2 = Counter(f for f in _run_vulture_raw(root, [*all_prod, wl_arg]) if f[0] != wl_arg)
@@ -357,14 +369,56 @@ def run_quality_gate(
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run v0.3.0 Ruff C901 + two-pass Vulture quality gate.")
+    parser = argparse.ArgumentParser(
+        description="Run v0.3.0 Ruff C901 + two-pass Vulture quality gate."
+    )
     parser.add_argument("--root", default=".", help="Repository root directory.")
     parser.add_argument("--whitelist", default=None, help="Path to vulture_whitelist.py.")
     parser.add_argument("--max-c901", type=int, default=DEFAULT_MAX_C901)
     parser.add_argument("--today", default=None, help="Override ISO date for disposition expiry.")
     parser.add_argument("--no-git", action="store_true", help="Enumerate files from filesystem.")
     parser.add_argument("--skip-configured-ruff", action="store_true")
+    parser.add_argument("--rev")
+    parser.add_argument("--mode", choices=("public", "protected"))
+    parser.add_argument("--policy", type=Path)
     return parser.parse_args(argv)
+
+
+def verify_policy(root, policy):
+    for name in ("vulture_whitelist.py", "privacy-rules.toml"):
+        expected = policy / name
+        if not expected.exists():
+            expected = policy / "tools" / name
+        if expected.read_bytes() != (root / "tools" / name).read_bytes():
+            raise ValueError("unapproved policy: " + name)
+
+
+def _check_revision(args, root):
+    if args.mode or args.rev:
+        if (
+            args.no_git
+            or args.whitelist
+            or args.skip_configured_ruff
+            or args.max_c901 != 35
+            or args.today
+        ):
+            raise ValueError("gate mode must use tracked policy and defaults")
+
+        def git(*flags):
+            return subprocess.check_output(["git", "-C", str(root), *flags])
+
+        rev = git(
+            "rev-parse", "--verify", "--end-of-options", (args.rev or "HEAD") + "^{commit}"
+        ).strip()
+        if rev != git("rev-parse", "HEAD").strip() or git("diff", "--name-only", "HEAD", "--"):
+            raise ValueError("gate requires a clean checkout of the requested revision")
+        git("ls-files", "--error-unmatch", "tools/vulture_whitelist.py", "tools/privacy-rules.toml")
+        if args.mode == "protected":
+            if args.policy is None:
+                raise ValueError("protected policy required")
+            verify_policy(root, args.policy)
+        elif args.policy:
+            raise ValueError("policy requires protected mode")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -372,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root).resolve()
     wl = Path(args.whitelist).resolve() if args.whitelist else None
     try:
+        _check_revision(args, root)
         res = run_quality_gate(
             root,
             whitelist_path=wl,
