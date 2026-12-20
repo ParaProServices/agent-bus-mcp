@@ -1492,8 +1492,8 @@ def test_wrong_host_is_421_and_missing_or_duplicate_host_is_400(server):
 def test_forwarded_or_foreign_origin_context_is_403(server):
     for field in (
         "origin: http://evil.example",
-        "x-forwarded-for: 10.0.0.1",
-        "forwarded: for=10.0.0.1",
+        "x-forwarded-for: 192.0.2.1",
+        "forwarded: for=192.0.2.1",
         "via: 1.1 p",
     ):
         status, raw, _ = exchange(server.port, proof_request(server.bound, extra=(field,)))
@@ -2819,7 +2819,7 @@ ZERO_DEBIT_REFUSALS = {
         "authorization_not_allowed",
     ),
     "authorization + forwarding": (
-        {"extra": ("authorization: Bearer x", "x-forwarded-for: 10.0.0.1")},
+        {"extra": ("authorization: Bearer x", "x-forwarded-for: 192.0.2.1")},
         400,
         "authorization_not_allowed",
     ),

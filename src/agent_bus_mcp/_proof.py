@@ -28,6 +28,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+__all__ = [
+    "ProofError",
+    "ProofRequest",
+    "ProofResponse",
+    "ProofDrops",
+    "derive_pin",
+    "derive_tag",
+    "response_is_valid",
+    "parse_request",
+    "encode_request",
+    "parse_response",
+    "encode_response",
+    "encode_pin_document",
+    "parse_pin_document",
+]
+
 PIN_LABEL = b"agent-bus/listener-pin/v1"
 PROOF_LABEL = b"agent-bus/listener-proof/v1"
 MAX_GENERATION = 2**31 - 1

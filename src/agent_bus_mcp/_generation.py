@@ -14,7 +14,7 @@ from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
 from . import _schema
-from ._errors import check, match
+from ._errors import ManagedError, check, match
 
 __all__ = [
     "load_generation_view",
@@ -229,22 +229,43 @@ def _publish(root, ticket, entry, actual):
     io.remove(ticket)
 
 
+def _publication_boundary(root, locks):
+    # Offline maintenance excludes publication. Live serve consumes the certificate
+    # and holds the lease itself. An orphaned active marker is insufficient.
+    path = root / ".maintenance.lock"
+    if (root / "health/clean_shutdown.json").exists():
+        locks.enter_context(io.lease(path))
+        return False
+    match((root / "health/active.json").exists() and path.exists())
+    try:
+        lease = io.lease(path)
+    except ManagedError as error:
+        if not isinstance(error.__cause__, (BlockingIOError, PermissionError)):
+            raise
+        return True
+    lease.close()
+    raise ManagedError("unclean")
+
+
 def _change(root, kind, g, apply, seat=None, role=None, force=False):
     check(_schema.preflight(root / "bus.db") == 1)
     ticket = root / "journal/generation.json"
     with ExitStack() as locks:
+        live = False
         if apply:
-            locks.enter_context(io.lease(root / ".maintenance.lock"))
+            live = _publication_boundary(root, locks)
             if kind == "refresh":
                 locks.enter_context(io.lease(root / "auth/.auth_keys.json.lock"))
             locks.enter_context(io.lease(root / ".generation.lock"))
         match(not (root / "journal/maintenance.json").exists())
         match(
             not (root / "health/blocked.json").exists()
-            and (root / "health/clean_shutdown.json").exists()
+            and (live or (root / "health/clean_shutdown.json").exists())
         )
         with _schema.inspect(root / "bus.db") as conn:
             epoch = _schema.epoch_of(conn)
+        if live:
+            match(io.read(root / "health/active.json")["bus_epoch"] == epoch)
         profile = paths.profile(root, epoch)
         actual = _digest(profile)
         active = profile["listener"]["active_gen"]

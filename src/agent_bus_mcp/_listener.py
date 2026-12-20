@@ -36,6 +36,19 @@ import uvicorn
 from . import _proof
 from ._h11_admission import PROOF_PATH, build_config, run_managed_server
 
+__all__ = [
+    "ListenerError",
+    "parse_authority",
+    "bound_authority",
+    "open_listener",
+    "bind_listener",
+    "ListenerProof",
+    "ManagedApp",
+    "ManagedLifespan",
+    "build_managed_server",
+    "serve_managed",
+]
+
 _AUTHORITY = re.compile(r"(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})")
 _LITERALS = {"127.0.0.1": socket.AF_INET, "::1": socket.AF_INET6}
 _DECOY = secrets.token_bytes(32)  # one per process, never published or logged
