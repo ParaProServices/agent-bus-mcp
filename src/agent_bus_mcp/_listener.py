@@ -135,11 +135,14 @@ class ListenerProof:
         admission: Any,
         drops: Any = None,
         offload: Callable[..., Awaitable[tuple[int, bytes]]] = asyncio.to_thread,
+        instance_id: bytes | None = None,
     ) -> None:
         if not _proof.valid_bound(bound) or type(bus_epoch) is not bytes or len(bus_epoch) != 16:
             raise ListenerError("bound authority or bus epoch is not canonical")
+        if instance_id is not None and (type(instance_id) is not bytes or len(instance_id) != 16):
+            raise ListenerError("instance id must be 16 bytes")
         self.bound, self.bus_epoch = bound, bus_epoch
-        self.instance_id = secrets.token_bytes(16)  # one per server process
+        self.instance_id = secrets.token_bytes(16) if instance_id is None else instance_id
         self._generation_key, self._key_is_live = generation_key, key_is_live
         self._admission, self._drops, self._offload = admission, drops, offload
 

@@ -60,6 +60,7 @@ def child(root, schedule):
         key_is_live=bus.key_store.live_principal,
         admission=gate,
         offload=partial(admission.non_db, bus),
+        instance_id=bytes.fromhex(policy.proof_drops.instance_id),
     )
     app = listener.ManagedApp(bus.asgi_app, proof)
     state = dict(requests=[], ticks=[])

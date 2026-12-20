@@ -183,6 +183,7 @@ def export_schema_rows(work: Path) -> dict[str, list[list[object]]]:
     from agent_bus_mcp import _bootstrap, _private_io, _schema
     from agent_bus_mcp.auth_server import AuthenticatedBusInstance
 
+    work = work.resolve()
     _private_io.private(work)
     db = work / "bus.db"
     AuthenticatedBusInstance(db_path=db, mode="enforce", allow_missing_keys=True).close()

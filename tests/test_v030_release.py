@@ -289,7 +289,7 @@ def test_ledger_is_spent_once(tmp_path):
     assert source.index("authorize(ledger, phase") < source.index("consume(ledger_path, ledger)")
 
 
-def gate_folder(tmp_path, key, source, tree, **identity_changes):
+def gate_folder(tmp_path, key, source, tree, cases=None, **identity_changes):
     import receipts
     import run_matrix as matrix
 
@@ -306,38 +306,44 @@ def gate_folder(tmp_path, key, source, tree, **identity_changes):
         "protected",
         header=dict(ref=source, contract_sha256="e" * 64, lock_sha256="f" * 64, file_map=files),
     )
-    matrix.record(writer, "public", "pass", dict(ok=True))
+    for case in sorted(release.PROTECTED_CASES if cases is None else cases):
+        matrix.record(writer, case, "pass", dict(ok=True))
     writer.finish(exit_status=0, signature=matrix.sign(writer, key.private_bytes_raw().hex()))
     (folder / "identity.json").write_bytes(release.canonical(dict(identity, **identity_changes)))
     return folder
 
 
 def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
-    """L-13: the ledger's protected-gate digest must be the signed receipt for this source tree."""
+    """L-13: the ledger's protected-gate digest must be the signed receipt for this source tree, wheel, and protected cases."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     key = Ed25519PrivateKey.generate()
     monkeypatch.setenv("RECEIPT_PUBLIC_KEY", key.public_key().public_bytes_raw().hex())
-    source, tree = "a" * 40, "b" * 40
+    source, tree, wheel = "a" * 40, "b" * 40, "c" * 64
     folder = gate_folder(tmp_path, key, source, tree)
     recorded = release.digest(folder / "protected.jsonl")
-    release.gate_evidence(folder, source, tree, recorded)
+    release.gate_evidence(folder, source, tree, wheel, recorded)
     with pytest.raises(ValueError, match="ledger names other gate evidence"):
-        release.gate_evidence(folder, source, tree, "a" * 64)
+        release.gate_evidence(folder, source, tree, wheel, "a" * 64)
     with pytest.raises(ValueError, match="another source"):
-        release.gate_evidence(folder, source, "9" * 40, recorded)
+        release.gate_evidence(folder, source, "9" * 40, wheel, recorded)
     with pytest.raises(ValueError, match="another source"):
-        release.gate_evidence(folder, "9" * 40, tree, recorded)
+        release.gate_evidence(folder, "9" * 40, tree, wheel, recorded)
+    with pytest.raises(ValueError, match="another wheel"):
+        release.gate_evidence(folder, source, tree, "9" * 64, recorded)
+    partial = gate_folder(tmp_path / "partial", key, source, tree, cases=["public"])
+    with pytest.raises(ValueError, match="missing protected cases"):
+        release.gate_evidence(partial, source, tree, wheel, release.digest(partial / "protected.jsonl"))
     # identity.json swapped for one that names the wanted tree: the receipt does not cover it.
     swapped = gate_folder(tmp_path / "swapped", key, source, "7" * 40, integrated_tree_sha=tree)
     with pytest.raises(ValueError, match="another source"):
-        release.gate_evidence(swapped, source, tree, release.digest(swapped / "protected.jsonl"))
+        release.gate_evidence(swapped, source, tree, wheel, release.digest(swapped / "protected.jsonl"))
     monkeypatch.setenv("RECEIPT_PUBLIC_KEY", Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex())
     with pytest.raises(ValueError, match="gate evidence signature"):
-        release.gate_evidence(folder, source, tree, recorded)
+        release.gate_evidence(folder, source, tree, wheel, recorded)
     (folder / "protected.jsonl").unlink()
     with pytest.raises(ValueError, match="gate evidence missing"):
-        release.gate_evidence(folder, source, tree, recorded)
+        release.gate_evidence(folder, source, tree, wheel, recorded)
     text = (Path(release.__file__)).read_text(encoding="utf-8")
     assert 'os.environ["GATE_EVIDENCE"]' in text and '["evidence"]["protected-gate"]' in text
 
@@ -400,7 +406,7 @@ def test_workflow_network_and_ordering_controls():
     assert promote.index(check) < promote.index("--method PATCH")
     assert "--dir bundle/payload --observations" in release_jobs["reconcile"]
     oracle = jobs("protected-gate.yml")["oracle-isolated"]
-    assert "tools/receipts.py schema-rows --work t03-work --out raw/t03-schema-rows.json" in oracle
+    assert 'tools/receipts.py schema-rows --work "$T03_WORK" --out raw/t03-schema-rows.json' in oracle
     assert "raw/*.json" in oracle
     source = jobs("ci.yml")["source"]
     assert source.count('python tools/privacy_guard.py "${reviewed[@]}"') == 2

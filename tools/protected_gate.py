@@ -78,12 +78,41 @@ def tracked(commit):
 
 
 def policy(files, folder):
+    from datetime import date
+
     for name in quality.POLICY_NAMES:
         approved = quality.policy_file(folder, name).read_bytes()
         require(approved == files["tools/" + name], "policy changed: " + name)
     rows = read(quality.policy_file(folder, quality.POLICY_LEDGER))
-    require(rows, "empty protected ledger")
+    require(isinstance(rows, list) and rows, "empty protected ledger")
+    required = {
+        "rel_path",
+        "qualname",
+        "kind",
+        "line",
+        "source_fragment_sha256",
+        "reason",
+        "owner",
+        "review_date",
+        "disposition",
+    }
+    today = date.today().isoformat()
     for row in rows:
+        require(isinstance(row, dict) and required <= set(row), "incomplete protected ledger row")
+        require(
+            row["disposition"] in {"keep_with_whitelist", "baseline_v022"},
+            "invalid ledger disposition",
+        )
+        require(
+            isinstance(row["review_date"], str)
+            and len(row["review_date"]) == 10
+            and row["review_date"] >= today,
+            "expired protected ledger row",
+        )
+        require(
+            all(isinstance(row[k], str) and row[k].strip() for k in ("reason", "owner", "kind")),
+            "empty protected ledger field",
+        )
         symbol = row["qualname"].split(".")[-1]
         actual = quality.resolve_qualname_and_fragment(files[row["rel_path"]], row["line"], symbol)
         require(actual == (row["qualname"], row["source_fragment_sha256"]), "fragment drift")
@@ -172,14 +201,26 @@ def scan_denylist(forbidden, items):
     return count, control
 
 
-def privacy(base, files, source):
-    """Scan the integrated tree under the candidate's policy and under the base's as well."""
+def privacy(base, files, source, custody_policy=None):
+    """Scan the integrated tree under the candidate's policy and under the base's as well.
+
+    When bootstrapping onto a base commit that predates privacy policy files, fall back to the
+    independently custody-approved policy directory (already byte-verified by ``policy()``).
+    """
+    policy_files = ("privacy-rules.toml", "privacy-allowlist.toml")
+    base_present = ["tools/" + name in base for name in policy_files]
+    require(all(base_present) or not any(base_present), "incomplete base privacy policy")
     with tempfile.TemporaryDirectory() as work:
         paths = {}
-        for label, tree in (("base", base), ("head", files)):
-            for name in ("privacy-rules.toml", "privacy-allowlist.toml"):
-                paths[label, name] = Path(work) / f"{label}-{name}"
-                paths[label, name].write_bytes(tree["tools/" + name])
+        for name in policy_files:
+            paths["head", name] = Path(work) / f"head-{name}"
+            paths["head", name].write_bytes(files["tools/" + name])
+            paths["base", name] = Path(work) / f"base-{name}"
+            if all(base_present):
+                paths["base", name].write_bytes(base["tools/" + name])
+            else:
+                require(custody_policy is not None, "base privacy policy missing without custody")
+                paths["base", name].write_bytes(quality.policy_file(custody_policy, name).read_bytes())
         command = [sys.executable, str(ROOT / "tools/privacy_guard.py")]
         command += ["--rules", paths["head", "privacy-rules.toml"]]
         command += ["--allowlist", paths["head", "privacy-allowlist.toml"]]
@@ -218,7 +259,7 @@ def scan(folder, custody, relay):
         expected,
         {**{k: doc[k] for k in expected if k in doc}, "policy_sha256": expected["policy_sha256"]},
     )
-    privacy(base, files, source)
+    privacy(base, files, source, custody / "policy")
     entries = inspect_archive_file(wheel)
     commits = [
         (rev, subprocess.check_output(["git", "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", rev], cwd=ROOT))

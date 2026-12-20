@@ -162,15 +162,36 @@ def test_proof_snapshot(spec, monkeypatch, age, active, status):
 def test_online(spec, monkeypatch):
     with listener(spec, monkeypatch) as (_, peer):
         assert observe(spec, False)[0] == 4
+        # Mismatched instance_id between proof.json and live listener cannot pass.
         io.persist(
             spec.root / "health/proof.json",
-            _health(time.time(), 1),
+            _health(time.time(), 1, instance_id="a" * 32),
+        )
+        code, rows = observe(spec, False, require_tools=["ping"])
+        assert code == 4 and rows["proof_drops"]["evidence"] == "proof_instance_mismatch"
+        io.persist(
+            spec.root / "health/proof.json",
+            _health(time.time(), 1, instance_id=(b"i" * 16).hex()),
         )
         assert observe(spec, False, require_tools=["ping"])[0] == 0
         assert observe(spec, False, require_tools=["other"])[0] == 2
         peer.fault = "tag"
         assert observe(spec, False)[0] == 2
-    assert list(map(len, peer.connections)) == [3, 3, 3, 1]
+    assert list(map(len, peer.connections)) == [3, 3, 3, 3, 1]
+
+
+def test_bus_busy_is_unknown(spec, monkeypatch):
+    from agent_bus_mcp import _schema as schema
+    from agent_bus_mcp._errors import Exit, ManagedError
+
+    setup_state(spec, monkeypatch)
+
+    def busy(_db):
+        raise ManagedError("bus_busy", Exit.OPERATION)
+
+    monkeypatch.setattr(schema, "inspect", busy)
+    code, rows = observe(spec)
+    assert code == 4 and rows["db"]["status"] == "unknown"
 
 
 def test_required_missing(spec, monkeypatch):
@@ -206,12 +227,12 @@ def test_blocked_marker(spec, monkeypatch):
     assert code == 1 and rows["storage"]["evidence"] == "storage_blocked"
 
 
-def _health(ts, active):
+def _health(ts, active, instance_id="a" * 32):
     return dict(
         v=1,
         ts=ts,
         generation=1,
-        instance_id="a" * 32,
+        instance_id=instance_id,
         active_connections=active,
         report_loss=False,
         saturated=False,

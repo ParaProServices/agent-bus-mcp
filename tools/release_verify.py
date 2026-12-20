@@ -305,8 +305,18 @@ def consume(path, ledger):
     path.write_bytes(canonical(ledger))
 
 
-def gate_evidence(folder, source, tree, recorded):
-    """Bind the release to the signed protected-gate receipt for this exact source tree.
+PROTECTED_CASES = frozenset(
+    {
+        "public",
+        "tests/test_v030_hygiene.py::test_private_denylist_receipt",
+        "paired",
+        "sealed",
+    }
+)
+
+
+def gate_evidence(folder, source, tree, wheel_sha, recorded):
+    """Bind the release to the signed protected-gate receipt for this exact source tree and wheel.
 
     The ledger names evidence by digest. Without this the digest is only checked for its shape,
     and the link between published bytes and the gate rests on the approvers alone.
@@ -317,7 +327,8 @@ def gate_evidence(folder, source, tree, recorded):
     identity = read(folder / "identity.json")
     require(path.is_file() and not path.is_symlink(), "gate evidence missing")
     require(not receipts.verify_receipt_file(path, profile="protected"), "gate evidence signature")
-    start = json.loads(path.read_bytes().splitlines()[0])
+    lines = path.read_bytes().splitlines()
+    start = json.loads(lines[0])
     require(
         start["input_sha256"] == hashlib.sha256(canonical(identity)).hexdigest()
         and start["ref"] == source
@@ -325,6 +336,13 @@ def gate_evidence(folder, source, tree, recorded):
         and identity["integrated_tree_sha"] == tree,
         "gate evidence is for another source",
     )
+    require(identity.get("artifact_sha256") == wheel_sha, "gate evidence is for another wheel")
+    passed = {
+        row["id"]
+        for row in (json.loads(line) for line in lines[1:-1])
+        if row.get("state") == "pass"
+    }
+    require(PROTECTED_CASES <= passed, "gate evidence missing protected cases")
     require(recorded == digest(path), "ledger names other gate evidence")
 
 
@@ -391,8 +409,13 @@ def verify(path, folder, phase):
         cwd=Path(__file__).resolve().parents[1],
         text=True,
     ).strip()
+    wheel_sha = doc["files"][next(name for name in doc["files"] if name.endswith(".whl"))]
     gate_evidence(
-        Path(os.environ["GATE_EVIDENCE"]), doc["source"], tree, ledger["body"]["evidence"]["protected-gate"]
+        Path(os.environ["GATE_EVIDENCE"]),
+        doc["source"],
+        tree,
+        wheel_sha,
+        ledger["body"]["evidence"]["protected-gate"],
     )
     provenance(path, folder, doc["source"])
     if phase != "prepare":

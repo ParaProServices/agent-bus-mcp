@@ -247,7 +247,17 @@ def policy_folder(tmp_path):
     for name in gate.quality.POLICY_NAMES:
         files["tools/" + name] = b"reviewed " + name.encode()
         (folder / name).write_bytes(files["tools/" + name])
-    row = dict(rel_path="src/agent_bus_mcp/x.py", line=1, qualname=qualname, source_fragment_sha256=fragment)
+    row = dict(
+        rel_path="src/agent_bus_mcp/x.py",
+        line=1,
+        qualname=qualname,
+        kind="function",
+        source_fragment_sha256=fragment,
+        reason="reviewed baseline entry",
+        owner="release-engineering",
+        review_date="2099-01-01",
+        disposition="baseline_v022",
+    )
     (folder / gate.quality.POLICY_LEDGER).write_bytes(matrix.canonical([row]))
     return files, folder
 
@@ -264,9 +274,42 @@ def test_policy_digest_is_one_function(tmp_path):
             gate.policy({**files, "tools/" + name: b"candidate edit"}, folder)
     with pytest.raises(ValueError, match="fragment drift"):
         gate.policy({**files, "src/agent_bus_mcp/x.py": b"def target():\n    return 2\n"}, folder)
+    row = matrix.read(folder / gate.quality.POLICY_LEDGER)[0]
+    (folder / gate.quality.POLICY_LEDGER).write_bytes(matrix.canonical([{k: row[k] for k in ("rel_path", "line", "qualname", "source_fragment_sha256")}]))
+    with pytest.raises(ValueError, match="incomplete protected ledger row"):
+        gate.policy(files, folder)
+    (folder / gate.quality.POLICY_LEDGER).write_bytes(matrix.canonical([{**row, "review_date": "2020-01-01"}]))
+    with pytest.raises(ValueError, match="expired protected ledger row"):
+        gate.policy(files, folder)
     (folder / gate.quality.POLICY_LEDGER).write_bytes(b"[]")
     with pytest.raises(ValueError, match="empty protected ledger"):
         gate.policy(files, folder)
+
+
+def test_privacy_bootstraps_from_custody_when_base_predates_policy(tmp_path, monkeypatch):
+    custody = tmp_path / "policy"
+    custody.mkdir()
+    rules = b"version = 1\n"
+    allow = b"version = 1\n"
+    (custody / "privacy-rules.toml").write_bytes(rules)
+    (custody / "privacy-allowlist.toml").write_bytes(allow)
+    head = {"tools/privacy-rules.toml": rules, "tools/privacy-allowlist.toml": allow}
+    seen = []
+
+    class _Done:
+        returncode = 0
+
+    def fake_run(cmd, **_kw):
+        seen.append(cmd)
+        return _Done()
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    gate.privacy({}, head, "a" * 40, custody)
+    assert len(seen) == 1 and "--base-rules" in seen[0] and "--base-allowlist" in seen[0]
+    with pytest.raises(ValueError, match="incomplete base privacy policy"):
+        gate.privacy({"tools/privacy-rules.toml": rules}, head, "a" * 40, custody)
+    with pytest.raises(ValueError, match="base privacy policy missing without custody"):
+        gate.privacy({}, head, "a" * 40, None)
 
 
 BASE_TREE = {

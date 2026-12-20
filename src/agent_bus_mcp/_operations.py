@@ -194,6 +194,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
             generation_key=lambda g: _generation.load_generation_view(root).get(g),
             key_is_live=lambda kid: bus.key_store.live_principal(kid) is not None,
             admission=admission, drops=admission.drops, offload=lambda fn, *a: _write_admission.non_db(bus, fn, *a),
+            instance_id=bytes.fromhex(policy.proof_drops.instance_id),
         )
         app = _listener.ManagedApp(bus.asgi_app, proof)
     except BaseException:

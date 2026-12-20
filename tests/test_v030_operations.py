@@ -111,6 +111,8 @@ def test_parser_streams(tmp_path: Path, monkeypatch: Any) -> None:
         ["admin", "refresh-pin", "--seat", "alpha"],
         ["admin", "restore", "--manifest", str(tmp_path / "m"), "--reconcile", str(tmp_path / "r"), "--inventory", str(tmp_path / "i")],
         ["admin", "verify-audit", "--", "--help"],
+        ["admin:backup", "--help"],
+        ["admin:verify-audit", "--json"],
     ):
         rc, out, err = _run_cli(bad)
         assert rc == 2, f"expected rc=2 for {bad}, got {rc} (out={out!r}, err={err!r})"
@@ -251,14 +253,22 @@ def test_serve_pre_import_scrub_and_quiet_signal_stop(tmp_path: Path) -> None:
     )
 
     kwargs: dict[str, Any] = {}
+    interpreter = sys.executable
+    extra_env = dict(polluted)
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        interpreter = getattr(sys, "_base_executable", None) or sys.executable
+        base_env = _subprocess_env()
+        paths = [entry for entry in sys.path if entry]
+        if base_env.get("PYTHONPATH"):
+            paths.insert(0, base_env["PYTHONPATH"])
+        extra_env["PYTHONPATH"] = os.pathsep.join(paths)
     proc = subprocess.Popen(
-        [sys.executable, str(probe_script), str(root), str(report_path)],
+        [interpreter, str(probe_script), str(root), str(report_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=_subprocess_env(polluted),
+        env=_subprocess_env(extra_env),
         **kwargs,
     )
     try:

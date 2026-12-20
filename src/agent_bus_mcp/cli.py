@@ -256,7 +256,7 @@ def _handle_help(args: list[str], out_s: Any) -> bool:
             out_s.write(_command_help("admin", args[1]))
             return True
         return False
-    if cmd in _SPECS and any(t in ("-h", "--help") for t in args[1:]):
+    if ":" not in cmd and cmd in _SPECS and any(t in ("-h", "--help") for t in args[1:]):
         out_s.write(_command_help(cmd))
         return True
     return False
@@ -298,7 +298,7 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             return 0
         meta = (identity or _identity.guard)()
         sub, key, tail = (args[1], f"admin:{args[1]}", args[2:]) if cmd == "admin" and len(args) >= 2 else (None, cmd, args[1:])
-        if key not in _SPECS:
+        if ":" in cmd or key not in _SPECS:
             raise _UsageError
         opts = _parse_opts(_SPECS[key], tail)
         _validate_cmd(key, opts)
