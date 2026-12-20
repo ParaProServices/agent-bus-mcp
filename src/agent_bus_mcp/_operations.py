@@ -161,6 +161,8 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
             raise ManagedError("schema_invalid", 2)
         with _schema.inspect(root / "bus.db") as conn:
             _paths.validate(profile, root, _schema.epoch_of(conn))
+        if not profile.get("seats"):
+            raise ManagedError("no_live_keys", 2)
     sock = _listener.bind_listener(profile["bus"], backlog=32)
     bound = _listener.bound_authority(sock)
     host, port = _listener.parse_authority(bound)
@@ -168,13 +170,17 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
     policy = _write_admission.WriteAdmission(admission=admission, checkpoint_dir=Path(audit_checkpoint_dir) if audit_checkpoint_dir else None)
     try:
         with _write_admission._managed_context(policy):
+            from . import auth_server as auth
             from . import server as srv
-            cfg = srv.resolve_server_config(
-                host=host, port=port, db_path=root / "bus.db", auth_keys_path=root / "auth/auth_keys.json",
-                is_explicit_keys=True, explicit_mode="enforce", log_dir=root / "audit", check_key_file_perms=True,
-                broadcast_inboxes=profile["broadcast_inboxes"], read_byte_budget=profile["read_byte_budget"],
-            )
-            bus = srv._build_instance_from_config(cfg)
+            try:
+                cfg = srv.resolve_server_config(
+                    host=host, port=port, db_path=root / "bus.db", auth_keys_path=root / "auth/auth_keys.json",
+                    is_explicit_keys=True, explicit_mode="enforce", log_dir=root / "audit", check_key_file_perms=True,
+                    broadcast_inboxes=profile["broadcast_inboxes"], read_byte_budget=profile["read_byte_budget"],
+                )
+                bus = srv._build_instance_from_config(cfg)
+            except auth.BusAuthConfigError as exc:
+                raise ManagedError("auth_config_invalid", 2) from exc
         _configure_serve_logging()
         if policy.stopped.is_set():
             policy.abort()
@@ -183,15 +189,10 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
             return 1
         admission.bucket = _BucketSink(bus.anon_reject_bucket)
         admission.drops = _DropSink(policy.proof_drops)
-
-        def _live(kid: str) -> bool:
-            with policy.registry_lock:
-                bus.key_store.reload()
-                return bus.key_store.live_principal(kid) is not None
-
         proof = _listener.ListenerProof(
             bound=bound, bus_epoch=bytes.fromhex(profile["bus_epoch"]),
-            generation_key=lambda g: _generation.load_generation_view(root).get(g), key_is_live=_live,
+            generation_key=lambda g: _generation.load_generation_view(root).get(g),
+            key_is_live=lambda kid: bus.key_store.live_principal(kid) is not None,
             admission=admission, drops=admission.drops, offload=lambda fn, *a: _write_admission.non_db(bus, fn, *a),
         )
         app = _listener.ManagedApp(bus.asgi_app, proof)
