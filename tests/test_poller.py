@@ -455,7 +455,7 @@ def test_poller_cli_emits_poll_failing_after_threshold(
             "2",
         ]
     )
-    # Both cycles failed, so the bounded run reports it (lex-cli-11 S1).
+    # Both cycles failed, so the bounded run reports it (review S1).
     assert rc == poller.EXIT_POLL_ERROR
     log_text = (bus_dir / "buswatch-agent-down-tethered.log").read_text(encoding="utf-8")
     assert "POLL FAILING:" in log_text
@@ -1196,7 +1196,7 @@ def test_n5_poll_failing_lines_rotate_the_log(
             "30",
         ]
     )
-    # Every cycle timed out, so the bounded run reports it (lex-cli-11 S1).
+    # Every cycle timed out, so the bounded run reports it (review S1).
     assert rc == poller.EXIT_POLL_ERROR
     log = bus_dir / "buswatch-agent-a-tethered.log"
     assert (bus_dir / "buswatch-agent-a-tethered.log.1").is_file()
@@ -2310,7 +2310,7 @@ def _scripted_inbox(monkeypatch: pytest.MonkeyPatch, outcomes: list[bool]) -> No
 def test_s1_bounded_run_whose_final_cycle_failed_exits_poll_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """lex-cli-11 S1: ``--max-polls`` exited 0 even when every cycle failed, so a supervisor
+    """review S1: ``--max-polls`` exited 0 even when every cycle failed, so a supervisor
     read a dead bus as healthy. A bounded run now reports its final cycle: it exits
     EXIT_POLL_ERROR when that cycle failed, and 0 when it succeeded (a transient failure
     that recovered is not the bus's current state)."""
@@ -2345,7 +2345,7 @@ def test_s1_bounded_run_whose_final_cycle_failed_exits_poll_error(
 def test_s2_poll_failing_backs_off_and_resets_after_a_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """lex-cli-11 S2: POLL FAILING matches exit_wake's DEFAULT_PATTERN, so every line wakes
+    """review S2: POLL FAILING matches exit_wake's DEFAULT_PATTERN, so every line wakes
     the seat, and it was written every --fail-threshold cycles (about every 15 s at the
     defaults). It now backs off: at the threshold, then at threshold x 2, x 4, ... up to
     x 64, and then every threshold x 64 cycles. A successful cycle still resets the streak,
@@ -2383,7 +2383,7 @@ def test_s2_poll_failing_backs_off_and_resets_after_a_success(
 
 
 def test_s3_a_key_claims_only_its_own_seat_and_machine_inbox(tmp_path: Path) -> None:
-    """lex-cli-11 S3: in enforce mode a key may claim only its own seat, plus its own
+    """review S3: in enforce mode a key may claim only its own seat, plus its own
     machine broadcast inbox for the ID-only tools (auth_server allowed_match); anything
     else is agent_mismatch with an alarm audit row, on every cycle. The keyed docs must
     say to mint the service key with --seat equal to --agent."""
@@ -2460,7 +2460,7 @@ def test_s3_a_key_claims_only_its_own_seat_and_machine_inbox(tmp_path: Path) -> 
 
 
 def test_n1_docs_say_an_unparseable_state_file_is_replaced() -> None:
-    """lex-cli-11 N1: only an OS read error leaves the state file untouched (exit 2); a file
+    """review N1: only an OS read error leaves the state file untouched (exit 2); a file
     that reads but does not parse is treated as missing and replaced by the startup save."""
     doc = " ".join(_DOC.read_text(encoding="utf-8").split())
     assert "does not parse is treated as missing" in doc
@@ -2469,7 +2469,7 @@ def test_n1_docs_say_an_unparseable_state_file_is_replaced() -> None:
 def test_n2_unopenable_instance_lock_is_a_configuration_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """lex-cli-11 N2: exit_wake.acquire_instance_lock returns (True, None) when the lock file
+    """review N2: exit_wake.acquire_instance_lock returns (True, None) when the lock file
     cannot be opened, printing "running unlocked"; the poller then exited 5 ("already
     running"), contradicting both that message and the truth. It now exits 2 and says it
     does not run unlocked (two pollers would race one state file and log)."""
@@ -2489,7 +2489,7 @@ def test_n2_unopenable_instance_lock_is_a_configuration_error(
     ],
 )
 def test_n3_out_of_range_counts_exit_2(tmp_path: Path, flag: list[str]) -> None:
-    """lex-cli-11 N3: --max-polls 0 still ran a cycle, and a negative --max-log-bytes or
+    """review N3: --max-polls 0 still ran a cycle, and a negative --max-log-bytes or
     --fail-threshold silently meant "off". They are refused like --interval and --timeout;
     0 stays the documented "off" for the latter two."""
     dead = f"http://127.0.0.1:{_free_port()}/mcp"  # never the host's real bus
@@ -2502,7 +2502,7 @@ def test_n3_out_of_range_counts_exit_2(tmp_path: Path, flag: list[str]) -> None:
 
 
 def test_n4_bus_dir_that_is_a_file_exits_2(tmp_path: Path) -> None:
-    """lex-cli-11 N4: a --bus-dir naming a file raised an uncaught mkdir error (traceback,
+    """review N4: a --bus-dir naming a file raised an uncaught mkdir error (traceback,
     exit 1). It is a configuration error: exit 2."""
     not_a_dir = tmp_path / "file"
     not_a_dir.write_text("x", encoding="utf-8")
@@ -2518,7 +2518,7 @@ def test_n4_bus_dir_that_is_a_file_exits_2(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a POSIX rename replaces an open file")
 def test_q2_atomic_write_retries_while_a_reader_holds_the_target(tmp_path: Path) -> None:
-    """lex-cli-11 open question 2, answered: on Windows ``os.replace`` onto a file another
+    """review open question 2, answered: on Windows ``os.replace`` onto a file another
     handle holds open (as ``watcher_live``'s ``read_text`` does, for a moment) fails with
     PermissionError (winerror 5), and the poller writes its watcher lock once, at startup,
     with no retry, so a waiter reading the lock at that instant made the daemon exit 1.

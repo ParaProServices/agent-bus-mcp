@@ -68,7 +68,7 @@ MIN_TIMEOUT_S = 0.2
 MAX_TIMEOUT_S = 3600.0
 DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
-#: POLL FAILING backs off to once every this many times --fail-threshold (lex-cli-11 S2).
+#: POLL FAILING backs off to once every this many times --fail-threshold (review S2).
 #: Every alert wakes the seat (it matches exit_wake.DEFAULT_PATTERN), so a flat
 #: re-alert cost one LLM turn per threshold cycles of outage: about 240 per hour at the
 #: defaults. At 64 the steady state is one alert per 192 cycles (about 16 minutes at
@@ -957,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_USAGE
     # 0 is the documented "off" for rotation and the alert; a negative value only ever
-    # meant "off" by accident, and --max-polls 0 still ran a cycle (lex-cli-11 N3).
+    # meant "off" by accident, and --max-polls 0 still ran a cycle (review N3).
     if (
         args.max_log_bytes < 0
         or args.fail_threshold < 0
@@ -979,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     bus_dir = Path(args.bus_dir)
     try:
         bus_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:  # a regular file, say (lex-cli-11 N4)
+    except OSError as exc:  # a regular file, say (review N4)
         print(f"[buspoller] --bus-dir {bus_dir} is not a usable directory: {exc}", file=sys.stderr)
         return EXIT_USAGE
     log_path = Path(args.log) if args.log else (bus_dir / f"buswatch-{args.agent}-tethered.log")
