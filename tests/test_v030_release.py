@@ -357,6 +357,7 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     sdist_path = dist_dir / "agent_bus_server-0.3.0.tar.gz"
     whl_path.write_bytes(b"wheel-bytes")
     sdist_path.write_bytes(b"sdist-bytes")
+    (dist_dir / "server.json").write_bytes((Path(release.__file__).resolve().parents[1] / "server.json").read_bytes())
     whl_sha = release.digest(whl_path)
     man_path = tmp_path / "manifest.json"
     man_path.write_bytes(release.canonical(release.manifest(dist_dir, real_source, "1")))

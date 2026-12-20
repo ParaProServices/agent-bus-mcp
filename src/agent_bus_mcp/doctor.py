@@ -38,8 +38,7 @@ def _live(add, root, seat, role, tools, offline):
             try:
                 client.request()
             finally:
-                if client.proof:
-                    live_instance = client.proof[3]
+                live_instance = client.last_proof_instance
     except OSError:
         add("proof","fail","upstream_connection_lost")
         return False, None

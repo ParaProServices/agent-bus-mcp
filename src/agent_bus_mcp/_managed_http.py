@@ -283,6 +283,7 @@ class ManagedClient:
         self.required = frozenset(required)
         self.lock = threading.RLock()
         self.connection = None
+        self.last_proof_instance = None
         self.close()
 
     def __enter__(self):
@@ -357,7 +358,9 @@ class ManagedClient:
             self.connection = _Connection(creds.bound)
         except OSError:
             raise _Failure("listener_unverified") from None
+        self.last_proof_instance = None
         self.proof = _prove(self.connection, creds, deadline)
+        self.last_proof_instance = self.proof[3]
         self.state = "proven"
         who_id, list_id = secrets.token_hex(16), secrets.token_hex(16)
         who = wire.encode(
