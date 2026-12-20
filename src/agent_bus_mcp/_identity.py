@@ -181,6 +181,22 @@ def _scan_path_collisions(
     return warnings, shadowed
 
 
+def _collect_sources(pkg_path: Path, cli_path: Path, *, include_loaded: bool) -> list[Path]:
+    seen: dict[str, Path] = {}
+    candidates: list[Path] = [pkg_path, cli_path]
+    if pkg_path.parent.is_dir():
+        candidates.extend(sorted(pkg_path.parent.glob("*.py")))
+    if include_loaded:
+        for name, mod in list(sys.modules.items()):
+            if name == "agent_bus_mcp" or name.startswith("agent_bus_mcp."):
+                mod_file = getattr(mod, "__file__", None)
+                if isinstance(mod_file, str) and mod_file.endswith(".py"):
+                    candidates.append(Path(mod_file))
+    for path in candidates:
+        seen.setdefault(_norm_path(path), path)
+    return list(seen.values())
+
+
 def guard(
     argv0: str | None = None, *, path_env: str | None = None, distributions: Iterable[Any] | None = None,
     script_dir: Path | None = None, package_file: Path | None = None, cli_file: Path | None = None,
@@ -192,7 +208,7 @@ def guard(
     record = _parse_record(dist)
     pkg_path = Path(package_file) if package_file is not None else Path(_PKG_FILE)
     cli_path = Path(cli_file) if cli_file is not None else (pkg_path.parent / "cli.py")
-    _verify_sources(record, (pkg_path, cli_path))
+    _verify_sources(record, _collect_sources(pkg_path, cli_path, include_loaded=package_file is None))
     launcher = _find_owned_launcher(Path(script_dir) if script_dir is not None else Path(sysconfig.get_path("scripts") or ""), record)
     launcher_norm = _norm_path(launcher)
     path_dirs = [Path(p) for p in (os.environ.get("PATH", "") if path_env is None else path_env).split(os.pathsep) if p]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -69,11 +70,31 @@ def _ok(changed: bool, result: Any) -> tuple[int, dict[str, Any]]:
     return 0, {"v": 1, "ok": True, "changed": changed, "result": result}
 
 
+def _configure_serve_logging() -> None:
+    """Suppress routine console logs during managed serve while leaving file audit loggers intact."""
+    prefixes = ("mcp", "uvicorn", "starlette", "anyio", "httpx", "httpcore", "bus_auth_server")
+    names = {"", *prefixes}
+    for existing in list(logging.root.manager.loggerDict):
+        if any(existing == p or existing.startswith(f"{p}.") for p in prefixes):
+            names.add(existing)
+    for name in names:
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
+                logger.removeHandler(handler)
+        if not any(isinstance(h, logging.NullHandler) for h in logger.handlers):
+            logger.addHandler(logging.NullHandler())
+        if name:
+            logger.propagate = False
+
+
 def _spec(root: Path, opts: dict[str, Any]) -> _bootstrap.Spec:
     kw: dict[str, Any] = {}
-    for k in ("bus", "security_alert_recipients", "dark_reader_notify", "read_byte_budget"):
+    for k in ("bus", "dark_reader_notify", "read_byte_budget"):
         if opts.get(k) is not None:
             kw[k] = opts[k]
+    if opts.get("security_alert_recipients") is not None:
+        kw["security_alert_recipients"] = list(opts["security_alert_recipients"])
     if opts.get("audit_checkpoint_dir") is not None:
         kw["audit_checkpoint_dir"] = Path(opts["audit_checkpoint_dir"])
     return _bootstrap.Spec(root, **kw)
@@ -86,20 +107,26 @@ def run_init(root: Path, opts: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 
 def run_setup(root: Path, opts: dict[str, Any], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     apply, role = bool(opts.get("apply")), str(opts.get("role", "seat"))
+    warnings = [str(w) for w in meta.get("collisions", ())]
     if opts.get("refresh_pin"):
-        return _ok(apply, _generation.refresh_pin(root, seat=opts["seat"], role=role, apply=apply))
-    host_cfg = _host_config.HostConfig(
-        path=Path(opts["host_config"]), executable=Path(str(meta["executable"])),
-        installed_sha256=str(meta["installed_sha256"]),
-        profile=None if opts.get("state_root") else opts.get("profile", "default"),
-        harness=str(opts["harness"]), confirm_host_closed=bool(opts.get("confirm_host_closed")),
-        expected_host_sha256=opts.get("expected_host_sha256"), host_replan=bool(opts.get("host_replan")),
-    ) if opts.get("host_config") else None
-    res = _enrollment.setup(
-        _spec(root, opts), seat=opts["seat"], role=role, tools=opts.get("tools"), expires_in=opts.get("expires_in"),
-        adopt=opts.get("adopt"), host=host_cfg, remove=bool(opts.get("remove")), apply=apply, offline=bool(opts.get("offline")),
-    )
-    return _ok(apply, res)
+        rc, payload = _ok(apply, _generation.refresh_pin(root, seat=opts["seat"], role=role, apply=apply))
+    else:
+        host_cfg = _host_config.HostConfig(
+            path=Path(opts["host_config"]), executable=Path(str(meta["executable"])),
+            installed_sha256=str(meta["installed_sha256"]),
+            profile=None if opts.get("state_root") else opts.get("profile", "default"),
+            harness=str(opts["harness"]), confirm_host_closed=bool(opts.get("confirm_host_closed")),
+            expected_host_sha256=opts.get("expected_host_sha256"), host_replan=bool(opts.get("host_replan")),
+        ) if opts.get("host_config") else None
+        adopt = Path(opts["adopt"]) if opts.get("adopt") else None
+        res = _enrollment.setup(
+            _spec(root, opts), seat=opts["seat"], role=role, tools=opts.get("tools"), expires_in=opts.get("expires_in"),
+            adopt=adopt, host=host_cfg, remove=bool(opts.get("remove")), apply=apply, offline=bool(opts.get("offline")),
+        )
+        rc, payload = _ok(apply, res)
+    if warnings:
+        payload["warnings"] = warnings
+    return rc, payload
 
 
 def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -111,7 +138,7 @@ def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str
         ids, report = res
         return _ok(False, {"planned": True, "ids": ids, "report": report})
     if sub == "restore":
-        inv = _private_io.read(Path(opts["inventory"]) if opts.get("inventory") else root / "backups/inventory.json")
+        inv = _private_io.read(root / "backups/inventory.json")
         return _ok(apply, _restore.restore(root, Path(opts["manifest"]), Path(opts["reconcile"]), inv, apply=apply))
     if sub == "verify-audit":
         if apply and not opts.get("resume"):
@@ -120,16 +147,14 @@ def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str
         return _ok(do_apply, _audit_health.reconcile(root / "bus.db", root / "audit", checkpoint_dir=Path(profile["audit_checkpoint_dir"]), apply=do_apply))
     if sub == "rotate-listener-key" and opts.get("retire") is None:
         return _ok(apply, _generation.rotate_listener_key(root, target_gen=opts["to"], apply=apply))
-    if sub in ("rotate-listener-key", "retire-listener-key"):
-        gen = opts["retire"] if sub == "rotate-listener-key" else opts["generation"]
-        return _ok(apply, _generation.retire_listener_key(root, generation=gen, apply=apply, force=bool(opts.get("force"))))
-    if sub == "refresh-pin":
-        return _ok(apply, _generation.refresh_pin(root, seat=opts["seat"], role=str(opts.get("role", "seat")), apply=apply))
+    if sub == "rotate-listener-key":
+        return _ok(apply, _generation.retire_listener_key(root, generation=opts["retire"], apply=apply, force=bool(opts.get("force"))))
     raise ManagedError("unknown_admin_command", 2)
 
 
 def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
     scrub_serve_env()
+    _configure_serve_logging()
     with _private_io.pinned(root):
         profile = _private_io.read(root / "profile.json")
         if _schema.preflight(root / "bus.db") != 1:
@@ -150,6 +175,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
                 broadcast_inboxes=profile["broadcast_inboxes"], read_byte_budget=profile["read_byte_budget"],
             )
             bus = srv._build_instance_from_config(cfg)
+        _configure_serve_logging()
         if policy.stopped.is_set():
             policy.abort()
             bus.close()

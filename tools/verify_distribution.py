@@ -10,6 +10,7 @@ import csv
 import email
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from typing import Any
 EXPECTED_DIST = "agent-bus-server"
 EXPECTED_VERSION = "0.3.0"
 EXPECTED_SCHEMA_URL = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+EXPECTED_SCHEMA_BYTES = 22090
+EXPECTED_SCHEMA_SHA256 = "3fba09590c99f61735d234822279f4223fab9e300c0a81e81c91ab62a4114de0"
 EXPECTED_MCP_NAME = "io.github.ParaProServices/agent-bus-server"
 EXPECTED_REPO_URL = "https://github.com/ParaProServices/agent-bus-mcp"
 MCP_PROOF_LINE = f"mcp-name: {EXPECTED_MCP_NAME}"
@@ -114,20 +117,35 @@ def verify_server_manifest(
             errors.append("manifest:env_vars_mismatch")
     if schema_path is not None:
         raw = schema_path.read_bytes()
-        if toolchain_lock:
-            pin = toolchain_lock.get("mcp_registry_schema", {})
-            if pin.get("bytes") and len(raw) != int(pin["bytes"]):
-                errors.append("schema:byte_length_mismatch")
-            if pin.get("sha256") and _sha256_hex(raw) != str(pin["sha256"]):
-                errors.append("schema:sha256_mismatch")
-        from jsonschema.validators import validator_for
+        pin = (toolchain_lock or {}).get("mcp_registry_schema", {})
+        exp_bytes = int(pin.get("bytes", EXPECTED_SCHEMA_BYTES))
+        exp_sha = str(pin.get("sha256", EXPECTED_SCHEMA_SHA256))
+        digest_ok = True
+        if len(raw) != exp_bytes:
+            errors.append("schema:byte_length_mismatch")
+            digest_ok = False
+        if _sha256_hex(raw) != exp_sha:
+            errors.append("schema:sha256_mismatch")
+            digest_ok = False
+        if digest_ok:
+            from jsonschema.validators import validator_for
 
-        schema = json.loads(raw.decode("utf-8"))
-        cls = validator_for(schema)
-        cls.check_schema(schema)
-        for err in cls(schema).iter_errors(manifest):
-            errors.append(f"schema:{err.message}")
+            schema = json.loads(raw.decode("utf-8"))
+            cls = validator_for(schema)
+            cls.check_schema(schema)
+            for err in cls(schema).iter_errors(manifest):
+                errors.append(f"schema:{err.message}")
     return errors
+
+
+def _resolve_schema_path(repo: Path, explicit: Path | None) -> Path | None:
+    if explicit is not None:
+        return explicit
+    env_schema = os.environ.get("AGENT_BUS_REGISTRY_SCHEMA", "").strip()
+    if env_schema:
+        return Path(env_schema)
+    local_pin = repo / "tools" / "server.schema.json"
+    return local_pin if local_pin.is_file() else None
 
 
 def verify_tree_metadata(repo: Path, rev: str, *, schema_path: Path | None = None) -> tuple[list[str], dict[str, Any]]:
@@ -159,8 +177,12 @@ def verify_tree_metadata(repo: Path, rev: str, *, schema_path: Path | None = Non
         errors.append("plugin:unexpected_version_bump")
     lock = json.loads(_read_rev_file(repo, rev, "tools/toolchain.lock.json").decode("utf-8"))
     manifest = json.loads(_read_rev_file(repo, rev, "server.json").decode("utf-8"))
-    errors.extend(verify_server_manifest(manifest, schema_path=schema_path, toolchain_lock=lock))
-    return errors, {"version": EXPECTED_VERSION, "scripts": len(EXPECTED_SCRIPTS), "deps": list(EXPECTED_DEPS)}
+    resolved_schema = _resolve_schema_path(repo, schema_path)
+    errors.extend(verify_server_manifest(manifest, schema_path=resolved_schema, toolchain_lock=lock))
+    return errors, {
+        "version": EXPECTED_VERSION, "scripts": len(EXPECTED_SCRIPTS),
+        "deps": list(EXPECTED_DEPS), "schema_verified": resolved_schema is not None,
+    }
 
 
 def _norm_req(raw: str) -> tuple[str, frozenset[str]]:

@@ -90,23 +90,27 @@ pip install agent-bus-server==0.3.0
 # Preinstall / readback verification
 agent-bus-server --version   # prints 0.3.0
 
-# 2. Initialize a managed profile and enroll two seats (dry-run by default; pass --apply)
+# 2. Initialize a managed profile and enroll two seats offline (dry-run by default; pass --apply)
 agent-bus-server init --profile team --bus 127.0.0.1:8765 --apply --json
-agent-bus-server setup --profile team --seat alpha --apply --json
-agent-bus-server setup --profile team --seat beta  --apply --json
+agent-bus-server setup --profile team --seat alpha --offline --apply --json
+agent-bus-server setup --profile team --seat beta  --offline --apply --json
 
 # 3. Start the managed loopback listener (scrubs inherited AGENT_BUS_* and proxy env vars)
 agent-bus-server serve --profile team
 
-# 4. In another shell, prove two-seat connectivity and run a complete task lifecycle
+# 4. In another shell, prove two-seat connectivity and run a complete idempotent task lifecycle
 AGENT_BUS_SEAT=alpha agent-bus-server doctor --profile team --seat alpha --json
 AGENT_BUS_SEAT=alpha agent-bus-server proxy  --profile team --seat alpha --check
 printf 'Verify release notes' | AGENT_BUS_SEAT=alpha agent-bus-server send --profile team \
-  --to beta --subject "check-notes" --body-stdin --json
-AGENT_BUS_SEAT=beta  agent-bus-server read --profile team --json
-AGENT_BUS_SEAT=beta  agent-bus-server ack  --profile team --id 1 --json
+  --to beta --subject "check-notes" --idempotency-key rel-notes-1 --notify-on-complete --body-stdin --json
+# Safe retry with the same idempotency key returns the original message_id with duplicate=true:
+printf 'Verify release notes' | AGENT_BUS_SEAT=alpha agent-bus-server send --profile team \
+  --to beta --subject "check-notes" --idempotency-key rel-notes-1 --notify-on-complete --body-stdin --json
+# Use the returned message_id (for example MSG_ID=1):
+AGENT_BUS_SEAT=beta  agent-bus-server read --profile team --id "$MSG_ID" --json
+AGENT_BUS_SEAT=beta  agent-bus-server ack  --profile team --id "$MSG_ID" --json
 printf 'Verified' | AGENT_BUS_SEAT=beta agent-bus-server complete --profile team \
-  --id 1 --result-stdin --json
+  --id "$MSG_ID" --result-stdin --json
 ```
 
 **Clean stop and offline recovery:** stop `agent-bus-server serve` cleanly with `SIGTERM`
@@ -118,12 +122,19 @@ blocked until offline audit reconciliation completes:
 agent-bus-server admin verify-audit --profile team --resume --apply --json
 ```
 
-**Host JSON config maintenance & cleanup:** to wire a closed MCP host JSON file safely
-without overwriting concurrent host edits, pass `--harness json --host-config <ABS_PATH>
---confirm-host-closed --expected-host-sha256 <SHA256>` to `setup --seat <S> --apply` (use
-`--host-replan` with a fresh expected digest if the file changed). To revoke a seat
-offline and clean up its credentials and host entry, run
-`agent-bus-server setup --profile team --seat beta --remove --apply --json`.
+**Host JSON config maintenance & cleanup:** host JSON config files must be owner-only
+(`0600` on POSIX; protected non-inherited owner DACL on Windows). To wire a closed MCP
+host JSON file safely without overwriting concurrent host edits, pass
+`--harness json --host-config <ABS_PATH> --confirm-host-closed --expected-host-sha256 <SHA256>`
+to `setup --seat <S> --apply` (use `--host-replan` with a fresh expected digest if the
+file changed). To revoke a seat offline and clean up its credentials and host entry, pass
+the matching host options with `--remove`:
+
+```bash
+agent-bus-server setup --profile team --seat beta --remove \
+  --harness json --host-config <ABS_PATH> --confirm-host-closed \
+  --expected-host-sha256 <SHA256> --apply --json
+```
 
 **Security notes:**
 - **Token-first risk:** never place bearer tokens on command lines, in shared shell
