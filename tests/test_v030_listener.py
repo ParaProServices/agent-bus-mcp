@@ -4225,7 +4225,9 @@ async def bus(scope, receive, send):
             if mode == "early":  # the signal lands while Uvicorn is still starting
                 signal.raise_signal(getattr(signal, sys.argv[3]))
             await send({"type": "lifespan.startup.complete"})
-            (out / "started").write_text(lst.bound_authority(sock))
+            tmp = out / "started.tmp"
+            tmp.write_text(lst.bound_authority(sock))
+            tmp.replace(out / "started")
         else:
             (out / "inner_shutdown").write_text("1")
             await send({"type": "lifespan.shutdown.complete"})
