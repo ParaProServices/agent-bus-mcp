@@ -787,7 +787,9 @@ def scan_release(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_tools = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description="Structural privacy boundary scanner.")
+    parser = argparse.ArgumentParser(
+        description="Structural privacy boundary scanner.", allow_abbrev=False
+    )
     parser.add_argument("--repo", default=".", help="Git repository root.")
     parser.add_argument("--rules", default=str(default_tools / "privacy-rules.toml"))
     parser.add_argument("--allowlist", default=str(default_tools / "privacy-allowlist.toml"))

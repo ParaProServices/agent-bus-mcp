@@ -89,8 +89,8 @@ def proof(data, now):
     known = type(active) is int and active >= 0
     if data.get("report_loss") or data.get("saturated") or (known and active > 256):
         return "fail", "proof_health"
+    if (known and active == 256) or any(data.get("totals", {}).values()):
+        return "warn", "proof_pressure"
     if not known:
         return "unknown", "connections_unknown"
-    if active == 256 or any(data.get("totals", {}).values()):
-        return "warn", "proof_pressure"
     return "pass", "proof_current"
