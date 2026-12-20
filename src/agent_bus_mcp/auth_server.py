@@ -61,7 +61,7 @@ try:
 except ImportError:  # pragma: no cover -- FastMCP depends on pydantic_core
     _pydantic_core = None
 
-from agent_bus_mcp import auth_client
+from agent_bus_mcp import _write_admission, auth_client
 from agent_bus_mcp._credentials import credential_shape
 
 _LOGGER = logging.getLogger("bus_auth_server")
@@ -1007,6 +1007,15 @@ class AuthKeyStore:
         self._on_defensive_revocation = on_defensive_revocation
         self._stamp: tuple[int, int, int, int, int] | None = None
         self._records: dict[str, _KeyRecord] = {}
+        if _write_admission.constructing():
+            def live_principal(kid: str, now: float | None = None) -> Principal | None:
+                """Inspect only the loaded snapshot. Do not reload or update counters."""
+                rec = self._records.get(kid)
+                if rec and self._is_active(rec, time.time() if now is None else now):
+                    return rec.principal
+                return None
+
+            self.live_principal = live_principal
         self._reserved_service_seats: frozenset[str] = frozenset()
         self.last_reload_error: str | None = None
         if self._path is not None:
@@ -1891,7 +1900,7 @@ class _SanitizedAuditLogger:
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO)
         logger.propagate = False
-        handler = _Mode0600RotatingFileHandler(
+        handler = _write_admission.handler_type(_Mode0600RotatingFileHandler)(
             path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
@@ -2236,6 +2245,7 @@ class _ScopeFilteredFastMCP(FastMCP):
             out.append(tool.model_copy(update=updates) if updates else tool)
         return out
 
+    @_write_admission.managed_dispatch
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         args_dict = arguments if isinstance(arguments, dict) else {}
         ctx = _AUTH_CTX.get()
@@ -2525,12 +2535,13 @@ class BusAuthMiddleware:
             scope_peer_ip = (
                 str(raw_client[0]) if raw_client and len(raw_client) >= 1 else None
             )
-            self._emit_tripwire_alarm(
+            await _write_admission.non_db(
+                self.instance, self._emit_tripwire_alarm,
                 {
                     "event": "unsupported_asgi_scope",
                     "ts": time.time(),
                     "scope_type": str(scope_type)[:64],
-                    "auth_mode": self.instance.effective_mode,
+                    "auth_mode": await _write_admission.non_db(self.instance, lambda: self.instance.effective_mode),
                     "peer_ip": scope_peer_ip,
                 }
             )
@@ -2558,7 +2569,7 @@ class BusAuthMiddleware:
             raw_inst if raw_inst and CLIENT_INSTANCE_RE.fullmatch(raw_inst) else None
         )
         correlation_id = str(uuid.uuid4())
-        mode = self.instance.effective_mode
+        mode = await _write_admission.non_db(self.instance, lambda: self.instance.effective_mode)
 
         # Undeclared-tunnel tripwire (Design §5.2): in off/shadow modes, reject
         # non-loopback peer IPs with 403, non-loopback/missing/duplicate Host
@@ -2566,7 +2577,8 @@ class BusAuthMiddleware:
         # invoking FastMCP or touching SQLite.
         if mode in ("off", "shadow"):
             if not peer_ip or not _is_loopback_ip(peer_ip):
-                self._emit_tripwire_alarm(
+                await _write_admission.non_db(
+                    self.instance, self._emit_tripwire_alarm,
                     {
                         "event": "undeclared_tunnel_non_loopback_peer",
                         "ts": time.time(),
@@ -2583,7 +2595,8 @@ class BusAuthMiddleware:
                 return
 
             if host_header is None or not _is_loopback_host_header(host_header):
-                self._emit_tripwire_alarm(
+                await _write_admission.non_db(
+                    self.instance, self._emit_tripwire_alarm,
                     {
                         "event": "undeclared_tunnel_non_loopback_host",
                         "ts": time.time(),
@@ -2604,7 +2617,8 @@ class BusAuthMiddleware:
                 hdr for hdr in PROXY_FORWARDING_HEADERS if hdr in header_lists
             )
             if matched_forwarding:
-                self._emit_tripwire_alarm(
+                await _write_admission.non_db(
+                    self.instance, self._emit_tripwire_alarm,
                     {
                         "event": "undeclared_tunnel_forwarding_header",
                         "ts": time.time(),
@@ -2625,7 +2639,8 @@ class BusAuthMiddleware:
         if len(auth_vals) > 1:
             principal, auth_status = None, "malformed_token"
         else:
-            principal, auth_status = self.instance.key_store.verify_bearer(
+            principal, auth_status = await _write_admission.non_db(
+                self.instance, _write_admission.verify_header, self.instance,
                 auth_vals[0] if auth_vals else None
             )
         ctx = AuthContext(
@@ -2647,7 +2662,8 @@ class BusAuthMiddleware:
                 and auth_status == "missing_token"
                 and "text/event-stream" not in accept
             )
-            self.instance.anon_rejections.record(
+            await _write_admission.non_db(
+                self.instance, self.instance.anon_rejections.record,
                 auth_result="probe_406" if is_liveness_probe else auth_status,
                 peer_ip=peer_ip,
             )
@@ -2689,6 +2705,8 @@ class BusAuthMiddleware:
             return
 
         if principal is not None:
+            if self.instance.admission is not None:
+                self.instance.admission.mark_authenticated(scope["client"])
             if not self.instance.per_key_limiter.allow(principal.key_id):
                 await self._send_json(
                     send,
@@ -2703,7 +2721,8 @@ class BusAuthMiddleware:
                 or not _is_loopback_ip(peer_ip)
                 or not _is_loopback_host_header(host_header)
             ):
-                self.instance.audit_logger.log_alarm(
+                await _write_admission.non_db(
+                    self.instance, self.instance.audit_logger.log_alarm,
                     {
                         "event": "service_scope_remote_refused",
                         "ts": time.time(),
@@ -2844,6 +2863,7 @@ class AuthenticatedBusInstance:
             if facade_max_stored_bytes is not None
             else DEFAULT_FACADE_MAX_STORED_BYTES
         )
+        self.write_admission = _write_admission.bind(self, log_dir, FACADE_SEAT_RE)
         self.audit_logger = _SanitizedAuditLogger(
             log_dir, alarm_window_seconds=alarm_window_seconds
         )
@@ -2898,7 +2918,11 @@ class AuthenticatedBusInstance:
             raise RuntimeError(
                 "agent bus requires stateless HTTP for per-request authentication"
             )
+        if self.write_admission is not None:
+            self.write_admission.preflight(self.db_path)
         self._init_db()
+        if self.write_admission is not None:
+            self.write_admission.start(self)
         self.inner_app = self.mcp.streamable_http_app()
         self.middleware = BusAuthMiddleware(
             self.inner_app,
@@ -2969,6 +2993,8 @@ class AuthenticatedBusInstance:
         try:
             self.middleware.close()
             self.anon_rejections.close()
+            if self.write_admission is not None:
+                self.write_admission.shutdown(self)
             self.audit_logger.close()
         finally:
             anchor = self._wal_anchor_conn
@@ -3037,6 +3063,11 @@ class AuthenticatedBusInstance:
 
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
+        active = _write_admission.transaction(self)
+        if active is not None:
+            with active.nested() as nested:
+                yield nested
+            return
         self._precreate_private_db_files()
         self._protect_db_files()
         c = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
@@ -3409,11 +3440,15 @@ class AuthenticatedBusInstance:
         so they never consume IDs from the shared ``messages`` AUTOINCREMENT
         sequence (Issue #41).
         """
+        if _write_admission.defer(self, log_row, ctx, alarm):
+            return
         try:
             self.audit_logger.log_request(log_row)
             if not alarm:
                 return
             self.audit_logger.log_alarm(log_row)
+            if _write_admission.blocked(self):
+                return
             now = float(log_row["ts"])
             auth_result = str(log_row["auth_result"])
             auth_principal = log_row.get("authenticated_principal")
@@ -3558,6 +3593,8 @@ class AuthenticatedBusInstance:
             target_message_id,
             auth_result,
         )
+        if _write_admission.diagnostic(self, tool, ctx):
+            return {}
         if conn is not None:
             conn.execute(insert_sql, insert_params)
         else:
@@ -3985,7 +4022,7 @@ class AuthenticatedBusInstance:
                     )
                 c.execute("COMMIT")
         except Exception as exc:  # best-effort only for post-commit callers
-            if not swallow_errors:
+            if not swallow_errors or _write_admission.transaction(self) is not None:
                 raise
             err_name = type(exc).__name__
         if err_name is not None:
@@ -4013,7 +4050,7 @@ class AuthenticatedBusInstance:
         self, c: sqlite3.Connection, agent: str, now: float
     ) -> None:
         """Emit at most one dark-reader advisory per unread episode (best-effort)."""
-        target = os.environ.get("AGENT_BUS_DARK_READER_NOTIFY", "orchestrator").strip()
+        target = _write_admission.notice_target(self).strip()
         if (
             not target
             or agent in (target, "agent-bus", "unknown")
