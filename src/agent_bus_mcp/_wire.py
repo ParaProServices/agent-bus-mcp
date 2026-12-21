@@ -108,14 +108,25 @@ def _fields(head, *, allow_refusal_close=False):
 
 
 class _Reader:
-    def __init__(self, sock, deadline):
+    def __init__(self, sock, deadline, abort=None):
         self.sock = sock
         self.deadline = deadline
+        self.abort = abort
         self.buffer = bytearray()
 
     def _recv(self, amount):
-        self.sock.settimeout(self.deadline.remaining())
-        chunk = self.sock.recv(min(65536, amount))
+        while True:
+            if self.abort is not None and self.abort.is_set():
+                raise TimeoutError
+            remaining = self.deadline.remaining()
+            self.sock.settimeout(min(0.05, remaining) if self.abort is not None else remaining)
+            try:
+                chunk = self.sock.recv(min(65536, amount))
+                break
+            except TimeoutError:
+                if self.abort is not None and self.abort.is_set():
+                    raise
+                self.deadline.remaining()
         if not chunk:
             raise EOFError
         self.buffer.extend(chunk)
@@ -198,8 +209,8 @@ def _terminal(events, request_id):
     return result
 
 
-def read_response(sock, deadline, *, proof=False, request_id=None, limit=RESPONSE_LIMIT):
-    reader = _Reader(sock, deadline)
+def read_response(sock, deadline, *, proof=False, request_id=None, limit=RESPONSE_LIMIT, abort=None):
+    reader = _Reader(sock, deadline, abort=abort)
     managed_proof = proof and isinstance(deadline, PerfDeadline)
     status, headers = _fields(
         reader.until(b"\r\n\r\n", _HEAD_LIMIT), allow_refusal_close=managed_proof

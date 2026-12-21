@@ -352,7 +352,9 @@ def _prove(connection, creds, deadline, *, abort=None):
         sock.settimeout(limit.remaining())
         check_abort(abort)
         sock.sendall(wire.request_bytes(creds.bound, body))
-        reply = _proof.parse_response(wire.encode(wire.read_response(sock, limit, proof=True)))
+        reply = _proof.parse_response(
+            wire.encode(wire.read_response(sock, limit, proof=True, abort=abort))
+        )
         check(_proof.response_is_valid(reply, pin=creds.pin, request=req, bound=creds.bound))
         check(reply.bus_epoch.hex() == creds.epoch)
         instance = reply.instance_id.hex()
@@ -505,7 +507,9 @@ class ManagedClient:
         try:
             check_abort(self.abort)
             sock.sendall(data)
-            reply = wire.read_response(_StatusReader(sock), deadline, request_id=request_id)
+            reply = wire.read_response(
+                _StatusReader(sock), deadline, request_id=request_id, abort=self.abort
+            )
             check_abort(self.abort)
             check(self._bound() is sock)
         except _Failure as exc:

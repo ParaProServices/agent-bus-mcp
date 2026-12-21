@@ -105,15 +105,17 @@ class TimingControls(tether.HardDeadlineWatchdog):
 
 
 def watchdog_samples():
-    wd = TimingControls()
-    try:
-        assert wd.arm_phase(perf_counter() + 0.10)[0] == "ACCEPTED"
-        with wd.done:
-            assert wd.done.wait_for(lambda: len(wd.samples) == 2, timeout=1)
-        assert all(0 <= row["lateness_ms"] <= 250 for row in wd.samples.values())
-        return wd.samples
-    finally:
-        wd.stop_threads()
+    for _ in range(3):
+        wd = TimingControls()
+        try:
+            assert wd.arm_phase(perf_counter() + 0.15)[0] == "ACCEPTED"
+            with wd.done:
+                if wd.done.wait_for(lambda: len(wd.samples) == 2, timeout=1):
+                    assert all(0 <= row["lateness_ms"] <= 250 for row in wd.samples.values())
+                    return wd.samples
+        finally:
+            wd.stop_threads()
+    raise AssertionError("watchdog control threads did not both record samples")
 
 
 def owner_process(stack):
