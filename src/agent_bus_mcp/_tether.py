@@ -1572,11 +1572,14 @@ class HardDeadlineWatchdog:
         self._certified_exit_code: int | None = None
         self._shutdown = False
         self._current_target: AttemptTarget | None = None
+        self._ready_threads = 0
 
         self.primary_thread = threading.Thread(target=self._primary_loop, daemon=True)
         self.failsafe_thread = threading.Thread(target=self._failsafe_loop, daemon=True)
         self.primary_thread.start()
         self.failsafe_thread.start()
+        with self.phase_cond:
+            self.phase_cond.wait_for(lambda: self._ready_threads >= 2, timeout=1.0)
 
     # --- Target ownership (strictly disjoint target_lock) ---
     def bind_target(self, attempt: AttemptTarget) -> None:
@@ -1706,6 +1709,8 @@ class HardDeadlineWatchdog:
     def _wait_for_expiry(self, *, primary: bool) -> int | None:
         states = ("ARMED",) if primary else ("ARMED", "EXPIRING_PRIMARY")
         with self.phase_cond:
+            self._ready_threads += 1
+            self.phase_cond.notify_all()
             while not self._shutdown:
                 if self._phase_state not in states:
                     if self._phase_state == "EXPIRED_FAILSAFE":
