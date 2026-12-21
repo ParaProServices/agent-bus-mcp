@@ -561,8 +561,6 @@ def _service_check(add, root, profile, offline):
     if state in {"activating_backoff", "starting"}:
         return report("warn", "service_" + state, False)
     receipt = (view.receipt or {}).get("state")
-    if not view.manager_running and receipt == "conflict" and view.foreground:
-        return report("fail", "service_conflict", True)
     if not view.manager_running and receipt in {"exhausted", "refused", "stop_uncertain", "conflict"}:
         return report("fail", "service_" + receipt, True)
     if (

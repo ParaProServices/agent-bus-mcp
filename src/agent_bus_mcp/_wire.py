@@ -13,6 +13,11 @@ REQUEST_LIMIT = 4 * 1024**2
 RESPONSE_LIMIT = 16 * 1024**2
 _HEAD_LIMIT = 8192
 _FIELD = re.compile(rb"[!#$%&'*+.^_|~0-9A-Za-z-]+")
+_STATUS_LINE = re.compile(rb"HTTP/1\.1 ([0-9]{3}) [\x20-\x7e]*")
+_FIELD_VALUE = re.compile(rb"[\t\x20-\x7e]*")
+_CHUNK_SIZE = re.compile(rb"[0-9a-fA-F]{1,16}")
+_CONTENT_LENGTH = re.compile(rb"0|[1-9][0-9]{0,18}")
+_RESPONSE_MIME = re.compile(rb"(application/json|text/event-stream)(; *charset=utf-8)?")
 
 
 class Deadline:
@@ -86,13 +91,13 @@ def request_bytes(bound, body, *, token=None, version=None):
 def _fields(head, *, allow_refusal_close=False):
     lines = head.split(b"\r\n")
     check(len(lines) <= 64)
-    status = re.fullmatch(rb"HTTP/1\.1 ([0-9]{3}) [\x20-\x7e]*", lines[0])
+    status = _STATUS_LINE.fullmatch(lines[0])
     check(status)
     headers = {}
     for line in lines[1:]:
         key, sep, value = line.partition(b":")
         key = key.lower()
-        check(sep and _FIELD.fullmatch(key) and re.fullmatch(rb"[\t\x20-\x7e]*", value))
+        check(sep and _FIELD.fullmatch(key) and _FIELD_VALUE.fullmatch(value))
         check(key not in headers)
         headers[key] = value.strip().lower()
     check(b"content-encoding" not in headers and b"upgrade" not in headers)
@@ -142,7 +147,7 @@ class _Reader:
         body = bytearray()
         while True:
             line = self.until(b"\r\n", 128)
-            check(re.fullmatch(rb"[0-9a-fA-F]{1,16}", line))
+            check(_CHUNK_SIZE.fullmatch(line))
             size = int(line, 16)
             if not size:
                 check(self.take(2) == b"\r\n")
@@ -157,9 +162,10 @@ class _Reader:
         if coding is not None:
             check(not proof and size is None and coding == b"chunked")
             return self.chunks(limit)
-        check(size and re.fullmatch(rb"0|[1-9][0-9]{0,18}", size))
-        check(int(size) <= limit, "response_too_large")
-        return self.take(int(size))
+        check(size and _CONTENT_LENGTH.fullmatch(size))
+        count = int(size)
+        check(count <= limit, "response_too_large")
+        return self.take(count)
 
 
 def _events(body):
@@ -217,7 +223,7 @@ def read_response(sock, deadline, *, proof=False, request_id=None, limit=RESPONS
     if proof:
         check(mime == b"application/json")
     else:
-        check(re.fullmatch(rb"(application/json|text/event-stream)(; *charset=utf-8)?", mime))
+        check(_RESPONSE_MIME.fullmatch(mime))
     body = reader.entity(headers, 1024 if proof else min(limit, RESPONSE_LIMIT), proof)
     check(not reader.buffer)
     if proof:

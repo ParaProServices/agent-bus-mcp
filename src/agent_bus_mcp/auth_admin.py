@@ -325,6 +325,30 @@ def _write_credential_bundle(
         raise
 
 
+def _cap_rotation_overlap(
+    updated_records: list[dict[str, Any]], *, seat: str, scope: str, now: float
+) -> None:
+    active_for_seat = [
+        r
+        for r in updated_records
+        if r["seat"] == seat and _record_active_until(r) > now
+    ]
+    if len(active_for_seat) >= 2:
+        raise ValueError(
+            "only two live keys may overlap for the same principal; revoke one first"
+        )
+    if len(active_for_seat) == 1:
+        old_rec = active_for_seat[0]
+        if _record_scope(old_rec) != scope:
+            raise ValueError(
+                f"seat {seat!r} belongs to scope {_record_scope(old_rec)!r}, not {scope!r}"
+            )
+        cap_ts = now + _MAX_ROTATION_OVERLAP
+        old_exp = old_rec.get("expires_at")
+        if old_exp is None or float(old_exp) > cap_ts:
+            old_rec["expires_at"] = cap_ts
+
+
 def _validate_and_mint(
     *,
     registry: Path,
@@ -434,25 +458,7 @@ def _validate_and_mint(
 
     updated_records = [dict(r) for r in records]
     if allow_rotation_cap:
-        active_for_seat = [
-            r
-            for r in updated_records
-            if r["seat"] == seat and _record_active_until(r) > now
-        ]
-        if len(active_for_seat) >= 2:
-            raise ValueError(
-                "only two live keys may overlap for the same principal; revoke one first"
-            )
-        if len(active_for_seat) == 1:
-            old_rec = active_for_seat[0]
-            if _record_scope(old_rec) != scope:
-                raise ValueError(
-                    f"seat {seat!r} belongs to scope {_record_scope(old_rec)!r}, not {scope!r}"
-                )
-            cap_ts = now + _MAX_ROTATION_OVERLAP
-            old_exp = old_rec.get("expires_at")
-            if old_exp is None or float(old_exp) > cap_ts:
-                old_rec["expires_at"] = cap_ts
+        _cap_rotation_overlap(updated_records, seat=seat, scope=scope, now=now)
     else:
         _check_overlap_and_scope(
             records=updated_records,

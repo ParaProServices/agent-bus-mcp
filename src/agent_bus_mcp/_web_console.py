@@ -788,24 +788,22 @@ class ConsoleApp:
                     cap_age = max(0.0, now_wall - float(snap.get("captured_at") or now_wall))
                     is_stale = bool(snap.get("stale")) or cap_age > self.state.stale_after_s
                     if is_stale:
+                        event = "stale"
                         reason = (
                             snap.get("stale_reason")
                             if snap.get("stale")
                             else "snapshot_stale"
                         )
-                        payload = json.dumps(
-                            {
-                                "instance_id": self.state.instance_id,
-                                "reason": reason or "stream_stale",
-                                "stale_seconds": round(max(now_mono - last_ok, cap_age), 3),
-                            },
-                            separators=(",", ":"),
-                        )
-                        frame = f"event: stale\ndata: {payload}\n\n".encode("utf-8")
+                        data = {
+                            "instance_id": self.state.instance_id,
+                            "reason": reason or "stream_stale",
+                            "stale_seconds": round(max(now_mono - last_ok, cap_age), 3),
+                        }
                     else:
                         last_ok = now_mono
-                        payload = json.dumps(snap, separators=(",", ":"))
-                        frame = f"event: snapshot\ndata: {payload}\n\n".encode("utf-8")
+                        event, data = "snapshot", snap
+                    payload = json.dumps(data, separators=(",", ":"))
+                    frame = f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
                     await send({"type": "http.response.body", "body": frame, "more_body": True})
                     if disconnect.done() or self.state.shutdown_event.is_set():
                         break

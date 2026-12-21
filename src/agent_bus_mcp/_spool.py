@@ -304,18 +304,6 @@ def _save_journal_unlocked(
     return len(encoded), health
 
 
-def _record_receipt(entry: dict[str, Any], session_id: str) -> str:
-    receipts = entry["receipts"]
-    existing = receipts.get(session_id)
-    if existing is not None:
-        return existing
-    if len(receipts) >= MAX_RECEIPTS_PER_ID:
-        raise ManagedError("receipt_cap_reached", Exit.REFUSED)
-    token = secrets.token_hex(32)
-    receipts[session_id] = token
-    return token
-
-
 def ingest_ids(
     root: Path,
     seat: str,
@@ -347,8 +335,9 @@ def ingest_ids(
             if mid in retired_set:
                 duplicates += 1
                 continue
-            if key in bucket:
-                bucket[key]["last_seen"] = ts
+            entry = bucket.get(key)
+            if entry is not None:
+                entry["last_seen"] = ts
                 duplicates += 1
             else:
                 bucket[key] = {"first_seen": ts, "last_seen": ts, "receipts": {}}
@@ -358,10 +347,13 @@ def ingest_ids(
         newly_announced: list[int] = []
         if session_id is not None:
             for mid in pending_ids:
-                entry = bucket[str(mid)]
-                was_seen = session_id in entry["receipts"]
-                token = _record_receipt(entry, session_id)
-                if not was_seen:
+                receipts = bucket[str(mid)]["receipts"]
+                token = receipts.get(session_id)
+                if token is None:
+                    if len(receipts) >= MAX_RECEIPTS_PER_ID:
+                        raise ManagedError("receipt_cap_reached", Exit.REFUSED)
+                    token = secrets.token_hex(32)
+                    receipts[session_id] = token
                     newly_announced.append(mid)
                 receipts_out.append(
                     {
