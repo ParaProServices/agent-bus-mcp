@@ -1,6 +1,6 @@
 {
   "name": "agent-bus-mcp",
-  "description": "Claude Code plugins for the agent-bus-mcp local message bus",
+  "description": "Skills and hooks for the local Agent Bus",
   "owner": {
     "name": "ParaProServices"
   },
@@ -8,7 +8,10 @@
     {
       "name": "agent-bus",
       "source": "./plugins/agent-bus",
-      "description": "Stop guard and idle wake for an agent-bus-mcp seat (ids and counts only)"
+      "description": "Six Agent Bus skills and an ID-only Stop guard and idle-wake hook",
+      "homepage": "https://github.com/ParaProServices/agent-bus-mcp",
+      "category": "Productivity",
+      "keywords": ["agent-bus", "mcp", "inbox", "agent-skills"]
     }
   ]
 }

@@ -1,0 +1,25 @@
+{
+  "name": "agent-bus",
+  "version": "0.4.0",
+  "description": "Work with a directed Agent Bus inbox through a local MCP proxy and six portable skills.",
+  "author": {
+    "name": "David O'Rourke"
+  },
+  "homepage": "https://github.com/ParaProServices/agent-bus-mcp",
+  "repository": "https://github.com/ParaProServices/agent-bus-mcp",
+  "license": "Apache-2.0",
+  "keywords": ["agent-bus", "mcp", "inbox", "agent-skills"],
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "Agent Bus",
+    "shortDescription": "Work with your local Agent Bus inbox.",
+    "longDescription": "Register a seat, inspect directed messages, send tasks, report results, and diagnose watchers through a managed local Agent Bus profile.",
+    "developerName": "ParaProServices",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": ["List the unread message IDs for my configured bus seat."],
+    "composerIcon": "./assets/icon.svg",
+    "logo": "./assets/icon.svg"
+  }
+}

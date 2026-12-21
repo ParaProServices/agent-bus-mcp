@@ -76,10 +76,23 @@ _SPECS: dict[str, dict[str, str]] = {
         "--role": "role", "--timeout": "posday", "--poll-ms": "poll_ms",
         "--owner-pid": "gen", "--owner-start": "str",
     },
+    "hook": {
+        **_P, **_J, "--harness": "hook_harness", "--event": "str", "--seat": "str",
+        "--budget": "hook_budget", "--role": "role", "--session": "str",
+    },
+    "spool": {
+        **_P, **_J, "--seat": "str", "--once": "flag", "--health": "flag",
+        "--retire-id": "id", "--stream": "stream", "--session": "str",
+        "--receipt": "sha", "--epoch": "nonce", "--role": "role",
+    },
+    "web": {
+        **_P, **_J, "--host": "str", "--port": "port", "--recent": "recent",
+        "--seat": "str", "--role": "role",
+    },
 }
 _HELP = (
     "usage: agent-bus-server [--version] [--help] <command> [options]\n"
-    "commands: init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake\n"
+    "commands: init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
 )
 _ADMIN_HELP = (
     "usage: agent-bus-server admin <subcommand> [options]\n"
@@ -90,7 +103,7 @@ _BOUNDS = {
     "id": (1, 2**63 - 1), "nonneg64": (0, 2**63 - 1), "lim": (1, 200), "gen": (1, 2**31 - 1),
     "budget": (1000, 2**31 - 1), "obs": (0, 3600), "nonneg": (0, 2**31 - 1), "posday": (1, 86400),
     "watch_seconds": (1, 300), "log_bytes": (4096, 16777216), "poll_ms": (50, 5000),
-    "service_seconds": (1, 120),
+    "service_seconds": (1, 120), "port": (1, 65535), "recent": (1, 500),
 }
 _ROLES = frozenset({"seat", "poller", "wake-controller", "service"})
 
@@ -149,6 +162,22 @@ def _parse_val(kind: str, raw: str) -> Any:
         if raw != "json":
             raise _UsageError
         return raw
+    if kind == "hook_harness":
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", raw):
+            raise _UsageError
+        return raw
+    if kind == "hook_budget":
+        try:
+            val = float(raw)
+        except ValueError:
+            raise _UsageError from None
+        if not (0.05 <= val <= 20.0):
+            raise _UsageError
+        return val
+    if kind == "stream":
+        if raw not in ("directed", "broadcast"):
+            raise _UsageError
+        return raw
     if kind in ("role", "drole"):
         if raw not in (_ROLES | ({"cli", "interactive"} if kind == "drole" else set())):
             raise _UsageError
@@ -196,7 +225,35 @@ def _validate_setup(opts: dict[str, Any]) -> None:
         raise _UsageError
 
 
+def _validate_v040(key: str, opts: dict[str, Any]) -> None:
+    if key == "hook":
+        if not (opts.get("harness") and opts.get("event")):
+            raise _UsageError
+    elif key == "spool":
+        modes = sum(
+            (bool(opts.get("once")), bool(opts.get("health")), opts.get("retire_id") is not None)
+        )
+        if not opts.get("seat") or modes != 1:
+            raise _UsageError
+        if opts.get("retire_id") is not None and (
+            not opts.get("session")
+            or opts.get("session") == "default-session"
+            or not opts.get("receipt")
+            or not opts.get("epoch")
+        ):
+            raise _UsageError
+        if opts.get("health") and opts.keys() & {"stream", "session", "receipt", "epoch", "role"}:
+            raise _UsageError
+    elif key == "web":
+        host = opts.get("host")
+        if host is not None and host not in ("127.0.0.1", "::1"):
+            raise _UsageError
+
+
 def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
+    if key in ("hook", "spool", "web"):
+        _validate_v040(key, opts)
+        return
     if key == "setup":
         _validate_setup(opts)
     elif key == "watch":
@@ -334,6 +391,22 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
         rep = doctor.run(root, seat=opts.get("seat"), role=opts.get("role", "seat"), offline=bool(opts.get("offline")), require_tools=opts.get("require_tools", ()), observe=int(opts.get("observe", 0)), identity=lambda: meta)
         _emit(rep, bool(opts.get("json")), stdout, stderr)
         return rep["exit"] if isinstance(rep["exit"], int) else 1
+    if cmd == "hook":
+        from . import _hook
+
+        rc, payload = _hook.run_hook(root, opts, stdin, launch=launch)
+        _emit(payload, bool(opts.get("json")), stdout, stderr)
+        return rc
+    if cmd == "spool":
+        from . import _spool
+
+        rc, payload = _spool.run_spool(root, opts)
+        _emit(payload, bool(opts.get("json")), stdout, stderr)
+        return rc
+    if cmd == "web":
+        from . import web_view
+
+        return web_view.run_console(root, opts, stdout=stdout, stderr=stderr)
     from . import _operations
 
     if cmd == "init":

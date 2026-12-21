@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus-server",
+      "args": ["proxy", "--profile", "default"],
+      "env_vars": ["AGENT_BUS_SEAT"]
+    }
+  }
+}
