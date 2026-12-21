@@ -156,6 +156,7 @@ def test_watchdog_does_not_extend_expired_phase():
 def test_watchdog_failsafe_with_blocked_containment():
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
     outputs = []
+    now = [100.0]
 
     def hold(kind, resource):
         assert (kind, resource) == ("linux_post_ack", (42, 123))
@@ -166,16 +167,25 @@ def test_watchdog_failsafe_with_blocked_containment():
         outputs.append((threading.current_thread(), code))
         exited.set()
 
-    wd = tether.HardDeadlineWatchdog(on_exit=exit_with, contain=hold)
+    wd = tether.HardDeadlineWatchdog(on_exit=exit_with, contain=hold, clock=lambda: now[0])
     try:
         attempt = tether.AttemptTarget("a", "linux_pre_ack", (42, 123))
         wd.bind_target(attempt)
         assert wd.upgrade_to_post_ack(attempt, "linux_post_ack", (42, 123))
-        _, gen = wd.arm_phase(time.perf_counter() + 0.35)
+        _, gen = wd.arm_phase(100.20)
         assert wd.record_certified_exit(gen, 5) == "ACCEPTED"
+        # Step deterministically into the primary-only window (100.15 <= t < 100.185)
+        # so macOS VM scheduling jitter cannot let failsafe fire before primary enters hold().
+        with wd.phase_cond:
+            now[0] = 100.16
+            wd.phase_cond.notify_all()
         assert entered.wait(2)
         assert wd.claim_for_main(attempt) is None
         assert wd.disarm(gen) == "EXPIRING"
+        # Now cross failsafe_at (100.185) while primary is still blocked in hold().
+        with wd.phase_cond:
+            now[0] = 100.20
+            wd.phase_cond.notify_all()
         assert exited.wait(2)
         assert outputs == [(wd.failsafe_thread, 5)]
     finally:
