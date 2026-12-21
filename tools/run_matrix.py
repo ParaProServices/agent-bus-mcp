@@ -46,7 +46,6 @@ PLATFORM = (
     "::1 is not available",
     "127.0.0.1 is not available",
     "workflows are checked from the source tree",
-    "Claude Code CLI is not installed",
 )
 __all__ = ["pytest_collection_finish", "pytest_runtest_logreport"]
 DELTA = "tests/contracts/v031-delta.json"
