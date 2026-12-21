@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Managed v0.3.0 command operations and listener lifecycle wiring."""
+"""Managed v0.3 command operations and listener lifecycle wiring."""
 
 from __future__ import annotations
 
-import json
 import logging
 import os
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ from . import (
     _write_admission,
 )
 from ._errors import ManagedError
+from ._wire import unwrap_tool_response as _unwrap
 
 __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scrub_serve_env"]
 
@@ -132,14 +133,16 @@ def run_setup(root: Path, opts: dict[str, Any], meta: dict[str, Any]) -> tuple[i
 def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     apply = bool(opts.get("apply"))
     if sub == "backup":
-        res = _restore.backup(root, Path(opts["out"]), apply=apply)
+        res = _restore.backup(root, Path(opts["out"]), apply=apply,
+                              allow_coordinator_device_drift=bool(opts.get("allow_coordinator_device_drift")))
         if apply:
             return _ok(True, {"manifest": str(res)})
         ids, report = res
         return _ok(False, {"planned": True, "ids": ids, "report": report})
     if sub == "restore":
         inv = _private_io.read(root / "backups/inventory.json")
-        return _ok(apply, _restore.restore(root, Path(opts["manifest"]), Path(opts["reconcile"]), inv, apply=apply))
+        return _ok(apply, _restore.restore(root, Path(opts["manifest"]), Path(opts["reconcile"]), inv,
+                                           apply=apply, disposition=Path(opts["disposition"]) if opts.get("disposition") else None))
     if sub == "verify-audit":
         if apply and not opts.get("resume"):
             raise ManagedError("apply_requires_resume", 2)
@@ -152,7 +155,9 @@ def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str
     raise ManagedError("unknown_admin_command", 2)
 
 
-def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
+def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None) -> int:
+    from . import _tether
+
     scrub_serve_env()
     _configure_serve_logging()
     with _private_io.pinned(root):
@@ -168,6 +173,16 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
     host, port = _listener.parse_authority(bound)
     admission = _h11_admission.Admission(_h11_admission.AdmissionPolicy(expected_host=bound.encode("ascii")))
     policy = _write_admission.WriteAdmission(admission=admission, checkpoint_dir=Path(audit_checkpoint_dir) if audit_checkpoint_dir else None)
+    receipt_path = root / "health/serve.json"
+    bus = None
+    receipt_cleared = False
+
+    def clear_receipt():
+        nonlocal receipt_cleared
+        with suppress(OSError, ManagedError):
+            _private_io.remove(receipt_path)
+        receipt_cleared = True
+
     try:
         with _write_admission._managed_context(policy):
             from . import auth_server as auth
@@ -183,9 +198,6 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
                 raise ManagedError("auth_config_invalid", 2) from exc
         _configure_serve_logging()
         if policy.stopped.is_set():
-            policy.abort()
-            bus.close()
-            sock.close()
             return 1
         admission.bucket = _BucketSink(bus.anon_reject_bucket)
         admission.drops = _DropSink(policy.proof_drops)
@@ -197,16 +209,33 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None) -> int:
             instance_id=bytes.fromhex(policy.proof_drops.instance_id),
         )
         app = _listener.ManagedApp(bus.asgi_app, proof)
-    except BaseException:
-        policy.abort()
-        sock.close()
-        raise
-    try:
+        birth = _tether.process_birth(os.getpid())
+        if birth is None:
+            raise ManagedError("serve_birth_unavailable", 2)
+        receipt = dict(
+            v=1, pid=os.getpid(), birth=str(birth), bus_epoch=profile["bus_epoch"], bound=bound,
+            instance_id=policy.proof_drops.instance_id, supervisor_pid=supervisor_pid,
+            supervisor_birth=supervisor_birth,
+        )
+        _private_io.persist(receipt_path, receipt)
+
+        def shutdown():
+            clear_receipt()
+            return policy.shutdown(bus)
+
         return _listener.serve_managed(
-            app, admission, sock, timeout_keep_alive=30, backlog=32, on_lifespan_shutdown=lambda: policy.shutdown(bus),
+            app, admission, sock, timeout_keep_alive=30, backlog=32, on_lifespan_shutdown=shutdown,
+            stop_binding=(root, receipt) if os.name == "nt" and supervisor_pid is not None else None,
         )
     finally:
-        bus.close()
+        if not receipt_cleared:
+            if bus is not None:
+                clear_receipt()
+            with suppress(Exception):
+                policy.abort()
+        sock.close()
+        if bus is not None:
+            bus.close()
 
 
 def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[str, str, dict[str, Any]]:
@@ -217,7 +246,7 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
         opts.get("idempotency_key"),
         opts.get("status"),
     ):
-        if val and _credentials.credential_shape(val):
+        if isinstance(val, str) and val and _credentials.credential_shape(val):
             raise ManagedError("credential_shape", 2)
     if cmd == "send":
         args: dict[str, Any] = {"to_agent": opts["to"], "subject": opts["subject"], "body": text, "from_agent": seat}
@@ -244,25 +273,6 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     if cmd == "exit-wake":
         return "wake-controller", "read_inbox_status", {"agent": seat, "ids": opts["ids"]}
     raise ManagedError("unknown_command", 2)
-
-
-def _unwrap(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise ManagedError("invalid_tool_response", 1)
-    if isinstance(raw.get("error"), dict):
-        return {"ok": False, "error": "invalid_params" if raw["error"].get("code") == -32602 else "rpc_error"}
-    res = raw.get("result", {})
-    if isinstance(res, dict) and isinstance(res.get("structuredContent"), dict):
-        return dict(res["structuredContent"])
-    content = res.get("content") if isinstance(res, dict) else None
-    if isinstance(content, list) and content and isinstance(content[0], dict):
-        try:
-            parsed = json.loads(content[0].get("text", ""))
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            pass
-    raise ManagedError("invalid_tool_response", 1)
 
 
 def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str) -> tuple[int, dict[str, Any]]:

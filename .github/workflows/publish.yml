@@ -9,9 +9,10 @@ on:
       artifact_id: {type: string}
       manifest_sha: {type: string}
       draft_id: {type: string}
+      consumer_run_id: {type: string}
 permissions: {}
 concurrency:
-  group: agent-bus-server-0.3.0
+  group: agent-bus-server-0.3.1
   cancel-in-progress: false
 env:
   SOURCE_SHA: ${{ inputs.source_sha }}
@@ -43,10 +44,10 @@ jobs:
         run: |
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" = "$GITHUB_SHA" ]]
           if [ "$PHASE" = stage ]; then
-            [[ "$TAG" =~ ^v0\.3\.0rc[0-9]+$ ]]
+            [[ "$TAG" =~ ^v0\.3\.1rc[0-9]+$ ]]
             exit 0
           fi
-          test "$TAG" = v0.3.0
+          test "$TAG" = v0.3.1
           printf '%s' "$SIGNER" | gpg --batch --import
           git verify-tag "$TAG"
           test "$(git rev-parse "$TAG^{commit}")" = "$SOURCE_SHA"
@@ -58,7 +59,7 @@ jobs:
           python tools/privacy_guard.py release --tag "$TAG" --notes "$RUNNER_TEMP/notes"
           if [ "$PHASE" = prepare ]; then
             test -z "$RUN$ARTIFACT$DRAFT_ID$MANIFEST_SHA"
-            test "$(curl --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' https://pypi.org/pypi/agent-bus-server/0.3.0/json)" = 404
+            test "$(curl --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' https://pypi.org/pypi/agent-bus-server/0.3.1/json)" = 404
           else
             [[ "$RUN" =~ ^[0-9]+$ && "$ARTIFACT" =~ ^[0-9]+$ && "$DRAFT_ID" =~ ^[0-9]+$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
@@ -193,13 +194,13 @@ jobs:
           create-storage-record: false
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
-          subject-path: bundle/payload/agent_bus_server-0.3.0-py3-none-any.whl
-          sbom-path: bundle/payload/agent_bus_server-0.3.0-py3-none-any.whl.cdx.json
+          subject-path: bundle/payload/agent_bus_server-0.3.1-py3-none-any.whl
+          sbom-path: bundle/payload/agent_bus_server-0.3.1-py3-none-any.whl.cdx.json
           create-storage-record: false
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
-          subject-path: bundle/payload/agent_bus_server-0.3.0.tar.gz
-          sbom-path: bundle/payload/agent_bus_server-0.3.0.tar.gz.cdx.json
+          subject-path: bundle/payload/agent_bus_server-0.3.1.tar.gz
+          sbom-path: bundle/payload/agent_bus_server-0.3.1.tar.gz.cdx.json
           create-storage-record: false
 
   qualify:
@@ -246,12 +247,32 @@ jobs:
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/protected-gate.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
           [[ "$run" =~ ^[0-9]+$ ]]
           gh run download "$run" --repo "$GITHUB_REPOSITORY" --name signed-evidence --dir "$RUNNER_TEMP/gate"
+      - name: Fetch exact CodeQL evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/codeql.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" |
+            jq -er --arg sha "$SOURCE_SHA" '[.[].workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | if length == 1 then .[0].id else error("missing or ambiguous CodeQL run") end')
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name codeql-evidence --dir "$RUNNER_TEMP/codeql"
+          jq -e --arg run "$run" '.run_id == $run' "$RUNNER_TEMP/codeql/codeql-receipt.json"
+      - name: Fetch Registry consumer witness
+        if: inputs.phase == 'promote'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONSUMER_RUN_ID: ${{ inputs.consumer_run_id }}
+        run: |
+          [[ "$CONSUMER_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CONSUMER_RUN_ID" |
+            jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .path == ".github/workflows/publish.yml" and .conclusion == "success"'
+          gh run download "$CONSUMER_RUN_ID" --repo "$GITHUB_REPOSITORY" --name registry-consumer --dir "$RUNNER_TEMP/consumer"
       - name: Check signed authorization ledger and exact subjects
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVAL_ROOTS: ${{ vars.RELEASE_APPROVAL_ROOTS }}
           LEDGER_JSON: ${{ vars.RELEASE_LEDGER }}
           LEDGER: ${{ runner.temp }}/ledger.json
+          CONSUMER_REPORT: ${{ runner.temp }}/consumer/consumer-report.json
+          CODEQL_EVIDENCE: ${{ runner.temp }}/codeql
           GATE_EVIDENCE: ${{ runner.temp }}/gate
           RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
         run: |
@@ -260,12 +281,12 @@ jobs:
       - if: inputs.phase == 'registry' || inputs.phase == 'promote'
         name: Repeat cold PyPI verification
         run: |
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --readback
+          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase pypi --readback
           uv venv "$RUNNER_TEMP/cold"
           uv pip install --python "$RUNNER_TEMP/cold/bin/python" --require-hashes -r tools/requirements-uv0580.lock
-          printf 'agent-bus-server==0.3.0 --hash=sha256:%s\n' "$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)" > "$RUNNER_TEMP/published.txt"
+          printf 'agent-bus-server==0.3.1 --hash=sha256:%s\n' "$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)" > "$RUNNER_TEMP/published.txt"
           uv pip install --python "$RUNNER_TEMP/cold/bin/python" --no-deps --require-hashes -r "$RUNNER_TEMP/published.txt"
-          python tools/smoke_v030.py --published 0.3.0 --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out "$RUNNER_TEMP/smoke"
+          python tools/smoke_v031.py --published 0.3.1 --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out "$RUNNER_TEMP/smoke"
 
   draft:
     needs: [prepare, qualify]
@@ -303,10 +324,10 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git tag --format='%(contents)' -l v0.3.0 > notes
-          python tools/privacy_guard.py release --tag v0.3.0 --notes notes
-          gh release create v0.3.0 --verify-tag --draft --target "$SOURCE_SHA" --notes-file notes bundle/manifest.json bundle/payload/*
-          gh release download v0.3.0 --dir check
+          git tag --format='%(contents)' -l v0.3.1 > notes
+          python tools/privacy_guard.py release --tag v0.3.1 --notes notes
+          gh release create v0.3.1 --verify-tag --draft --target "$SOURCE_SHA" --notes-file notes bundle/manifest.json bundle/payload/*
+          gh release download v0.3.1 --dir check
           for f in bundle/manifest.json bundle/payload/*; do cmp "$f" "check/$(basename "$f")"; done
 
   pypi:
@@ -429,9 +450,19 @@ jobs:
           python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --readback
           uv venv "$RUNNER_TEMP/cold"
           uv pip install --python "$RUNNER_TEMP/cold/bin/python" --require-hashes -r tools/requirements-uv0580.lock
-          printf 'agent-bus-server==0.3.0 --hash=sha256:%s\n' "$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)" > "$RUNNER_TEMP/published.txt"
+          printf 'agent-bus-server==0.3.1 --hash=sha256:%s\n' "$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)" > "$RUNNER_TEMP/published.txt"
           uv pip install --python "$RUNNER_TEMP/cold/bin/python" --no-deps --require-hashes -r "$RUNNER_TEMP/published.txt"
-          python tools/smoke_v030.py --published 0.3.0 --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out "$RUNNER_TEMP/smoke"
+          if [[ "$PHASE" == registry ]]; then
+            python tools/smoke_v031.py --registry bundle/payload --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out consumer-report.json
+          else
+            python tools/smoke_v031.py --published 0.3.1 --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out "$RUNNER_TEMP/smoke"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.phase == 'registry'
+        with:
+          name: registry-consumer
+          path: consumer-report.json
+          if-no-files-found: error
 
   promote:
     needs: [prepare, qualify]
@@ -473,12 +504,32 @@ jobs:
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/protected-gate.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
           [[ "$run" =~ ^[0-9]+$ ]]
           gh run download "$run" --repo "$GITHUB_REPOSITORY" --name signed-evidence --dir "$RUNNER_TEMP/gate"
+      - name: Fetch exact CodeQL evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/codeql.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" |
+            jq -er --arg sha "$SOURCE_SHA" '[.[].workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | if length == 1 then .[0].id else error("missing or ambiguous CodeQL run") end')
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name codeql-evidence --dir "$RUNNER_TEMP/codeql"
+          jq -e --arg run "$run" '.run_id == $run' "$RUNNER_TEMP/codeql/codeql-receipt.json"
+      - name: Fetch Registry consumer witness
+        if: inputs.phase == 'promote'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONSUMER_RUN_ID: ${{ inputs.consumer_run_id }}
+        run: |
+          [[ "$CONSUMER_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CONSUMER_RUN_ID" |
+            jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .path == ".github/workflows/publish.yml" and .conclusion == "success"'
+          gh run download "$CONSUMER_RUN_ID" --repo "$GITHUB_REPOSITORY" --name registry-consumer --dir "$RUNNER_TEMP/consumer"
       - name: Check signed authorization ledger and exact subjects
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVAL_ROOTS: ${{ vars.RELEASE_APPROVAL_ROOTS }}
           LEDGER_JSON: ${{ vars.RELEASE_LEDGER }}
           LEDGER: ${{ runner.temp }}/ledger.json
+          CONSUMER_REPORT: ${{ runner.temp }}/consumer/consumer-report.json
+          CODEQL_EVIDENCE: ${{ runner.temp }}/codeql
           GATE_EVIDENCE: ${{ runner.temp }}/gate
           RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
         run: |
@@ -488,11 +539,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" > "$RUNNER_TEMP/draft.json"
-          jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.0" and .target_commitish==$sha' "$RUNNER_TEMP/draft.json"
+          jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.1" and .target_commitish==$sha' "$RUNNER_TEMP/draft.json"
           jq -r '.body // ""' "$RUNNER_TEMP/draft.json" > "$RUNNER_TEMP/notes"
-          python tools/privacy_guard.py release --tag v0.3.0 --notes "$RUNNER_TEMP/notes"
+          python tools/privacy_guard.py release --tag v0.3.1 --notes "$RUNNER_TEMP/notes"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" -F draft=false
-          gh release download v0.3.0 --dir check
+          gh release download v0.3.1 --dir check
           for f in bundle/manifest.json bundle/payload/*; do cmp "$f" "check/$(basename "$f")"; done
 
   reconcile:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify v0.3.0 distribution metadata, wheel/sdist archives, Registry manifest, and privacy."""
+"""Verify v0.3.1 distribution metadata, wheel/sdist archives, Registry manifest, and privacy."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import configparser
 import csv
 import email
 import hashlib
+import io
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 EXPECTED_DIST = "agent-bus-server"
-EXPECTED_VERSION = "0.3.0"
+EXPECTED_VERSION = "0.3.1"
 EXPECTED_SCHEMA_URL = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
 EXPECTED_SCHEMA_BYTES = 22090
 EXPECTED_SCHEMA_SHA256 = "3fba09590c99f61735d234822279f4223fab9e300c0a81e81c91ab62a4114de0"
@@ -213,6 +214,29 @@ def _check_core_metadata(raw_meta: bytes, label: str) -> list[str]:
     return errors
 
 
+def wheel_record_projection_sha256(wheel_path: Path) -> str:
+    """Hash package-owned RECORD rows in the same format as installed identity."""
+    with zipfile.ZipFile(wheel_path) as wheel:
+        record, = [name for name in wheel.namelist() if name.endswith(".dist-info/RECORD")]
+        prefix = record.removesuffix("RECORD")
+        metadata = {prefix + name for name in ("METADATA", "WHEEL", "entry_points.txt")}
+        owned = {
+            name for name in wheel.namelist()
+            if name.startswith("agent_bus_mcp/") and not name.endswith((".pyc", "/"))
+        } | metadata
+        rows = [row for row in csv.reader(wheel.read(record).decode("utf-8").splitlines())
+                if row and row[0] in owned]
+        if len(rows) != len(owned) or {row[0] for row in rows} != owned:
+            raise ValueError("wheel projection inventory")
+        for name, spec, size in rows:
+            data = wheel.read(name)
+            if spec != f"sha256={_sha256_b64u(data)}" or size != str(len(data)):
+                raise ValueError("wheel projection digest mismatch")
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator="\n").writerows(sorted(rows))
+    return _sha256_hex(output.getvalue().encode("utf-8"))
+
+
 def verify_wheel(wheel_path: Path) -> tuple[list[str], dict[str, Any]]:
     """Verify wheel metadata, entry_points, RECORD hashes, and SPDX headers."""
     errors: list[str] = []
@@ -247,7 +271,13 @@ def verify_wheel(wheel_path: Path) -> tuple[list[str], dict[str, Any]]:
                     errors.append(f"wheel:record_mismatch:{name}")
             if name.endswith(".py") and not _has_spdx(data):
                 errors.append(f"wheel:missing_spdx:{name}")
-    return errors, {"wheel_sha256": _sha256_hex(wheel_path.read_bytes()), "members": len(names)}
+    info = {"wheel_sha256": _sha256_hex(wheel_path.read_bytes()), "members": len(names)}
+    if not errors:
+        try:
+            info["wheel_record_projection_sha256"] = wheel_record_projection_sha256(wheel_path)
+        except ValueError:
+            errors.append("wheel:record_projection")
+    return errors, info
 
 
 def verify_sdist(sdist_path: Path) -> tuple[list[str], dict[str, Any]]:
@@ -338,7 +368,7 @@ def verify_all(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify v0.3.0 distribution artifacts and metadata.")
+    parser = argparse.ArgumentParser(description="Verify v0.3.1 distribution artifacts and metadata.")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--wheel", default=None)

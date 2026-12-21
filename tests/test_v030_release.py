@@ -92,7 +92,7 @@ def test_match_is_computed_from_digests_not_asserted(tmp_path, capsys):
     source = dict(manifest_sha256=release.digest(manifest), pypi=claimed, registry=registry_seen("absent"))
     result = grid.reconcile(manifest, payload, source)
     assert (result["pypi"], result["decision"]) == ("mismatch", "STOP")
-    extra = samples({release.WHEEL: WHEEL_SHA, release.SDIST: SDIST_SHA, "other-0.3.0.tar.gz": "5" * 64})
+    extra = samples({release.WHEEL: WHEEL_SHA, release.SDIST: SDIST_SHA, "other-0.3.1.tar.gz": "5" * 64})
     assert grid.reconcile(manifest, payload, dict(source, pypi=extra))["pypi"] == "mismatch"
     # A status with no digests behind it is not an observation at all.
     bare = [dict(status="complete_match", authoritative=True, elapsed=0.5, offset=t) for t in (0, 5, 15)]
@@ -136,7 +136,7 @@ def test_uncertain():
 def test_stale_version_and_wrong_argv():
     info = dict(
         name=release.PROJECT,
-        version="0.3.0",
+        version="0.3.1",
         description="mcp-name: " + release.NAME,
         project_urls={"Repository": "https://github.com/" + release.REPO},
     )
@@ -150,21 +150,25 @@ def test_stale_version_and_wrong_argv():
     with pytest.raises(ValueError):
         release.project(doc, expected)
     case = dict(
-        argv=["uvx", "agent-bus-server@0.3.0"],
+        argv=["uvx", "agent-bus-server@0.3.1"],
         initialized=True,
         listed=True,
         seat="seat-a",
         absent_anchor_exit=2,
+        cached_wheel_sha256=None,
+        installed_record_projection_sha256="b" * 64,
+        verified_package_files_count=3,
     )
-    release.consumer(case)
+    custody = dict(expected_wheel_sha="a" * 64, expected_record_projection_sha="b" * 64)
+    release.consumer(case, **custody)
     with pytest.raises(ValueError):
-        release.consumer(dict(case, argv=["uvx", "agent-bus-server"]))
+        release.consumer(dict(case, argv=["uvx", "agent-bus-server"]), **custody)
 
 
 def test_changed_draft_and_missing_approval(tmp_path):
     path = tmp_path / "manifest.json"
     path.write_bytes(b"{}")
-    doc = dict(draft=True, tag_name="v0.3.0", target_commitish="c" * 40)
+    doc = dict(draft=True, tag_name="v0.3.1", target_commitish="c" * 40)
     manifest = dict(source="c" * 40, artifacts=[])
     assets = [dict(name=path.name, digest="sha256:" + release.digest(path))]
     release.draft_identity(doc, assets, path, manifest)
@@ -172,7 +176,7 @@ def test_changed_draft_and_missing_approval(tmp_path):
     with pytest.raises(ValueError):
         release.draft_identity(doc, assets, path, manifest)
     identity = dict(run_id="1")
-    checks = "ci protected-gate delta security operator_decisions timing study real_host".split()
+    checks = "ci protected-gate delta security codeql operator_decisions timing study real_host".split()
     body = dict(
         identity=identity,
         phase="pypi",
@@ -234,7 +238,11 @@ def test_registry_readback():
 
 
 def test_installed_consumer():
-    release.consumer(evidence()["consumer"])
+    case = evidence()
+    manifest = release.read(Path(case["manifest"]))
+    wheel, = [r["sha256"] for r in manifest["artifacts"] if r["name"] == release.WHEEL]
+    release.consumer(case["consumer"], expected_wheel_sha=wheel,
+                     expected_record_projection_sha=manifest["wheel_record_projection_sha256"])
 
 
 def test_promotion_lock():
@@ -246,7 +254,7 @@ def test_promotion_lock():
 
 
 def ledger_body():
-    checks = "ci protected-gate delta security operator_decisions timing study real_host".split()
+    checks = "ci protected-gate delta security codeql operator_decisions timing study real_host".split()
     identity = dict(run_id="1")
     return identity, dict(
         identity=identity,
@@ -354,13 +362,14 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: real_tree + "\n")
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
-    whl_path = dist_dir / "agent_bus_server-0.3.0-py3-none-any.whl"
-    sdist_path = dist_dir / "agent_bus_server-0.3.0.tar.gz"
+    whl_path = dist_dir / "agent_bus_server-0.3.1-py3-none-any.whl"
+    sdist_path = dist_dir / "agent_bus_server-0.3.1.tar.gz"
     whl_path.write_bytes(b"wheel-bytes")
     sdist_path.write_bytes(b"sdist-bytes")
     (dist_dir / "server.json").write_bytes((Path(release.__file__).resolve().parents[1] / "server.json").read_bytes())
     whl_sha = release.digest(whl_path)
     man_path = tmp_path / "manifest.json"
+    monkeypatch.setattr(release, "wheel_record_projection_sha256", lambda _: "a" * 64)
     man_path.write_bytes(release.canonical(release.manifest(dist_dir, real_source, "1")))
     real_gate = gate_folder(tmp_path / "real_gate", key, real_source, real_tree, artifact_sha256=whl_sha)
     # Re-sign receipt against the real wheel binding.
@@ -413,6 +422,8 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     monkeypatch.setenv("DRAFT_ID", "3")
     monkeypatch.setenv("LEDGER", str(ledger_path))
     monkeypatch.setenv("APPROVAL_ROOTS", json.dumps(roots))
+    monkeypatch.setenv("CODEQL_EVIDENCE", str(tmp_path))
+    monkeypatch.setattr(release, "codeql_evidence", lambda *a: None)
     monkeypatch.setenv("GATE_EVIDENCE", str(real_gate))
     monkeypatch.setattr(release, "payload", lambda p, _f: release.read(p))
     monkeypatch.setattr(release, "provenance", lambda *a: None)
@@ -488,9 +499,9 @@ def test_workflow_network_and_ordering_controls():
         body = release_jobs[name]
         assert body.index("--name signed-evidence") < body.index("Check signed authorization ledger"), name
         assert "GATE_EVIDENCE: ${{ runner.temp }}/gate" in body, name
-    # L-17: the draft is checked to be the v0.3.0 draft for this source before it is published.
+    # L-17: the draft is checked to be the v0.3.1 draft for this source before it is published.
     promote = release_jobs["promote"]
-    check = """jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.0" and .target_commitish==$sha'"""
+    check = """jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.1" and .target_commitish==$sha'"""
     assert promote.index(check) < promote.index("--method PATCH")
     assert "--dir bundle/payload --observations" in release_jobs["reconcile"]
     oracle = jobs("protected-gate.yml")["oracle-isolated"]

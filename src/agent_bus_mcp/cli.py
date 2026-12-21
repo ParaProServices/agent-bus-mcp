@@ -7,6 +7,8 @@ import json
 import os
 import re
 import sys
+import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from ._errors import ManagedError
 __all__ = ["main"]
 
 _PROXY_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
+_NESTED_CMDS = frozenset({"admin", "service"})
 _LEGACY_PROGS = {
     "admin": "agent-bus-admin",
     "poller": "agent-bus-poller",
@@ -38,11 +41,18 @@ _SPECS: dict[str, dict[str, str]] = {
         **_P, **_M, **_J, **_H, **_BOOT, "--seat": "str", "--role": "role", "--offline": "flag",
         "--expires-in": "str", "--adopt": "abs", "--refresh-pin": "flag", "--remove": "flag", "--tools": "csv",
     },
-    "serve": {**_P, "--audit-checkpoint-dir": "abs"},
+    "serve": {**_P, "--audit-checkpoint-dir": "abs", "--supervisor-pid": "gen", "--supervisor-birth": "birth"},
+    "service:install": {**_P, **_M, **_J, "--user": "flag", "--with-health-check": "flag"},
+    "service:uninstall": {**_P, **_M, **_J, "--user": "flag"},
+    "service:status": {**_P, **_J, "--user": "flag"},
+    "service:start": {**_P, **_J, "--user": "flag", "--timeout": "service_seconds"},
+    "service:stop": {**_P, **_J, "--user": "flag", "--timeout": "service_seconds"},
+    "service:_supervise": {"--state-root": "abs"},
+    "service:_health-tick": {"--state-root": "abs"},
     "proxy": {**_P, "--seat": "str", "--check": "flag"},
     "doctor": {**_P, **_J, "--seat": "str", "--role": "drole", "--require-tools": "csv", "--offline": "flag", "--observe": "obs"},
-    "admin:backup": {**_P, **_M, **_J, "--out": "abs"},
-    "admin:restore": {**_P, **_M, **_J, "--manifest": "abs", "--reconcile": "abs"},
+    "admin:backup": {**_P, **_M, **_J, "--out": "abs", "--allow-coordinator-device-drift": "flag"},
+    "admin:restore": {**_P, **_M, **_J, "--manifest": "abs", "--reconcile": "abs", "--disposition": "abs"},
     "admin:verify-audit": {**_P, **_M, **_J, "--resume": "flag"},
     "admin:rotate-listener-key": {**_P, **_M, **_J, "--to": "gen", "--retire": "gen", "--force": "flag"},
     "send": {
@@ -55,11 +65,21 @@ _SPECS: dict[str, dict[str, str]] = {
     "agents": {**_P, **_J, "--seat": "str"},
     "ping": {**_P, **_J, "--seat": "str", "--status": "str", "--status-seconds": "posday"},
     "poller": {**_P, **_J, "--seat": "str", "--once": "flag", "--limit": "lim", "--since-id": "nonneg64"},
-    "exit-wake": {**_P, **_J, "--seat": "str", "--status": "flag", "--ids": "ids"},
+    "watch": {
+        **_P, **_J, "--seat": "str", "--owner-pid": "gen", "--owner-start": "str",
+        "--owner": "str", "--owner-match": "csv", "--once": "flag", "--status": "flag",
+        "--interval": "watch_seconds", "--timeout": "watch_seconds", "--max-log-bytes": "log_bytes",
+        "--standby-timeout": "obs", "--role": "role", "--no-broadcast": "flag", "--session-nonce": "nonce",
+    },
+    "exit-wake": {
+        **_P, **_J, "--seat": "str", "--status": "flag", "--ids": "ids", "--managed": "flag",
+        "--role": "role", "--timeout": "posday", "--poll-ms": "poll_ms",
+        "--owner-pid": "gen", "--owner-start": "str",
+    },
 }
 _HELP = (
     "usage: agent-bus-server [--version] [--help] <command> [options]\n"
-    "commands: init, setup, serve, proxy, doctor, admin, send, read, ack, complete, agents, ping, poller, exit-wake\n"
+    "commands: init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake\n"
 )
 _ADMIN_HELP = (
     "usage: agent-bus-server admin <subcommand> [options]\n"
@@ -69,6 +89,8 @@ _ADMIN_HELP = (
 _BOUNDS = {
     "id": (1, 2**63 - 1), "nonneg64": (0, 2**63 - 1), "lim": (1, 200), "gen": (1, 2**31 - 1),
     "budget": (1000, 2**31 - 1), "obs": (0, 3600), "nonneg": (0, 2**31 - 1), "posday": (1, 86400),
+    "watch_seconds": (1, 300), "log_bytes": (4096, 16777216), "poll_ms": (50, 5000),
+    "service_seconds": (1, 120),
 }
 _ROLES = frozenset({"seat", "poller", "wake-controller", "service"})
 
@@ -87,21 +109,28 @@ def _scrub_serve_env() -> None:
 def _command_help(cmd: str, sub: str | None = None) -> str:
     if cmd == "admin" and sub is None:
         return _ADMIN_HELP
-    key = f"admin:{sub}" if cmd == "admin" and sub else cmd
+    if cmd == "service" and sub is None:
+        return "usage: agent-bus-server service {install,uninstall,start,stop,status} [options]\n"
+    key = f"{cmd}:{sub}" if cmd in _NESTED_CMDS and sub else cmd
     spec = _SPECS.get(key)
     if spec is None:
         return _HELP
-    label = f"admin {sub}" if cmd == "admin" and sub else cmd
+    label = f"{cmd} {sub}" if cmd in _NESTED_CMDS and sub else cmd
     return f"usage: agent-bus-server {label} [options]\noptions: {' '.join(sorted(spec))}\n"
 
 
 def _parse_int(raw: str, lo: int, hi: int) -> int:
-    if not re.fullmatch(r"[0-9]+", raw) or not (lo <= int(raw) <= hi):
+    digits = raw.lstrip("0") or "0"
+    if not re.fullmatch(r"[0-9]+", raw) or len(digits) > len(str(hi)) or not (lo <= int(digits) <= hi):
         raise _UsageError
-    return int(raw)
+    return int(digits)
 
 
 def _parse_val(kind: str, raw: str) -> Any:
+    if kind == "birth":
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", raw) or int(raw) >= 2**64:
+            raise _UsageError
+        return raw
     if kind in _BOUNDS:
         return _parse_int(raw, *_BOUNDS[kind])
     if kind == "abs":
@@ -110,6 +139,10 @@ def _parse_val(kind: str, raw: str) -> Any:
         return raw
     if kind == "sha":
         if not re.fullmatch(r"[0-9a-f]{64}", raw):
+            raise _UsageError
+        return raw
+    if kind == "nonce":
+        if not re.fullmatch(r"[0-9a-f]{32}", raw):
             raise _UsageError
         return raw
     if kind == "harness":
@@ -166,8 +199,36 @@ def _validate_setup(opts: dict[str, Any]) -> None:
 def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
     if key == "setup":
         _validate_setup(opts)
+    elif key == "watch":
+        explicit = "owner_pid" in opts or "owner_start" in opts
+        auto = "owner" in opts or "owner_match" in opts
+        if (
+            not opts.get("seat") or sum((explicit, auto, bool(opts.get("once")), bool(opts.get("status")))) != 1
+            or explicit and not (opts.get("owner_pid") and opts.get("owner_start"))
+            or auto and not (opts.get("owner") == "auto" and opts.get("owner_match"))
+            or "timeout" in opts and not opts.get("once")
+            or "standby_timeout" in opts and not (explicit or auto)
+            or opts.get("role", "poller") not in ("poller", "seat")
+        ):
+            raise _UsageError
+    elif key == "exit-wake":
+        if not opts.get("seat"):
+            raise _UsageError
+        if opts.get("managed"):
+            if ("status" in opts or "ids" in opts
+                or opts.get("role", "poller") not in ("poller", "wake-controller")
+                or ("owner_pid" in opts) != ("owner_start" in opts)
+                or "owner_start" in opts and not opts["owner_start"]):
+                raise _UsageError
+        elif not (opts.get("status") and opts.get("ids")) or opts.keys() & {
+            "role", "timeout", "poll_ms", "owner_pid", "owner_start",
+        }:
+            raise _UsageError
     elif (
-        (key == "admin:backup" and not opts.get("out"))
+        (key == "serve" and ("supervisor_pid" in opts) != ("supervisor_birth" in opts))
+        or (key in {"service:install", "service:uninstall"} and not opts.get("user"))
+        or (key.startswith("service:_") and not opts.get("state_root"))
+        or (key == "admin:backup" and not opts.get("out"))
         or (key == "admin:restore" and not (opts.get("manifest") and opts.get("reconcile")))
         or (key == "admin:verify-audit" and opts.get("apply") and not opts.get("resume"))
         or (key == "admin:rotate-listener-key" and (bool(opts.get("to")) == bool(opts.get("retire")) or (opts.get("force") and not opts.get("retire"))))
@@ -176,7 +237,6 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         or (key == "ack" and opts.get("id") is None)
         or (key == "complete" and (opts.get("id") is None or not opts.get("result_stdin")))
         or (key == "poller" and not (opts.get("seat") and opts.get("once")))
-        or (key == "exit-wake" and not (opts.get("seat") and opts.get("status") and opts.get("ids")))
     ):
         raise _UsageError
 
@@ -210,16 +270,58 @@ def _legacy_passthrough(cmd: str, rest: list[str]) -> int:
             sys.argv[0] = prev_argv0
 
 
-def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, Any], stdin: Any, stdout: Any, stderr: Any) -> int:
-    if cmd == "serve":
+def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, Any], stdin: Any, stdout: Any, stderr: Any, *, launch: float | None = None) -> int:
+    if cmd == "serve" or cmd == "service" and sub in {"_supervise", "_health-tick"}:
         _scrub_serve_env()
     from . import _paths
 
-    root = _paths.resolve_root(profile=opts.get("profile"), state_root=opts.get("state_root"))
+    if cmd == "service" and sub == "stop":
+        from . import _service
+
+        def prepare():
+            meta()
+            return _paths.resolve_root(profile=opts.get("profile"), state_root=opts.get("state_root"))
+
+        started = launch if launch is not None else time.perf_counter()
+        return _service.stop_cli(None, opts, started, stdout, raw=stdout is sys.stdout, prepare=prepare, error_output=stderr)
+    try:
+        root = _paths.resolve_root(profile=opts.get("profile"), state_root=opts.get("state_root"))
+    except (ManagedError, OSError):
+        if cmd != "watch" or not opts.get("status"):
+            raise
+        from . import _watch
+
+        rc, payload = _watch.unparseable_status(opts["seat"])
+        _emit(payload, bool(opts.get("json")), stdout, stderr)
+        return rc
+    if cmd == "watch":
+        from . import _watch
+
+        result = _watch.run(root, opts, meta, launch if launch is not None else time.perf_counter())
+        if isinstance(result, tuple):
+            rc, payload = result
+            _emit(payload, bool(opts.get("json")), stdout, stderr)
+            return rc
+        return result
+    if cmd == "exit-wake" and opts.get("managed"):
+        from . import exit_wake
+
+        return exit_wake.run_managed(root, opts, launch if launch is not None else time.perf_counter())
     if cmd == "serve":
         from . import _operations
 
-        return _operations.run_serve(root, opts.get("audit_checkpoint_dir"))
+        return _operations.run_serve(root, opts.get("audit_checkpoint_dir"), supervisor_pid=opts.get("supervisor_pid"),
+                                     supervisor_birth=opts.get("supervisor_birth"))
+    if cmd == "service":
+        from . import _service
+
+        started = launch if launch is not None else time.perf_counter()
+        result = _service.run(root, sub, opts, meta, started)
+        if isinstance(result, int):
+            return result
+        rc, payload = result
+        _emit(payload, bool(opts.get("json")), stdout, stderr)
+        return rc
     if cmd == "proxy":
         from . import proxy
 
@@ -248,12 +350,12 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
 
 def _handle_help(args: list[str], out_s: Any) -> bool:
     cmd = args[0]
-    if cmd == "admin":
+    if cmd in _NESTED_CMDS:
         if len(args) == 2 and args[1] in ("-h", "--help"):
-            out_s.write(_command_help("admin"))
+            out_s.write(_command_help(cmd))
             return True
-        if len(args) >= 3 and f"admin:{args[1]}" in _SPECS and any(t in ("-h", "--help") for t in args[2:]):
-            out_s.write(_command_help("admin", args[1]))
+        if len(args) >= 3 and f"{cmd}:{args[1]}" in _SPECS and any(t in ("-h", "--help") for t in args[2:]):
+            out_s.write(_command_help(cmd, args[1]))
             return True
         return False
     if ":" not in cmd and cmd in _SPECS and any(t in ("-h", "--help") for t in args[1:]):
@@ -263,6 +365,7 @@ def _handle_help(args: list[str], out_s: Any) -> bool:
 
 
 def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
+    launch = time.perf_counter()
     args = list(sys.argv[1:] if argv is None else argv)
     in_s, out_s, err_s = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     if args in (["--help"], ["-h"]):
@@ -293,21 +396,37 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             return int(exc.exit_code)
         return _legacy_passthrough(cmd, args[2:])
     want_json = "--json" in args and cmd not in ("serve", "proxy")
+    opts = {}
     try:
         if _handle_help(args, out_s):
             return 0
-        meta = (identity or _identity.guard)()
-        sub, key, tail = (args[1], f"admin:{args[1]}", args[2:]) if cmd == "admin" and len(args) >= 2 else (None, cmd, args[1:])
+        sub, key, tail = (args[1], f"{cmd}:{args[1]}", args[2:]) if cmd in _NESTED_CMDS and len(args) >= 2 else (None, cmd, args[1:])
+        if cmd != "service":
+            meta = (identity or _identity.guard)()
         if ":" in cmd or key not in _SPECS:
             raise _UsageError
         opts = _parse_opts(_SPECS[key], tail)
         _validate_cmd(key, opts)
-        return _dispatch(cmd, sub, opts, meta, stdin if cmd == "proxy" else in_s, stdout if cmd == "proxy" else out_s, err_s)
+        if cmd == "service":
+            identity_check = identity or partial(_identity.guard, allow_uv_launcher=True)
+            meta = identity_check if sub == "stop" else identity_check()
+        return _dispatch(cmd, sub, opts, meta, stdin if cmd == "proxy" else in_s, stdout if cmd == "proxy" else out_s, err_s, launch=launch)
     except _UsageError:
-        _emit({"v": 1, "ok": False, "error": "usage_error", "changed": False}, want_json, out_s, err_s)
+        if cmd == "service":
+            return _service_error(args, "usage_error", 2, want_json, out_s, err_s)
+        payload = {"v": 1, "ok": False, "error": "usage_error", "changed": False}
+        if cmd in ("watch", "exit-wake") and (cmd == "watch" or "--managed" in args):
+            payload["error"] = "usage_invalid"
+        if cmd == "watch":
+            payload["seat"] = opts.get("seat")
+        _emit(payload, want_json, out_s, err_s)
         return 2
     except ManagedError as exc:
+        if cmd == "service":
+            return _service_error(args, exc.code, int(exc.exit_code), want_json, out_s, err_s)
         body: dict[str, Any] = {"v": 1, "ok": False, "error": exc.code}
+        if cmd == "watch":
+            body["seat"] = opts.get("seat")
         if getattr(exc, "outcome", None) == "unknown":
             body["outcome"] = "unknown"
             _emit(body, want_json, out_s, err_s)
@@ -319,8 +438,18 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
         _emit(body, want_json, out_s, err_s)
         return int(exc.exit_code)
     except Exception:
+        if cmd == "service":
+            return _service_error(args, "operation_failed", 1, want_json, out_s, err_s)
         _emit({"v": 1, "ok": False, "error": "operation_failed", "changed": False}, want_json, out_s, err_s)
         return 1
+
+
+def _service_error(args, error, code, want_json, stdout, stderr):
+    from ._service import envelope
+
+    if stdout is not None and stderr is not None:
+        _emit(envelope(args[1] if len(args) > 1 else "unknown", error=error), want_json, stdout, stderr)
+    return code
 
 
 if __name__ == "__main__":

@@ -14,15 +14,17 @@ from urllib.request import urlopen
 
 from _archive import inspect_archive_file
 from check_contract import canonical, digest, read, require
+from verify_distribution import wheel_record_projection_sha256
 
 REPO = "ParaProServices/agent-bus-mcp"
 PROJECT = "agent-bus-server"
 NAME = "io.github.ParaProServices/agent-bus-server"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 TAG = "v" + VERSION
 WORKFLOW = REPO + "/.github/workflows/publish.yml"
-WHEEL = "agent_bus_server-0.3.0-py3-none-any.whl"
-SDIST = "agent_bus_server-0.3.0.tar.gz"
+CODEQL_WORKFLOW = REPO + "/.github/workflows/codeql.yml"
+WHEEL = "agent_bus_server-0.3.1-py3-none-any.whl"
+SDIST = "agent_bus_server-0.3.1.tar.gz"
 DISTS = {WHEEL, SDIST}
 PHASES = ("stage", "prepare", "pypi", "registry", "promote", "reconcile")
 PRIOR = {
@@ -48,7 +50,8 @@ def inventory(folder):
 def manifest(folder, source, build):
     require(re.fullmatch("[0-9a-f]{40}", source) and str(build).isdigit(), "build identity")
     return dict(
-        v=1, source=source, tag=TAG, build=str(build), repository=REPO, artifacts=inventory(folder)
+        v=1, source=source, tag=TAG, build=str(build), repository=REPO, artifacts=inventory(folder),
+        wheel_record_projection_sha256=wheel_record_projection_sha256(folder / WHEEL),
     )
 
 
@@ -199,11 +202,15 @@ def registry(doc, expected):
     )
 
 
-def consumer(report):
+def consumer(report, *, expected_wheel_sha, expected_record_projection_sha):
     require(
         report["argv"] == ["uvx", PROJECT + "@" + VERSION]
-        and report["initialized"]
-        and report["listed"]
+        and report["initialized"] is True
+        and report["listed"] is True
+        and report["cached_wheel_sha256"] in (None, expected_wheel_sha)
+        and report["installed_record_projection_sha256"] == expected_record_projection_sha
+        and type(report["verified_package_files_count"]) is int
+        and report["verified_package_files_count"] > 0
         and report["seat"] == "seat-a"
         and report["absent_anchor_exit"] == 2,
         "consumer",
@@ -238,7 +245,10 @@ def readback(folder, phase):
         )
     if phase != "pypi":
         url = f"https://registry.modelcontextprotocol.io/v0.1/servers/{quote(NAME, safe='')}/versions/{VERSION}"
-        registry(json.loads(download(url)), read(folder / "server.json"))
+        document = json.loads(download(url))
+        registry(document, read(folder / "server.json"))
+        return document["server"]
+    return None
 
 
 def draft_identity(doc, assets, manifest_path, manifest_doc):
@@ -275,6 +285,7 @@ def authorize(ledger, phase, identity, roots):
         "protected-gate",
         "delta",
         "security",
+        "codeql",
         "operator_decisions",
         "timing",
         "study",
@@ -342,8 +353,105 @@ def gate_evidence(folder, source, tree, wheel_sha, recorded):
         for row in (json.loads(line) for line in lines[1:-1])
         if row.get("state") == "pass"
     }
-    require(PROTECTED_CASES <= passed, "gate evidence missing protected cases")
+    require(PROTECTED_CASES == passed, "gate evidence missing protected cases")
     require(recorded == digest(path), "ledger names other gate evidence")
+
+
+def _sarif_rule(result, rules, by_id):
+    reference = result.get("rule") or {}
+    component = (reference.get("toolComponent") or {}).get("index", -1)
+    require(type(component) is int and -1 <= component < len(rules) - 1, "invalid CodeQL tool component index")
+    ids = {value for value in (result.get("ruleId"), reference.get("id")) if value is not None}
+    require(len(ids) <= 1, "CodeQL rule mismatch")
+    rule_id = next(iter(ids), None)
+    indices = (result.get("ruleIndex", -1), reference.get("index", -1))
+    require(all(type(index) is int and index >= -1 for index in indices), "invalid CodeQL rule index")
+    require(-1 in indices or indices[0] == indices[1], "CodeQL rule mismatch")
+    index = max(indices)
+    if component >= 0:
+        candidates = [component + 1]
+    elif index >= 0 and rules[0]:
+        candidates = [0]
+    else:
+        candidates = [i for i, definitions in enumerate(by_id) if rule_id in definitions]
+        if rule_id is None and index >= 0:
+            candidates = [i for i, definitions in enumerate(rules) if definitions]
+    require(candidates, "unmapped CodeQL rule")
+    require(len(candidates) == 1, "ambiguous CodeQL rule IDs")
+    group = candidates[0]
+    if index >= 0:
+        require(index < len(rules[group]), "invalid CodeQL rule index")
+        rule = rules[group][index]
+        require(rule_id is None or rule_id == rule["id"], "CodeQL rule mismatch")
+    else:
+        rule = by_id[group].get(rule_id)
+    require(rule is not None, "unmapped CodeQL rule")
+    return rule
+
+
+def sarif_counts(doc):
+    """Resolve effective SARIF levels against the declared CodeQL rules."""
+    require(doc["version"] == "2.1.0" and isinstance(doc["runs"], list) and doc["runs"], "empty or invalid SARIF")
+    alerts = notes = 0
+    for run in doc["runs"]:
+        tool = run["tool"]
+        driver = tool["driver"]
+        rules = [component.get("rules") or [] for component in [driver, *(tool.get("extensions") or [])]]
+        require(driver["name"] == "CodeQL" and all(isinstance(group, list) for group in rules)
+                and any(rules), "CodeQL rules missing")
+        by_id = [{rule["id"]: rule for rule in group} for group in rules]
+        require(all(len(ids) == len(group) and all(ids) for ids, group in zip(by_id, rules)),
+                "ambiguous CodeQL rule IDs")
+        require(isinstance(run["results"], list), "CodeQL results missing")
+        for result in run["results"]:
+            require(not result.get("suppressions"), "suppressed CodeQL result")
+            rule = _sarif_rule(result, rules, by_id)
+            level = result.get("level", rule.get("defaultConfiguration", {}).get("level", "warning"))
+            require(level in {"error", "warning", "note", "none"}, "unknown CodeQL level")
+            alerts += level in {"error", "warning"}
+            notes += level == "note"
+    return alerts, notes
+
+
+def codeql_receipt(sarif, source, tree, workflow, run_id):
+    require(
+        all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (source, tree, workflow))
+        and re.fullmatch("[1-9][0-9]*", run_id),
+        "CodeQL identity",
+    )
+    alerts, notes = sarif_counts(read(sarif))
+    require(alerts == 0, f"CodeQL alerts: {alerts}")
+    return dict(v=1, source=source, tree=tree, workflow=workflow, run_id=run_id,
+                sarif_sha256=digest(sarif), alert_count=alerts, note_count=notes)
+
+
+def _codeql_attestation(subject, source, workflow, run_id):
+    command = [
+        "gh", "attestation", "verify", str(subject), "--repo", REPO,
+        "--signer-workflow", CODEQL_WORKFLOW, "--signer-digest", workflow,
+        "--source-digest", source, "--source-ref", "refs/heads/main",
+        "--cert-oidc-issuer", "https://token.actions.githubusercontent.com",
+        "--deny-self-hosted-runners", "--format", "json",
+    ]
+    results = json.loads(subprocess.check_output(command))
+    invocation = re.escape(f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/") + r"[1-9][0-9]*"
+    require(
+        any(re.fullmatch(invocation, item["verificationResult"]["signature"]["certificate"].get("runInvocationURI", ""))
+            for item in results),
+        "CodeQL run claim",
+    )
+
+
+def codeql_evidence(folder, source, tree, recorded_sha):
+    receipt, sarif = folder / "codeql-receipt.json", folder / "codeql.sarif"
+    require(all(p.is_file() and not p.is_symlink() for p in (receipt, sarif)), "missing CodeQL evidence")
+    require(digest(receipt) == recorded_sha, "CodeQL ledger digest")
+    doc = read(receipt)
+    expected = codeql_receipt(sarif, source, tree, doc["workflow"], doc["run_id"])
+    require(receipt.read_bytes() == canonical(expected), "CodeQL receipt mismatch")
+    for subject in (receipt, sarif):
+        _codeql_attestation(subject, source, doc["workflow"], doc["run_id"])
+    print(f"CodeQL verified with {doc['note_count']} notes")
 
 
 def provenance(path, folder, source):
@@ -417,7 +525,12 @@ def verify(path, folder, phase):
         wheels[0],
         ledger["body"]["evidence"]["protected-gate"],
     )
-    consume(ledger_path, ledger)
+    codeql_evidence(Path(os.environ["CODEQL_EVIDENCE"]), doc["source"], tree, ledger["body"]["evidence"]["codeql"])
+    if phase == "promote":
+        report = Path(os.environ["CONSUMER_REPORT"])
+        require(digest(report) == ledger["body"]["evidence"]["installed_consumer"], "consumer ledger digest")
+        consumer(read(report), expected_wheel_sha=wheels[0],
+                 expected_record_projection_sha=doc["wheel_record_projection_sha256"])
     provenance(path, folder, doc["source"])
     if phase != "prepare":
         draft = json.loads(
@@ -426,6 +539,7 @@ def verify(path, folder, phase):
         draft_identity(draft, draft["assets"], path, doc)
     if phase in ("registry", "promote"):
         readback(folder, "pypi" if phase == "registry" else "registry")
+    consume(ledger_path, ledger)
 
 
 def main():

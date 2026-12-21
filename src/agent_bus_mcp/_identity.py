@@ -8,10 +8,12 @@ import csv
 import hashlib
 import hmac
 import importlib.metadata as importlib_metadata
+import io
 import os
 import re
 import sys
 import sysconfig
+import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -138,6 +140,39 @@ def _verify_sources(record: dict[str, tuple[str, str, int | None]], paths: Itera
             raise ManagedError("record_mismatch", _REFUSED)
 
 
+def _verified_projection(dist, record):
+    rows = []
+    paths = []
+    for row in csv.reader(dist.read_text("RECORD").splitlines()):
+        if not row:
+            continue
+        name = row[0].replace("\\", "/")
+        parent, _, leaf = name.partition("/")
+        owned = parent == "agent_bus_mcp" and not name.endswith(".pyc")
+        metadata = parent.endswith(".dist-info") and leaf in {"METADATA", "WHEEL", "entry_points.txt"}
+        if owned or metadata:
+            path = Path(str(dist.locate_file(row[0])))
+            paths.append(path)
+            algo, digest, size = record[_norm_path(path)]
+            rows.append((name, f"{algo}={digest}", size))
+    _verify_sources(record, paths)
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator="\n").writerows(sorted(rows))
+    return hashlib.sha256(output.getvalue().encode("utf-8")).hexdigest(), len(paths)
+
+
+def _record_projection(dist, record):
+    return _verified_projection(dist, record)[0]
+
+
+def installed_record_witness():
+    """Verify installed package files and bind them to this interpreter's loaded package."""
+    dist = _select_distribution(importlib_metadata.distributions(), _PKG_VERSION)
+    record = _parse_record(dist)
+    _verify_sources(record, [Path(__file__), Path(str(sys.modules[__package__].__file__))])
+    return _verified_projection(dist, record)
+
+
 def _find_owned_launcher(script_dir: Path, record: dict[str, tuple[str, str, int | None]]) -> Path:
     for suffix in _pathext_suffixes():
         candidate = script_dir / f"{CANONICAL_SCRIPT}{suffix}"
@@ -158,6 +193,7 @@ def _resolve_argv0(argv0: str, path_dirs: list[Path]) -> Path | None:
 
 def _scan_path_collisions(
     path_dirs: list[Path], record: dict[str, tuple[str, str, int | None]], launcher_norm: str,
+    aliases: dict[str, str],
 ) -> tuple[list[str], bool]:
     warnings: list[str] = []
     shadowed = seen_canonical = False
@@ -171,6 +207,7 @@ def _scan_path_collisions(
                 if not _is_runnable(cand):
                     continue
                 norm = _norm_path(cand)
+                norm = aliases.get(norm, norm)
                 if norm == launcher_norm:
                     seen_canonical = True
                 elif norm not in record:
@@ -179,6 +216,43 @@ def _scan_path_collisions(
                         warnings.append(tag)
                     shadowed = shadowed or (name == CANONICAL_SCRIPT and not seen_canonical)
     return warnings, shadowed
+
+
+def _uv_launcher_aliases(dist, launcher, record):
+    """Verify persistent uv entry point copies against their installed RECORD entries."""
+    receipt_path = launcher.parent.parent / "uv-receipt.toml"
+    try:
+        if (dist.read_text("INSTALLER") or "").strip() != "uv" or receipt_path.is_symlink():
+            return {}
+        with receipt_path.open("rb") as receipt:
+            raw = receipt.read(65537)
+        if len(raw) > 65536:
+            return {}
+        entrypoints = tomllib.loads(raw.decode("utf-8"))["tool"]["entrypoints"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(entrypoints, list):
+        return {}
+    aliases = {}
+    for item in entrypoints:
+        if not isinstance(item, dict) or item.get("name") not in COLLISION_SCRIPTS or item.get("from") != DIST_NAME:
+            continue
+        raw_path = item.get("install-path")
+        if not isinstance(raw_path, str):
+            continue
+        alias = Path(raw_path)
+        original = launcher.parent / alias.name
+        if not alias.is_absolute() or alias.stem.casefold() != item["name"] or not _is_runnable(alias):
+            continue
+        try:
+            _verify_sources(record, (original,))
+            spec, digest, size = record[_norm_path(original)]
+            actual, _, length = _file_digests(alias)
+            if spec == "sha256" and hmac.compare_digest(actual, digest) and (size is None or length == size):
+                aliases[_norm_path(alias)] = _norm_path(original)
+        except ManagedError:
+            continue
+    return aliases
 
 
 def _collect_sources(pkg_path: Path, cli_path: Path, *, include_loaded: bool) -> list[Path]:
@@ -200,7 +274,7 @@ def _collect_sources(pkg_path: Path, cli_path: Path, *, include_loaded: bool) ->
 def guard(
     argv0: str | None = None, *, path_env: str | None = None, distributions: Iterable[Any] | None = None,
     script_dir: Path | None = None, package_file: Path | None = None, cli_file: Path | None = None,
-    expected_version: str = _PKG_VERSION,
+    expected_version: str = _PKG_VERSION, allow_uv_launcher: bool = False,
 ) -> dict[str, Any]:
     """Verify installed distribution, wheel RECORD hashes, launcher ownership, and PATH collisions."""
     dists = list(distributions) if distributions is not None else list(importlib_metadata.distributions())
@@ -211,12 +285,14 @@ def guard(
     _verify_sources(record, _collect_sources(pkg_path, cli_path, include_loaded=package_file is None))
     launcher = _find_owned_launcher(Path(script_dir) if script_dir is not None else Path(sysconfig.get_path("scripts") or ""), record)
     launcher_norm = _norm_path(launcher)
+    aliases = _uv_launcher_aliases(dist, launcher, record) if allow_uv_launcher else {}
     path_dirs = [Path(p) for p in (os.environ.get("PATH", "") if path_env is None else path_env).split(os.pathsep) if p]
-    collisions, shadowed = _scan_path_collisions(path_dirs, record, launcher_norm)
+    collisions, shadowed = _scan_path_collisions(path_dirs, record, launcher_norm, aliases)
     invoked = sys.argv[0] if argv0 is None else argv0
     if invoked and _norm_path(Path(invoked)) != _norm_path(cli_path):
         resolved = _resolve_argv0(invoked, path_dirs)
-        if resolved is None or _norm_path(resolved) != launcher_norm:
+        resolved_norm = _norm_path(resolved) if resolved is not None else ""
+        if aliases.get(resolved_norm, resolved_norm) != launcher_norm:
             raise ManagedError("launcher_unverified", _REFUSED)
         if shadowed and not any(sep in invoked for sep in ("/", "\\")):
             raise ManagedError("launcher_shadowed", _REFUSED)
@@ -224,4 +300,5 @@ def guard(
     return {
         "distribution": DIST_NAME, "version": str(dist.version), "executable": str(launcher),
         "installed_sha256": launcher_hex, "collisions": collisions,
+        "record_projection_sha256": _record_projection(dist, record),
     }

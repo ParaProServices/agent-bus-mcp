@@ -7,7 +7,12 @@ import secrets
 from . import _private_io as io
 from ._errors import match
 
-PHASES = {
+RESTORE_COORDINATOR_PHASES = {
+    "quarantining_coordinator",
+    "awaiting_disposition",
+    "archiving_coordinator",
+}
+PHASES = RESTORE_COORDINATOR_PHASES | {
     "snapshot",
     "archiving_prior_epoch",
     "staging",
@@ -45,14 +50,33 @@ def intent(kind, phase, **values):
 
 def validate(path, entry):
     match(BASE <= entry.keys() and entry["phase"] in PHASES)
+    if entry["phase"] in RESTORE_COORDINATOR_PHASES:
+        match(entry["kind"] == "restore")
     match(
         type(entry["v"]) is int and entry["v"] == 1 and re.fullmatch("[0-9a-f]{32}", entry["op_id"])
     )
     match(type(entry["created_dir"]) is bool and isinstance(entry["owned_paths"], list))
     for name in entry["owned_paths"]:
         io.relative(path.parent.parent, name)
-    for key in ("old_sha256", "new_sha256"):
-        match(entry[key] is None or re.fullmatch("[0-9a-f]{64}", entry[key]))
+    for key in ("old_sha256", "new_sha256", "unresolved_sha256", "disposition_sha256"):
+        digest = entry.get(key)
+        match(digest is None or isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest))
+    if "archive_id" in entry and entry["archive_id"] is not None:
+        match(isinstance(entry["archive_id"], str) and bool(entry["archive_id"]))
+    if "coordinator_archive_root" in entry and entry["coordinator_archive_root"] is not None:
+        match(isinstance(entry["coordinator_archive_root"], str) and bool(entry["coordinator_archive_root"]))
+    for key, required, nullable in (
+        ("coordinator_seats", ("seat", "state"),
+         ("raw_db_sha256", "raw_journal_sha256", "pre_recovery_bak_path")),
+        ("services_archive_entries", ("path", "pre_sha256", "state"), ()),
+    ):
+        rows = entry.get(key)
+        if rows is not None:
+            match(isinstance(rows, list))
+            for row in rows:
+                match(isinstance(row, dict) and all(isinstance(row.get(field), str) for field in required))
+                match(all(field in row and (row[field] is None or isinstance(row[field], str))
+                          for field in nullable))
     return entry
 
 

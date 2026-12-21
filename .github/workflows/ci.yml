@@ -95,6 +95,32 @@ jobs:
           python tools/protected_gate.py build
           python tools/release_verify.py --create --phase stage --manifest manifest.json --dir dist
           python tools/privacy_guard.py payload --manifest manifest.json --dir dist
+      - name: Bind all matrix inputs to the build
+        run: |
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "tools")
+          from check_contract import canonical, digest
+          from run_matrix import git, one
+          from hashlib import sha256
+
+          wheel = digest(one(Path("dist"), "*.whl"))
+          sdist = digest(one(Path("dist"), "*.tar.gz"))
+          locks = {"default": "0580", "0311": "0311", "0580": "0580"}
+          head = git("rev-parse", "HEAD")
+          inputs = {
+              tag: sha256(canonical([head, digest(Path(f"tools/requirements-uv{lock}.lock")), None, wheel, sdist])).hexdigest()
+              for tag, lock in locks.items()
+          }
+          Path("expected-inputs.json").write_bytes(canonical(inputs))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: expected-inputs
+          path: expected-inputs.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: candidate
@@ -144,6 +170,32 @@ jobs:
           path: ${{ runner.temp }}/run/*.jsonl
           if-no-files-found: error
 
+  endurance-smoke:
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - run: python tools/endurance_v031.py --cycles 20 --out endurance.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: endurance-${{ matrix.os }}
+          path: endurance.json*
+          if-no-files-found: error
+
   evidence:
     if: always()
     needs: test
@@ -161,7 +213,10 @@ jobs:
         with:
           pattern: receipts-*
           path: public
-      - run: python tools/run_matrix.py --aggregate public
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: expected-inputs
+      - run: python tools/run_matrix.py --aggregate public --expected-input expected-inputs.json
 
   commit-authors:
     name: commit authors are GitHub accounts
@@ -200,7 +255,7 @@ jobs:
           echo "All $checked commits have a GitHub account as author and committer."
   ci:
     if: always()
-    needs: [source, quality, build, test, evidence, commit-authors]
+    needs: [source, quality, build, test, endurance-smoke, evidence, commit-authors]
     runs-on: ubuntu-latest
     steps:
       - run: |
@@ -208,6 +263,7 @@ jobs:
           test "${{ needs.quality.result }}" = success
           test "${{ needs.build.result }}" = success
           test "${{ needs.test.result }}" = success
+          test "${{ needs.endurance-smoke.result }}" = success
           test "${{ needs.evidence.result }}" = success
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             test "${{ needs.commit-authors.result }}" = success

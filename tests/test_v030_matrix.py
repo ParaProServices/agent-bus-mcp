@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import protected_gate as gate
 import receipts
 import run_matrix as matrix
-import smoke_v030 as smoke
+import smoke_v031 as smoke
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = dict(ref="c" * 40, contract_sha256="d" * 64, lock_sha256="e" * 64)
@@ -142,6 +143,54 @@ def test_env_blanket_strip(monkeypatch):
     for key in keys:
         monkeypatch.setenv(key, "fixture")
     assert not set(keys).intersection(matrix.clean_environment())
+
+
+@pytest.mark.parametrize("mode", ["installed", "sdist", "sealed"])
+def test_artifact_cell_requires_purelib_import(mode, tmp_path, monkeypatch):
+    import agent_bus_mcp
+
+    repo = tmp_path / "repo"
+    purelib = tmp_path / "env/Lib/site-packages"
+    monkeypatch.setattr(matrix, "ROOT", repo)
+    monkeypatch.setattr(matrix.sysconfig, "get_path", lambda name: str(purelib) if name == "purelib" else None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("TEST_MODE", mode)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(pytest, "main", lambda *_args, **_kwargs: 0)
+
+    def verify(path):
+        monkeypatch.setattr(agent_bus_mcp, "__file__", str(path / "agent_bus_mcp/__init__.py"))
+        return matrix.installed_origin(agent_bus_mcp.__file__) if mode == "sealed" else matrix.worker([])
+
+    assert verify(purelib) in (None, 0)
+    with pytest.raises(ValueError, match="source leaked"):
+        verify(repo / "src")
+    with pytest.raises(ValueError, match="wrong import origin"):
+        verify(purelib.parent)
+
+
+@pytest.mark.parametrize("mode", ["installed", "sdist"])
+def test_artifact_cell_leaves_pythonpath_unset(mode, tmp_path, monkeypatch):
+    exe = tmp_path / "python.exe"
+    exe.with_name("agent-bus-server" + (".exe" if os.name == "nt" else "")).touch()
+    wheel = tmp_path / "candidate.whl"
+    args = SimpleNamespace(out=tmp_path, lock=None, wheel=wheel, sdist=tmp_path / "source.tar.gz",
+                           profile="public", only="focused")
+    monkeypatch.setattr(matrix, "environment", lambda *_: (exe, {}))
+    monkeypatch.setattr(matrix, "installed", lambda *_: None)
+    monkeypatch.setattr(matrix, "one", lambda *_: wheel)
+    monkeypatch.setattr(matrix, "select", lambda _: [])
+    monkeypatch.setattr(matrix, "ingest", lambda *_: None)
+
+    def run(command, *, cwd, env, **_):
+        assert "PYTHONPATH" not in env
+        if "--worker" in command:
+            assert env["TEST_MODE"] == mode and cwd == tmp_path / mode
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(matrix.subprocess, "run", run)
+    matrix.run_cell(args, mode, {}, None)
 
 
 # --- R1 remediation: receipts, shared policy digest and the protected gate bindings ---------------
@@ -424,11 +473,11 @@ def test_scan_rejects_fabricated_receipts_from_modified_tools(tmp_path, monkeypa
         scan(git_tree(repo, "rev-parse", "HEAD"), "workflow_dispatch", "relay-plain")
 
 
-WHEEL = "agent_bus_server-0.3.0-py3-none-any.whl"
-INFO = "agent_bus_server-0.3.0.dist-info/"
+WHEEL = "agent_bus_server-0.3.1-py3-none-any.whl"
+INFO = "agent_bus_server-0.3.1.dist-info/"
 PYPROJECT = b"""[project]
 name = "agent-bus-server"
-version = "0.3.0"
+version = "0.3.1"
 license-files = ["LICENSE", "NOTICE"]
 
 [project.scripts]
@@ -491,23 +540,23 @@ def test_wheel_is_exactly_the_tracked_package():
 
 
 def junit_report(names):
-    cases = "".join(f'<testcase classname="tests.t" name="{name}"/>' for name in names)
+    cases = "".join(f'<testcase classname="{module}" name="{name}"/>' for module, name in names)
     return ('<?xml version="1.0"?><testsuites><testsuite>' + cases + "</testsuite></testsuites>").encode()
 
 
 def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
-    """M-13, L-18: eight test names prove nothing; the uploaded rows decide."""
-    names = [node.split("::")[-1] for node in matrix.select(gate.SELECT)]
+    """M-13, L-18: the selected test names prove nothing; the uploaded rows decide."""
+    names = [tuple(node.replace(".py::", "::").replace("/", ".").split("::")) for node in gate.SELECT_LINUX]
     raw = tmp_path / "raw"
     raw.mkdir()
     (raw / "tests.xml").write_bytes(junit_report(names))
     with pytest.raises(ValueError, match="schema rows missing"):
-        gate.tests(raw)
+        gate.tests(raw, "paired")
     rows = receipts.export_schema_rows(tmp_path / "store")
     assert receipts.verify_schema_rows(rows, gate.contract.SCHEMA) == []
     assert receipts.schema_rows_digest(rows["initialized"]) == gate.contract.SCHEMA
     (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(rows))
-    gate.tests(raw)
+    gate.tests(raw, "paired")
 
     def refused(change, reason):
         doc = json.loads(matrix.canonical(rows))
@@ -516,7 +565,7 @@ def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
         assert any(reason in p for p in problems), (reason, problems)
         (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(doc))
         with pytest.raises(ValueError, match="schema rows"):
-            gate.tests(raw)
+            gate.tests(raw, "paired")
 
     refused(lambda doc: doc["initialized"][0].__setitem__(4, "CREATE TABLE other(x)"), "legacy schema row")
     refused(lambda doc: doc["initialized"].pop(), "legacy schema row")
@@ -528,22 +577,22 @@ def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
     (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(rows))
     (raw / "tests.xml").write_bytes(junit_report(names[:-1]))
     with pytest.raises(ValueError, match="incomplete qualification"):
-        gate.tests(raw)
-    (raw / "tests.xml").write_bytes(junit_report([*names[:-1], "test_other"]))
+        gate.tests(raw, "paired")
+    (raw / "tests.xml").write_bytes(junit_report([*names[:-1], ("tests.other", "test_other")]))
     with pytest.raises(ValueError, match="wrong tests"):
-        gate.tests(raw)
+        gate.tests(raw, "paired")
 
 
 def test_junit_is_parsed_without_entities_or_bulk(tmp_path):
     path = tmp_path / "tests.xml"
-    path.write_bytes(junit_report(["test_a"]))
+    path.write_bytes(junit_report([("tests.t", "test_a")]))
     assert len(gate.junit(path).findall(".//testcase")) == 1
     bomb = b'<?xml version="1.0"?><!DOCTYPE t [<!ENTITY a "aaaa">]><testsuite>&a;</testsuite>'
     for body in (bomb, bomb.replace(b"DOCTYPE", b"doctype"), b"<t><!ENTITY a 'b'></t>"):
         path.write_bytes(body)
         with pytest.raises(ValueError, match="declares entities"):
             gate.junit(path)
-    path.write_bytes(junit_report(["test_a"]) + b" " * gate.MAX_JUNIT)
+    path.write_bytes(junit_report([("tests.t", "test_a")]) + b" " * gate.MAX_JUNIT)
     with pytest.raises(ValueError, match="oversized"):
         gate.junit(path)
 

@@ -17,6 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 DELTA = json.loads((ROOT / "tests/contracts/v030-delta.json").read_bytes())
 
 
+def qualification_delta():
+    """The relay supplies the approved candidate delta alongside the retained historical fixture."""
+    path = ROOT / "delta.json"
+    if path.is_file() and receipts.selected_profile() == "protected":
+        return load(path)
+    return load(ROOT / "tests/contracts/v031-delta.json")
+
+
 @pytest.fixture
 def raw():
     if receipts.selected_profile() != "protected":
@@ -35,7 +43,8 @@ def load(path):
 def approved_rows(raw):
     """The delta rows that apply to this run: Windows-only rows count in the sealed mode alone."""
     sealed = load(raw / "binding.json")["mode"] == "sealed"
-    return [row for row in DELTA["changes"] if sealed or row["id"] not in DELTA["sealed_only"]]
+    delta = qualification_delta()
+    return [row for row in delta["changes"] if sealed or row["id"] not in delta["sealed_only"]]
 
 
 def test_seal_before_candidate(raw):
@@ -96,7 +105,7 @@ def test_delta_exact(raw):
         contract.compare(reference, candidate, rows[1:])
     with pytest.raises(ValueError, match="unexpected leaf"):
         contract.compare(reference, reference, rows)
-    assert contract.review(raw, DELTA)
+    assert contract.review(raw, qualification_delta())
 
 
 def test_mutants(raw):

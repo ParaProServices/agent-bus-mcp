@@ -14,14 +14,19 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 > managed CLI entrypoint is **`agent-bus-server`**, its legacy console scripts remain
 > preserved (`agent-bus-mcp`, `agent-bus-admin`, `agent-bus-auth-admin`,
 > `agent-bus-exit-wake`, `agent-bus-poller`, `agent-bus-web`), and the Python module is
-> `agent_bus_mcp`. Install a pinned release with `pip install agent-bus-server==0.3.0` or
-> run `uvx agent-bus-server@0.3.0`. Do **not** install `agent-bus-mcp` from PyPI: that
+> `agent_bus_mcp`. Install a pinned release with `pip install agent-bus-server==0.3.1` or
+> run `uvx agent-bus-server@0.3.1`. Do **not** install `agent-bus-mcp` from PyPI: that
 > name belongs to a separate, unrelated project.
 >
 > **Repairing a mixed or pre-rename environment:** never attempt in-place uninstall/reinstall
 > over a shared environment that also contains a foreign `agent-bus-mcp` package. Create a
-> **fresh isolated virtual environment** and install `agent-bus-server==0.3.0` there, then
-> verify `agent-bus-server --version` returns `0.3.0`.
+> **fresh isolated virtual environment** and install `agent-bus-server==0.3.1` there, then
+> verify `agent-bus-server --version` returns `0.3.1`.
+>
+> | Component | Version |
+> | --- | --- |
+> | Python distribution and Registry server | 0.3.1 |
+> | Claude Code plugin | 0.1.0 |
 >
 > **Managed single-account boundary:** Managed v0.3 profiles are isolated to one OS user
 > account per state root (`~/.local/share/agent-bus/profiles/<profile>` on POSIX,
@@ -75,20 +80,20 @@ flowchart LR
 
 Requires **Python 3.11+**.
 
-> **Install `agent-bus-server==0.3.0`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
+> **Install `agent-bus-server==0.3.1`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
 > installs an unrelated third-party package.
 
 ```bash
-# 1. Create a fresh isolated virtual environment and install pinned v0.3.0
+# 1. Create a fresh isolated virtual environment and install pinned v0.3.1
 python -m venv .venv
 # Linux / macOS:
 source .venv/bin/activate
 # Windows PowerShell:
 # .venv\Scripts\Activate.ps1
-pip install agent-bus-server==0.3.0
+pip install agent-bus-server==0.3.1
 
 # Preinstall / readback verification
-agent-bus-server --version   # prints 0.3.0
+agent-bus-server --version   # prints 0.3.1
 
 # 2. Initialize a managed profile and enroll two seats offline (dry-run by default; pass --apply)
 agent-bus-server init --profile team --bus 127.0.0.1:8765 --apply --json
@@ -158,7 +163,7 @@ pytest -q
 
 ## Connecting Agent Harnesses (Legacy Direct HTTP)
 
-For managed v0.3 stdio proxying (`agent-bus-server` / `uvx agent-bus-server@0.3.0` with
+For managed v0.3 stdio proxying (`agent-bus-server` / `uvx agent-bus-server@0.3.1` with
 `AGENT_BUS_SEAT`), see [Quickstart (Managed Local Install)](#quickstart-managed-local-install)
 above. For legacy direct Streamable HTTP setups, start the legacy server (`agent-bus-mcp`)
 and register its endpoint (`http://127.0.0.1:8765/mcp`) in each CLI harness.

@@ -13,7 +13,7 @@ from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
 from . import _proof, _schema
-from ._errors import ManagedError, check, match
+from ._errors import Exit, ManagedError, check, match
 from ._proof import derive_pin
 
 __all__ = [
@@ -279,7 +279,7 @@ def _publication_boundary(root, locks):
     try:
         lease = io.lease(path)
     except ManagedError as error:
-        if not isinstance(error.__cause__, (BlockingIOError, PermissionError)):
+        if error.exit_code != Exit.CONFLICT:
             raise
         return True
     lease.close()

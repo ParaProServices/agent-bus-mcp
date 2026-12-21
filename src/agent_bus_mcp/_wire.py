@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strict HTTP/1.1 framing for a single outstanding managed request."""
 
+import json
 import re
 import socket
 import time
@@ -24,6 +25,23 @@ class Deadline:
         if not left > 0:
             raise TimeoutError
         return left
+
+
+class PerfDeadline(Deadline):
+    """Absolute high-resolution deadline for v0.3.1 operations."""
+
+    def __init__(self, end_perf):
+        self.end = end_perf
+        self.settle_waits = 10
+
+    def remaining(self):
+        left = self.end - time.perf_counter()
+        if left <= 0:
+            raise TimeoutError
+        return left
+
+    def sub(self, cap_s):
+        return PerfDeadline(min(self.end, time.perf_counter() + cap_s))
 
 
 def authority(value):
@@ -65,7 +83,7 @@ def request_bytes(bound, body, *, token=None, version=None):
     return ("\r\n".join(fields) + "\r\n\r\n").encode("ascii") + body
 
 
-def _fields(head):
+def _fields(head, *, allow_refusal_close=False):
     lines = head.split(b"\r\n")
     check(len(lines) <= 64)
     status = re.fullmatch(rb"HTTP/1\.1 ([0-9]{3}) [\x20-\x7e]*", lines[0])
@@ -78,8 +96,15 @@ def _fields(head):
         check(key not in headers)
         headers[key] = value.strip().lower()
     check(b"content-encoding" not in headers and b"upgrade" not in headers)
-    check(headers.get(b"connection", b"keep-alive") == b"keep-alive")
-    return int(status[1]), headers
+    code = int(status[1])
+    connection = headers.get(b"connection", b"keep-alive")
+    check(
+        connection == b"keep-alive"
+        or allow_refusal_close
+        and code in (429, 503)
+        and connection == b"close"
+    )
+    return code, headers
 
 
 class _Reader:
@@ -175,9 +200,14 @@ def _terminal(events, request_id):
 
 def read_response(sock, deadline, *, proof=False, request_id=None, limit=RESPONSE_LIMIT):
     reader = _Reader(sock, deadline)
-    status, headers = _fields(reader.until(b"\r\n\r\n", _HEAD_LIMIT))
+    managed_proof = proof and isinstance(deadline, PerfDeadline)
+    status, headers = _fields(
+        reader.until(b"\r\n\r\n", _HEAD_LIMIT), allow_refusal_close=managed_proof
+    )
     if proof and status == 429:
         raise ManagedError("overload_or_closed")
+    if managed_proof and status == 503:
+        raise ManagedError("proof_unavailable")
     if not proof and status == 202 and request_id is None:
         check(not reader.entity(headers, 0, False) and not reader.buffer)
         deadline.remaining()
@@ -198,3 +228,30 @@ def read_response(sock, deadline, *, proof=False, request_id=None, limit=RESPONS
         value = _terminal(events, request_id)
     deadline.remaining()
     return value
+
+
+def unwrap_tool_response(raw):
+    if not isinstance(raw, dict):
+        raise ManagedError("invalid_tool_response", 1)
+    err = raw.get("error")
+    if isinstance(err, dict):
+        data = err.get("data")
+        refusal = data.get("error") if isinstance(data, dict) else err.get("message")
+        if refusal in ("forbidden_tool", "agent_mismatch"):
+            return {"ok": False, "error": refusal}
+        return {
+            "ok": False,
+            "error": "invalid_params" if err.get("code") == -32602 else "rpc_error",
+        }
+    res = raw.get("result", {})
+    if isinstance(res, dict) and isinstance(res.get("structuredContent"), dict):
+        return dict(res["structuredContent"])
+    content = res.get("content") if isinstance(res, dict) else None
+    if isinstance(content, list) and content and isinstance(content[0], dict):
+        try:
+            parsed = json.loads(content[0].get("text", ""))
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            pass
+    raise ManagedError("invalid_tool_response", 1)

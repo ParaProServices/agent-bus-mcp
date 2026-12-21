@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +28,8 @@ CELLS = {
 CASES = read(ROOT / "tests/contracts/coverage.json")["cases"]
 SKIPS = {row["test_id"]: row["stage_or_profile"] for row in CASES if "stage_or_profile" in row}
 PLATFORM = (
+    "platform=",
+    "Daemon is unavailable on Darwin",
     "exit_wake cannot check process liveness",
     "the sidecar refusal",
     "this platform kept",
@@ -45,7 +48,18 @@ PLATFORM = (
     "workflows are checked from the source tree",
 )
 __all__ = ["pytest_collection_finish", "pytest_runtest_logreport"]
-DELTA = "tests/contracts/v030-delta.json"
+DELTA = "tests/contracts/v031-delta.json"
+NATIVE_CELLS = {
+    ("Windows", "3.13", "default", "installed"): {
+        "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout",
+        "tests/test_v031_service.py::test_win_uv_tool_junction_install_and_rebind",
+    },
+    ("Darwin", "3.12", "default", "installed"): {
+        "tests/test_v031_tether.py::test_darwin_libproc_abi_and_lstart",
+        "tests/test_v031_watch.py::test_watch_cli_once_stale_takeover_and_standby",
+        "tests/test_v031_service.py::test_service_readiness_rollback_restore_handoff_and_xml",
+    },
+}
 # Every cell runs with one recorded hash seed, so a receipt names the seed that produced it.
 SEED = "0"
 
@@ -127,15 +141,22 @@ def origin(path, expected):
     require(Path(path).resolve().is_relative_to(expected.resolve()), "wrong import origin")
 
 
+def installed_origin(path):
+    require(not Path(path).resolve().is_relative_to((ROOT / "src").resolve()), "source leaked")
+    origin(path, Path(sysconfig.get_path("purelib")))
+
+
 def worker(selection):
     import pytest
 
     import agent_bus_mcp
 
     source = os.environ["TEST_MODE"] == "source"
-    if not source:
+    if source:
+        origin(agent_bus_mcp.__file__, ROOT / "src")
+    else:
         require("PYTHONPATH" not in os.environ and not Path("src").exists(), "source leaked")
-    origin(agent_bus_mcp.__file__, ROOT / "src" if source else Path(sys.prefix))
+        installed_origin(agent_bus_mcp.__file__)
     sys.path.insert(0, str(ROOT))
     options = [] if source else ["--ignore=tests/test_v030_hygiene.py"]
     return pytest.main(["-ra", "-p", "no:cacheprovider", *options, *selection], plugins=[sys.modules[__name__]])
@@ -268,6 +289,9 @@ def run_cell(args, mode, files, writer):
     events = work / "events.txt"
     env.update(TEST_MODE=mode, NODE_FILE=str(nodes), EVENT_FILE=str(events), MATRIX_PROFILE=args.profile)
     env["PYTHONHASHSEED"] = SEED
+    env["MATRIX_HISTORY_ROOT"] = str(ROOT)
+    if args.wheel:
+        env["MATRIX_CANDIDATE_WHEEL"] = str(args.wheel.resolve())
     if args.profile == "protected":
         env.update(
             CONTRACT_RAW=str(args.out / "raw"),
@@ -283,7 +307,7 @@ def run_cell(args, mode, files, writer):
         smoke = [
             exe,
             "-s",
-            "tools/smoke_v030.py",
+            "tools/smoke_v031.py",
             "--wheel",
             artifact,
             "--executable",
@@ -392,6 +416,12 @@ def aggregate(directory, code=None, expected_input=None):
         for leg in (["default", "0311", "0580"] if py == "3.12" else ["default"])
     }
     code = code or receipts.source_hash(ROOT, tuple(git("ls-files", "-z").split("\0")[:-1]))[1]
+    if expected_input is not None:
+        require(
+            set(expected_input) == {"default", "0311", "0580"}
+            and all(re.fullmatch("[0-9a-f]{64}", value) for value in expected_input.values()),
+            "invalid expected matrix inputs",
+        )
     seen = {}
     passed = set()
     conditional = set()
@@ -403,9 +433,15 @@ def aggregate(directory, code=None, expected_input=None):
         )
         rows = [json.loads(line) for line in path.read_bytes().splitlines()]
         cell = tuple(rows[0]["phase"].split("/"))
-        if expected_input:
-            require(rows[0]["input_sha256"] == expected_input[cell[2]], "stale artifact input")
         require(cell in expected and cell not in seen, "unexpected cell")
+        if expected_input is not None:
+            require(rows[0]["input_sha256"] == expected_input[cell[2]], "stale artifact input")
+        require(
+            NATIVE_CELLS.get(cell, set()) <= {
+                row["id"] for row in rows[1:-1] if row["state"] == "pass"
+            },
+            f"missing native evidence in {cell}",
+        )
         require(rows[0]["run_id"] not in runs, "duplicate run")
         runs.add(rows[0]["run_id"])
         for row in rows[1:-1]:
@@ -433,12 +469,13 @@ def main():
     parser.add_argument("--profile", choices=("public", "protected"), default="public")
     parser.add_argument("--mode", choices=("source", "installed", "both"), default="both")
     parser.add_argument("--leg", choices=("default", "0311", "0580"), default="default")
-    for key in ("custody", "wheel", "sdist", "out", "aggregate"):
+    for key in ("custody", "wheel", "sdist", "out", "aggregate", "expected-input"):
         parser.add_argument("--" + key, type=Path)
     parser.add_argument("--only")
     args = parser.parse_args()
     if args.aggregate:
-        return aggregate(args.aggregate)
+        return aggregate(args.aggregate, expected_input=read(args.expected_input) if args.expected_input else None)
+    require(args.expected_input is None, "--expected-input requires --aggregate")
     args.lock = ROOT / "tools" / ("requirements-uv0311.lock" if args.leg == "0311" else "requirements-uv0580.lock")
     require(
         digest(args.lock) == read(ROOT / "tools/toolchain.lock.json")["compatibility_locks"][args.lock.name],

@@ -63,12 +63,14 @@ def pinned(path, strict):
             kernel.CloseHandle(handle)
 
 
-def descriptor(path, write, create, *, host=False):
+def descriptor(path, write, create, *, host=False, deadline=None):
     import msvcrt
 
-    if create and not acl.create_private_empty_file_windows(path):
+    from ._private_io import windows_retry
+
+    if create and not windows_retry(acl.create_private_empty_file_windows, path, deadline=deadline):
         raise FileExistsError
-    handle = _open(path, 0xC0000000 if write else 0x80000000)
+    handle = windows_retry(_open, path, 0xC0000000 if write else 0x80000000, deadline=deadline)
     try:
         if host:
             try:
@@ -81,6 +83,51 @@ def descriptor(path, write, create, *, host=False):
         return msvcrt.open_osfhandle(handle, flags)
     except BaseException:
         acl._get_win_dlls()[0].CloseHandle(handle)
+        raise
+
+
+def owner_security_descriptor(rights="GA"):
+    """Build an owner-only protected Win32 security descriptor (caller must LocalFree)."""
+    _, security = acl._get_win_dlls()
+    sid = acl.current_user_sid_string()
+    sddl = f"D:P(A;;{rights};;;{sid})"
+    descriptor = ctypes.c_void_p()
+    if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, byref(descriptor), None
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return descriptor
+
+
+def descriptor_shared_ro(path, *, sqlite_journal=False):
+    """Open regular single-link owner-private file read-only with FILE_SHARE_READ|WRITE|DELETE (7)."""
+    import msvcrt
+
+    from ._private_io import windows_retry
+
+    kernel, _ = acl._get_win_dlls()
+
+    def shared_open():
+        handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x02200000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    handle = windows_retry(shared_open)
+    try:
+        info = (ctypes.c_uint32 * 13)()
+        if not kernel.GetFileInformationByHandle(ctypes.c_void_p(handle), byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        check(not info[0] & 0x440, "device or reparse point")
+        check(not info[0] & 16, "object type")
+        check(info[10] == 1, "hard link")
+        if sqlite_journal:
+            acl._verify_windows_dacl(path, require_protected=False)
+        else:
+            acl.verify_windows_protected_path(path, check_parent=False)
+        return msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_NOINHERIT | os.O_RDONLY)
+    except BaseException:
+        kernel.CloseHandle(handle)
         raise
 
 
@@ -186,9 +233,7 @@ def replace_host(src, dst):
     finally:
         kernel.CloseHandle(ctypes.c_void_p(h_before))
 
-    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
-    replace.argtypes = [ctypes.c_wchar_p] * 3 + [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
-    if not replace(str(dst), str(src), None, 0, None, None):
+    if not kernel.ReplaceFileW(str(dst), str(src), None, 0, None, None):
         raise ctypes.WinError(ctypes.get_last_error())
 
     h_after = _open(dst, 0x00040000)  # WRITE_DAC

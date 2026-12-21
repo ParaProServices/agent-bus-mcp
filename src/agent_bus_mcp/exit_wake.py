@@ -899,6 +899,10 @@ def _proc_ctime(pid: int) -> int | None:
     """
     if pid <= 0:
         return None
+    if sys.platform == "darwin":
+        from . import _tether
+
+        return _tether.process_birth(pid)
     if sys.platform == "win32":
         import ctypes
         import ctypes.wintypes as wt
@@ -2020,6 +2024,59 @@ def _wait(
             )
             return EXIT_MAX_WAIT
         time.sleep(max(0.0, min(a.interval, deadline - time.monotonic())))
+
+
+
+
+def run_managed(root, opts, launch):
+    """Managed waiter entry point after the unified CLI has selected its mode."""
+    from contextlib import nullcontext
+
+    from . import _private_io as managed_io
+    from . import _tether, _wake_log, _watch, _watch_worker
+    from ._errors import Exit, ManagedError
+    from ._managed_http import ManagedClient, _AbortController, check_abort
+    from ._wire import PerfDeadline
+
+    seat = opts["seat"]
+    _watch.check_seat(seat, anchor=True)
+    deadline = PerfDeadline(launch + opts.get("timeout", 3600))
+    abort = _AbortController()
+    owner_context = nullcontext()
+    waiter = None
+    if "owner_pid" in opts:
+        owner = _tether.resolve_explicit_owner(opts["owner_pid"], opts["owner_start"])
+        owner_context = _watch_worker.owner_monitor(owner.pid, owner.birth, abort)
+    try:
+        with owner_context, ManagedClient(
+            root, seat, opts.get("role", "poller"), required={"read_inbox_status"},
+            verify_registry_snapshot=True, abort_controller=abort,
+        ) as client:
+            _watch_worker.admission(client, deadline.sub(5))
+            check_abort(abort)
+            credentials = client.credentials
+            waiter = _wake_log.ManagedWaiter(
+                root, credentials.epoch, seat, credentials.machine, client, abort, deadline,
+                opts.get("poll_ms", 250) / 1000,
+            )
+            waiter.run()
+            return 0
+    except _wake_log.OutputFailure as exc:
+        _watch._raw("stderr", (exc.code + "\n").encode(), max(deadline.end, time.perf_counter() + 0.01),
+                    cap=0.05)
+        if exc.helper_alive:
+            os._exit(1)
+        return 1
+    except (ManagedError, OSError, TimeoutError) as exc:
+        code = getattr(exc, "code", "wait_timeout" if isinstance(exc, TimeoutError) else "operation_failed")
+        payload = dict(v=1, ok=False, error=code, changed=bool(waiter and waiter.changed))
+        end = max(deadline.end, time.perf_counter() + 0.05)
+        if not opts.get("json") or not _watch._raw(
+            "stdout", managed_io.canonical(payload), end, cap=0.05,
+        ).ok:
+            _watch._raw("stderr", managed_io.canonical(payload) if opts.get("json")
+                        else (code + "\n").encode(), end, cap=0.05)
+        return int(getattr(exc, "exit_code", Exit.OPERATION))
 
 
 if __name__ == "__main__":

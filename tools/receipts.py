@@ -505,7 +505,7 @@ def new_run_id() -> str:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Verify v0.3.0 JSONL receipts.")
+    parser = argparse.ArgumentParser(description="Verify v0.3.1 JSONL receipts.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ver = sub.add_parser("verify")
     p_ver.add_argument("--dir", required=True, help="Directory tree containing *.jsonl receipts.")
