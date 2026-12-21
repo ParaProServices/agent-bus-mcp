@@ -809,7 +809,7 @@ def test_review_folds_origins_channel_audit_admin_prevalidate_and_probe_limit(
         ts = inst_pub.mcp.settings.transport_security
         assert ts is not None
         assert "https://bus.example.com" not in ts.allowed_origins
-        assert "bus.example.com" in ts.allowed_hosts
+        assert any(h == "bus.example.com" for h in ts.allowed_hosts)
         assert inst_pub.is_exposed_instance is True
     finally:
         inst_pub.close()

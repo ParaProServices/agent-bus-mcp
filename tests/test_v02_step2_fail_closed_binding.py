@@ -534,7 +534,7 @@ def test_remote_enforce_refuses_insecure_registry_perms_posix_and_win(
     # 3. POSIX >0600 mode check refuses remote/tunnel startup (real chmod on POSIX,
     # simulated os.name='posix' + lstat on Windows so both platforms verify the branch)
     if os.name != "nt":
-        os.chmod(reg, 0o644)
+        os.chmod(reg, 0o640)
         try:
             with pytest.raises(SystemExit, match="permits group/other access"):
                 server._validate_runtime_posture(
