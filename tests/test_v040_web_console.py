@@ -486,7 +486,12 @@ def test_stale_stream_event_and_zero_db_mutations_and_bearer_canary(
     server.install_signal_handlers = lambda: None
 
     def _run():
-        asyncio.run(server.serve(sockets=[sock]), loop_factory=asyncio.SelectorEventLoop)
+        loop = asyncio.SelectorEventLoop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(server.serve(sockets=[sock]))
+        finally:
+            loop.close()
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
