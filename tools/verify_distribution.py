@@ -174,7 +174,7 @@ def verify_tree_metadata(repo: Path, rev: str, *, schema_path: Path | None = Non
     if not _has_proof_line(readme):
         errors.append("readme:missing_mcp_name")
     plugin = json.loads(_read_rev_file(repo, rev, "plugins/agent-bus/.claude-plugin/plugin.json").decode("utf-8"))
-    if plugin.get("version") != "0.1.0":
+    if plugin.get("version") != "0.4.0":
         errors.append("plugin:unexpected_version_bump")
     lock = json.loads(_read_rev_file(repo, rev, "tools/toolchain.lock.json").decode("utf-8"))
     manifest = json.loads(_read_rev_file(repo, rev, "server.json").decode("utf-8"))

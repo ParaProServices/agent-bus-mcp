@@ -25,7 +25,7 @@ import check_contract as contract
 ROOT = Path(__file__).resolve().parents[1]
 
 OLD = "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd"
-MANAGED_BASELINE = "aff7db1ee93cb6bc8cdd2710c747ef020b1be8db"
+MANAGED_BASELINE = "a4bbb6178745525d17128495c64da2b6964ed6f1"
 
 
 class Historical:
