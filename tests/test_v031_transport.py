@@ -162,7 +162,14 @@ def test_connect_cancellation_has_owner_priority(spec, monkeypatch):
             """Model a connect syscall that wakes when its socket is shut down."""
 
             def __init__(self):
-                self.sock, self.peer = socket.socketpair()
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    srv.bind(("127.0.0.1", 0))
+                    srv.listen(1)
+                    self.sock = socket.create_connection(srv.getsockname(), timeout=2)
+                    self.peer, _ = srv.accept()
+                finally:
+                    srv.close()
                 self.original = self.sock
 
             def identity(self):
