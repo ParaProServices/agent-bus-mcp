@@ -310,7 +310,7 @@ def acquire_instance_lock(path: str) -> tuple[bool, int | None]:
     refused to run would leave the seat deaf, which is worse than the cursor race it prevents.
     """
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as exc:
         print(
             f"[buswake] instance lock unavailable ({exc}); running unlocked",
