@@ -34,13 +34,18 @@ BASE_REV = "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd"
 
 def _find_commit_by_subject(repo: Path, needle: str) -> str | None:
     proc = subprocess.run(
-        ["git", "-C", str(repo), "log", "--fixed-strings", f"--grep={needle}", "-n", "1", "--format=%H"],
+        ["git", "-C", str(repo), "log", "--format=%H%x00%s"],
         capture_output=True,
         text=True,
         check=False,
     )
-    sha = proc.stdout.strip()
-    return sha if proc.returncode == 0 and len(sha) == 40 else None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        sha, sep, subject = line.partition("\x00")
+        if sep and len(sha) == 40 and needle in subject:
+            return sha
+    return None
 
 
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
