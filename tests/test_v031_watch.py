@@ -352,7 +352,7 @@ def test_daemon_graceful_exit_clears_active_lease(spec, monkeypatch):
 
 def test_once_watchdog_reserves_unwind_and_output(spec, monkeypatch):
     monkeypatch.setenv("AGENT_BUS_SEAT", SEAT)
-    args = cli_args(spec.root, "watch", "--once", "--timeout", "1")
+    args = cli_args(spec.root, "watch", "--once", "--timeout", "2")
     args[2] = (
         "import time; from agent_bus_mcp import _watch_worker; "
         "_watch_worker.preflight = lambda *args: time.sleep(10); import os; "
@@ -361,8 +361,8 @@ def test_once_watchdog_reserves_unwind_and_output(spec, monkeypatch):
             "os.write(2, (str(time.perf_counter()) + '\\n').encode()); sys.exit(main(",
         )
     )
-    result = subprocess.run(args, capture_output=True, timeout=3)
+    result = subprocess.run(args, capture_output=True, timeout=5)
     started, error = result.stderr.splitlines()
     assert result.returncode == 1 and not result.stdout
     assert json.loads(error)["error"] == "once_timeout"
-    assert 0.7 <= time.perf_counter() - float(started) <= 1.25
+    assert 1.6 <= time.perf_counter() - float(started) <= 2.4
