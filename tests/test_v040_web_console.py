@@ -483,6 +483,7 @@ def test_stale_stream_event_and_zero_db_mutations_and_bearer_canary(
         live_app, host="127.0.0.1", port=port, log_level="critical", access_log=False
     )
     server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None
 
     def _run():
         asyncio.run(server.serve(sockets=[sock]), loop_factory=asyncio.SelectorEventLoop)

@@ -106,6 +106,9 @@ def test_spool_interrupted_writes_and_corrupt_journal_recovery(tmp_path: Path) -
     stray2 = sdir / "journal.json.tmp"
     stray1.write_bytes(b'{"partial":')
     stray2.write_bytes(b"corrupt")
+    if os.name != "nt":
+        os.chmod(stray1, 0o600)
+        os.chmod(stray2, 0o600)
 
     res = spool.ingest_ids(root, "seat-a", [6], session_id="sess-1")
     assert res["pending_ids"] == [5, 6]
