@@ -158,7 +158,7 @@ def test_single_target_and_read_only_check(tmp_path, target, stage_name):
 def test_live_claude_validation(staged, target, flags):
     claude = shutil.which("claude")
     if claude is None:
-        pytest.skip("Claude Code CLI is not installed")
+        pytest.skip("stage=claude_cli: Claude Code CLI is not installed")
     run = subprocess.run(
         [claude, "plugin", "validate", *flags, "--strict", "--json", str(staged / target)],
         cwd=staged, capture_output=True, timeout=30, check=False,
@@ -331,8 +331,8 @@ def test_run_matrix_classifies_claude_cli_skip():
         sys.path.pop(0)
     assert run_matrix.skip_reason(
         "tests/test_v040_plugin_and_skills.py::test_live_claude_validation",
-        "Claude Code CLI is not installed",
-    ) == f"platform={sys.platform} Claude Code CLI is not installed"
+        "stage=claude_cli: Claude Code CLI is not installed",
+    ) == "stage=claude_cli"
 
 
 def test_stage_allows_symlinked_os_ancestor_but_rejects_symlink_out_dir(tmp_path):
