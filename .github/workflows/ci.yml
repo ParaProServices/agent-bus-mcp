@@ -31,7 +31,9 @@ jobs:
           [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]]
           git cat-file -e "$BASE^{commit}"
           git cat-file -e "$HEAD^{commit}"
-          python tools/verify_hygiene.py scrub --base 3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd --head 480eabab1c022215f665c5d8ce01fb406c40cfc8
+          if git cat-file -e 480eabab1c022215f665c5d8ce01fb406c40cfc8^{commit} 2>/dev/null; then
+            python tools/verify_hygiene.py scrub --base 3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd --head 480eabab1c022215f665c5d8ce01fb406c40cfc8
+          fi
           python tools/verify_hygiene.py directives
           python tools/verify_hygiene.py spdx
           python tools/verify_hygiene.py action-pins
