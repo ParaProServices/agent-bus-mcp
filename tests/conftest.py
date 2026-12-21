@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in fixtures for managed state only."""
+
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+
+
+def pytest_configure(config):
+    if os.name != "nt" or config.option.basetemp:
+        return
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return
+    try:
+        from agent_bus_mcp._errors import ManagedError
+        from agent_bus_mcp._private_io import inspect_parent
+    except ModuleNotFoundError:
+        return
+
+    try:
+        inspect_parent(Path(tempfile.gettempdir()))
+    except ManagedError:
+        config.option.basetemp = str(Path(local) / f"abm-pytest-{os.getpid()}")
+
+
+@pytest.fixture
+def spec(tmp_path):
+    from agent_bus_mcp._bootstrap import Spec
+    from agent_bus_mcp._private_io import private
+
+    tmp_path = private(tmp_path / "owner")
+    return Spec(
+        tmp_path / "state", "127.0.0.1:8080", tmp_path / "checkpoints", dark_reader_notify="seat-c"
+    )

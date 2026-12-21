@@ -61,7 +61,7 @@ try:
 except ImportError:  # pragma: no cover -- FastMCP depends on pydantic_core
     _pydantic_core = None
 
-from agent_bus_mcp import auth_client
+from agent_bus_mcp import _write_admission, auth_client
 from agent_bus_mcp._credentials import credential_shape
 
 _LOGGER = logging.getLogger("bus_auth_server")
@@ -1007,6 +1007,8 @@ class AuthKeyStore:
         self._on_defensive_revocation = on_defensive_revocation
         self._stamp: tuple[int, int, int, int, int] | None = None
         self._records: dict[str, _KeyRecord] = {}
+        if _write_admission.constructing():
+            self.live_principal = _write_admission.managed_lookup(self)
         self._reserved_service_seats: frozenset[str] = frozenset()
         self.last_reload_error: str | None = None
         if self._path is not None:
@@ -1891,7 +1893,7 @@ class _SanitizedAuditLogger:
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO)
         logger.propagate = False
-        handler = _Mode0600RotatingFileHandler(
+        handler = _write_admission.handler_type(_Mode0600RotatingFileHandler)(
             path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
@@ -2236,6 +2238,7 @@ class _ScopeFilteredFastMCP(FastMCP):
             out.append(tool.model_copy(update=updates) if updates else tool)
         return out
 
+    @_write_admission.managed_dispatch
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         args_dict = arguments if isinstance(arguments, dict) else {}
         ctx = _AUTH_CTX.get()
@@ -2525,12 +2528,13 @@ class BusAuthMiddleware:
             scope_peer_ip = (
                 str(raw_client[0]) if raw_client and len(raw_client) >= 1 else None
             )
-            self._emit_tripwire_alarm(
+            await _write_admission.non_db(
+                self.instance, self._emit_tripwire_alarm,
                 {
                     "event": "unsupported_asgi_scope",
                     "ts": time.time(),
                     "scope_type": str(scope_type)[:64],
-                    "auth_mode": self.instance.effective_mode,
+                    "auth_mode": await _write_admission.non_db(self.instance, lambda: self.instance.effective_mode),
                     "peer_ip": scope_peer_ip,
                 }
             )
@@ -2558,7 +2562,7 @@ class BusAuthMiddleware:
             raw_inst if raw_inst and CLIENT_INSTANCE_RE.fullmatch(raw_inst) else None
         )
         correlation_id = str(uuid.uuid4())
-        mode = self.instance.effective_mode
+        mode = await _write_admission.non_db(self.instance, lambda: self.instance.effective_mode)
 
         # Undeclared-tunnel tripwire (Design §5.2): in off/shadow modes, reject
         # non-loopback peer IPs with 403, non-loopback/missing/duplicate Host
@@ -2566,7 +2570,8 @@ class BusAuthMiddleware:
         # invoking FastMCP or touching SQLite.
         if mode in ("off", "shadow"):
             if not peer_ip or not _is_loopback_ip(peer_ip):
-                self._emit_tripwire_alarm(
+                await _write_admission.non_db(
+                    self.instance, self._emit_tripwire_alarm,
                     {
                         "event": "undeclared_tunnel_non_loopback_peer",
                         "ts": time.time(),
@@ -2583,7 +2588,8 @@ class BusAuthMiddleware:
                 return
 
             if host_header is None or not _is_loopback_host_header(host_header):
-                self._emit_tripwire_alarm(
+                await _write_admission.non_db(
+                    self.instance, self._emit_tripwire_alarm,
                     {
                         "event": "undeclared_tunnel_non_loopback_host",
                         "ts": time.time(),
@@ -2604,7 +2610,8 @@ class BusAuthMiddleware:
                 hdr for hdr in PROXY_FORWARDING_HEADERS if hdr in header_lists
             )
             if matched_forwarding:
-                self._emit_tripwire_alarm(
+                await _write_admission.non_db(
+                    self.instance, self._emit_tripwire_alarm,
                     {
                         "event": "undeclared_tunnel_forwarding_header",
                         "ts": time.time(),
@@ -2625,7 +2632,8 @@ class BusAuthMiddleware:
         if len(auth_vals) > 1:
             principal, auth_status = None, "malformed_token"
         else:
-            principal, auth_status = self.instance.key_store.verify_bearer(
+            principal, auth_status = await _write_admission.non_db(
+                self.instance, _write_admission.verify_header, self.instance,
                 auth_vals[0] if auth_vals else None
             )
         ctx = AuthContext(
@@ -2647,7 +2655,8 @@ class BusAuthMiddleware:
                 and auth_status == "missing_token"
                 and "text/event-stream" not in accept
             )
-            self.instance.anon_rejections.record(
+            await _write_admission.non_db(
+                self.instance, self.instance.anon_rejections.record,
                 auth_result="probe_406" if is_liveness_probe else auth_status,
                 peer_ip=peer_ip,
             )
@@ -2689,6 +2698,8 @@ class BusAuthMiddleware:
             return
 
         if principal is not None:
+            if self.instance.admission is not None:
+                self.instance.admission.mark_authenticated(scope["client"])
             if not self.instance.per_key_limiter.allow(principal.key_id):
                 await self._send_json(
                     send,
@@ -2703,7 +2714,8 @@ class BusAuthMiddleware:
                 or not _is_loopback_ip(peer_ip)
                 or not _is_loopback_host_header(host_header)
             ):
-                self.instance.audit_logger.log_alarm(
+                await _write_admission.non_db(
+                    self.instance, self.instance.audit_logger.log_alarm,
                     {
                         "event": "service_scope_remote_refused",
                         "ts": time.time(),
@@ -2844,6 +2856,7 @@ class AuthenticatedBusInstance:
             if facade_max_stored_bytes is not None
             else DEFAULT_FACADE_MAX_STORED_BYTES
         )
+        self.write_admission = _write_admission.bind(self, log_dir, FACADE_SEAT_RE)
         self.audit_logger = _SanitizedAuditLogger(
             log_dir, alarm_window_seconds=alarm_window_seconds
         )
@@ -2898,7 +2911,11 @@ class AuthenticatedBusInstance:
             raise RuntimeError(
                 "agent bus requires stateless HTTP for per-request authentication"
             )
-        self._init_db()
+        if self.write_admission is not None:
+            self.write_admission.preflight(self.db_path)
+            self.write_admission.start(self)
+        else:
+            self._init_db()
         self.inner_app = self.mcp.streamable_http_app()
         self.middleware = BusAuthMiddleware(
             self.inner_app,
@@ -2969,6 +2986,8 @@ class AuthenticatedBusInstance:
         try:
             self.middleware.close()
             self.anon_rejections.close()
+            if self.write_admission is not None:
+                self.write_admission.shutdown(self)
             self.audit_logger.close()
         finally:
             anchor = self._wal_anchor_conn
@@ -2976,7 +2995,7 @@ class AuthenticatedBusInstance:
             if anchor is not None:
                 try:
                     anchor.close()
-                except Exception:  # noqa: BLE001 -- best-effort shutdown cleanup
+                except Exception:  # best-effort shutdown cleanup
                     pass
 
     def __del__(self) -> None:
@@ -2984,7 +3003,7 @@ class AuthenticatedBusInstance:
         if anchor is not None:
             try:
                 anchor.close()
-            except Exception:  # noqa: BLE001 -- best-effort GC cleanup
+            except Exception:  # best-effort GC cleanup
                 pass
 
     def _log_key_reload_failure(self, error_type: str) -> None:
@@ -3037,6 +3056,11 @@ class AuthenticatedBusInstance:
 
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
+        active = _write_admission.transaction(self)
+        if active is not None:
+            with active.nested() as nested:
+                yield nested
+            return
         self._precreate_private_db_files()
         self._protect_db_files()
         c = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
@@ -3066,13 +3090,13 @@ class AuthenticatedBusInstance:
             try:
                 try:
                     self._protect_db_files()
-                except Exception as exc:  # noqa: BLE001 -- never turn a committed write into an error
+                except Exception as exc:  # never turn a committed write into an error
                     try:
                         sys.stderr.write(
                             f"agent-bus-mcp: post-commit DB file protection failed "
                             f"({type(exc).__name__})\n"
                         )
-                    except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                    except Exception:  # stderr may be closed/unwritable
                         pass
             finally:
                 c.close()
@@ -3409,11 +3433,15 @@ class AuthenticatedBusInstance:
         so they never consume IDs from the shared ``messages`` AUTOINCREMENT
         sequence (Issue #41).
         """
+        if _write_admission.defer(self, log_row, ctx, alarm):
+            return
         try:
             self.audit_logger.log_request(log_row)
             if not alarm:
                 return
             self.audit_logger.log_alarm(log_row)
+            if _write_admission.blocked(self):
+                return
             now = float(log_row["ts"])
             auth_result = str(log_row["auth_result"])
             auth_principal = log_row.get("authenticated_principal")
@@ -3506,14 +3534,14 @@ class AuthenticatedBusInstance:
                     raise
                 else:
                     self.audit_logger.commit_bus_alert(alert_key, now=now)
-        except Exception as exc:  # noqa: BLE001 -- best-effort only for non-alarm post-commit logging
+        except Exception as exc:  # best-effort only for non-alarm post-commit logging
             if not swallow_errors or alarm:
                 raise
             try:
                 sys.stderr.write(
                     f"agent-bus audit log emission failed ({type(exc).__name__})\n"
                 )
-            except Exception:  # noqa: BLE001 -- never fail a committed write on stderr error
+            except Exception:  # never fail a committed write on stderr error
                 pass
 
     def record_audit(
@@ -3558,6 +3586,8 @@ class AuthenticatedBusInstance:
             target_message_id,
             auth_result,
         )
+        if _write_admission.diagnostic(self, tool, ctx, alarm):
+            return {}
         if conn is not None:
             conn.execute(insert_sql, insert_params)
         else:
@@ -3984,8 +4014,8 @@ class AuthenticatedBusInstance:
                         (status, now, status_until, agent),
                     )
                 c.execute("COMMIT")
-        except Exception as exc:  # noqa: BLE001 -- best-effort only for post-commit callers
-            if not swallow_errors:
+        except Exception as exc:  # best-effort only for post-commit callers
+            if not swallow_errors or _write_admission.transaction(self) is not None:
                 raise
             err_name = type(exc).__name__
         if err_name is not None:
@@ -3995,7 +4025,7 @@ class AuthenticatedBusInstance:
                     agent,
                     err_name,
                 )
-            except Exception:  # noqa: BLE001 -- never fail a committed write on logging error
+            except Exception:  # never fail a committed write on logging error
                 pass
 
     @staticmethod
@@ -4013,7 +4043,7 @@ class AuthenticatedBusInstance:
         self, c: sqlite3.Connection, agent: str, now: float
     ) -> None:
         """Emit at most one dark-reader advisory per unread episode (best-effort)."""
-        target = os.environ.get("AGENT_BUS_DARK_READER_NOTIFY", "orchestrator").strip()
+        target = _write_admission.notice_target(self).strip()
         if (
             not target
             or agent in (target, "agent-bus", "unknown")
@@ -4082,7 +4112,7 @@ class AuthenticatedBusInstance:
             c.execute("SAVEPOINT dark_reader_notice")
             try:
                 self._dark_reader_notice(c, agent, now)
-            except Exception as exc:  # noqa: BLE001 -- best-effort notice never breaks poller
+            except Exception as exc:  # best-effort notice never breaks poller
                 _LOGGER.error(
                     "dark-reader notice for %r failed and was rolled back: %s",
                     agent,
@@ -4547,6 +4577,7 @@ class AuthenticatedBusInstance:
                     )
                 c.execute("COMMIT")
 
+            _write_admission.conflict_audit(inst, conflict_id, ctx, eff_from, already_audited)
             if conflict_id is not None:
                 return {
                     "ok": False,
@@ -4703,7 +4734,7 @@ class AuthenticatedBusInstance:
                 "done,done_ts,done_by,result,authenticated_from_principal,client_class,hop"
             )
             cols += ",LENGTH(body) AS body_chars" if headers_only else ",body"
-            q = f"SELECT {cols} FROM messages WHERE to_agent=?"  # noqa: S608 -- literal column list
+            q = f"SELECT {cols} FROM messages WHERE to_agent=?"  # literal column list
             params: list[Any] = [eff]
             if unread_only:
                 q += " AND acked=0"
@@ -5094,7 +5125,7 @@ class AuthenticatedBusInstance:
         @mcp.tool()
         def read_inbox_status(
             agent: str = "",
-            ids: list[StrictInt] = [],  # noqa: B006 -- FastMCP schema default
+            ids: list[StrictInt] = [],  # FastMCP schema default
         ) -> dict[str, Any]:
             ctx = inst._current_ctx()
             eff, err, already_audited = inst._authorize_tool_and_seat(
@@ -5129,7 +5160,7 @@ class AuthenticatedBusInstance:
                 marks = ",".join("?" * len(asked))
                 with inst._conn() as c:
                     for r in c.execute(
-                        f"SELECT id, acked, done FROM messages WHERE to_agent=? AND id IN ({marks})",  # noqa: S608 -- placeholder marks only
+                        f"SELECT id, acked, done FROM messages WHERE to_agent=? AND id IN ({marks})",  # placeholder marks only
                         (eff, *asked),
                     ).fetchall():
                         found[int(r["id"])] = r
@@ -5292,8 +5323,8 @@ class AuthenticatedBusInstance:
             with inst._conn() as c:
                 row = c.execute(
                     "SELECT id,ts,from_agent,to_agent,subject,body,thread,acked,acked_ts,"
-                    "done,done_ts,done_by,result,authenticated_from_principal,client_class,hop "
-                    "FROM messages WHERE id=?",
+                    "done,done_ts,done_by,result,authenticated_from_principal,client_class,hop"
+                    + _write_admission.notice_column(inst) + "FROM messages WHERE id=?",
                     (mid,),
                 ).fetchone()
 
@@ -6367,13 +6398,13 @@ class AuthenticatedBusInstance:
                         inst.emit_audit_log(
                             quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True
                         )
-                    except Exception as exc:  # noqa: BLE001 -- audit committed; preserve structured refusal
+                    except Exception as exc:  # audit committed; preserve structured refusal
                         try:
                             sys.stderr.write(
                                 f"agent-bus facade quota alarm emission failed "
                                 f"({type(exc).__name__})\n"
                             )
-                        except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                        except Exception:  # stderr may be closed/unwritable
                             pass
                 return {
                     "ok": False,
@@ -6425,7 +6456,7 @@ class AuthenticatedBusInstance:
                 "FROM messages m "
                 "LEFT JOIN facade_receipts r "
                 "ON r.principal_id=? AND r.message_id=m.id "
-                f"WHERE {vis_clause} AND m.id>? "  # noqa: S608 -- parameterized clause
+                f"WHERE {vis_clause} AND m.id>? "  # parameterized clause
                 "ORDER BY m.id ASC LIMIT ?"
             )
             params: list[Any] = [
@@ -6585,7 +6616,7 @@ class AuthenticatedBusInstance:
                 row = c.execute(
                     "SELECT m.id, m.to_agent, m.body "
                     "FROM messages m "
-                    f"WHERE {vis_clause} AND m.id=?",  # noqa: S608 -- parameterized clause
+                    f"WHERE {vis_clause} AND m.id=?",  # parameterized clause
                     [*vis_params, mid],
                 ).fetchone()
                 exists_any = False
@@ -6614,13 +6645,13 @@ class AuthenticatedBusInstance:
                             inst.emit_audit_log(
                                 audit_row, ctx=ctx, alarm=True, swallow_errors=False
                             )
-                        except Exception as exc:  # noqa: BLE001 -- preserve anti-oracle reply
+                        except Exception as exc:  # preserve anti-oracle reply
                             try:
                                 sys.stderr.write(
                                     f"agent-bus read_item_chunk alarm delivery failed "
                                     f"({type(exc).__name__})\n"
                                 )
-                            except Exception:  # noqa: BLE001 -- never fail on stderr
+                            except Exception:  # never fail on stderr
                                 pass
                     else:
                         inst.emit_audit_log(
@@ -6838,13 +6869,13 @@ class AuthenticatedBusInstance:
                         inst.emit_audit_log(
                             quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True
                         )
-                    except Exception as exc:  # noqa: BLE001 -- audit committed; preserve structured refusal
+                    except Exception as exc:  # audit committed; preserve structured refusal
                         try:
                             sys.stderr.write(
                                 f"agent-bus facade quota alarm emission failed "
                                 f"({type(exc).__name__})\n"
                             )
-                        except Exception:  # noqa: BLE001 -- stderr may be closed/unwritable
+                        except Exception:  # stderr may be closed/unwritable
                             pass
                 return {
                     "ok": False,
@@ -6911,12 +6942,12 @@ class AuthenticatedBusInstance:
                             inst.emit_audit_log(
                                 audit_row, ctx=ctx, alarm=True, swallow_errors=False
                             )
-                        except Exception as exc:  # noqa: BLE001 -- rejection reply must stay identical to missing-ID not_found
+                        except Exception as exc:  # rejection reply must stay identical to missing-ID not_found
                             try:
                                 sys.stderr.write(
                                     f"agent-bus get_result alarm delivery failed ({type(exc).__name__})\n"
                                 )
-                            except Exception:  # noqa: BLE001 -- never fail on stderr
+                            except Exception:  # never fail on stderr
                                 pass
                     else:
                         inst.emit_audit_log(
@@ -6985,7 +7016,7 @@ class AuthenticatedBusInstance:
             with inst._conn() as c:
                 c.execute("BEGIN IMMEDIATE")
                 vis_rows = c.execute(
-                    f"SELECT m.id FROM messages m "  # noqa: S608 -- parameterized clause
+                    f"SELECT m.id FROM messages m "  # parameterized clause
                     f"WHERE {vis_clause} AND m.id IN ({id_placeholders})",
                     [*vis_params, *ordered_ids],
                 ).fetchall()
@@ -7006,7 +7037,7 @@ class AuthenticatedBusInstance:
                 if ignored_ids:
                     ign_ph = ",".join("?" for _ in ignored_ids)
                     existing_non_vis = c.execute(
-                        f"SELECT id FROM messages WHERE id IN ({ign_ph}) LIMIT 1",  # noqa: S608 -- parameterized
+                        f"SELECT id FROM messages WHERE id IN ({ign_ph}) LIMIT 1",  # parameterized
                         ignored_ids,
                     ).fetchone()
                     if existing_non_vis is not None:
@@ -7046,12 +7077,12 @@ class AuthenticatedBusInstance:
                     inst.emit_audit_log(
                         forbidden_audit_row, ctx=ctx, alarm=True, swallow_errors=False
                     )
-                except Exception as exc:  # noqa: BLE001 -- committed receipt must not become an error
+                except Exception as exc:  # committed receipt must not become an error
                     try:
                         sys.stderr.write(
                             f"agent-bus ack_items alarm delivery failed ({type(exc).__name__})\n"
                         )
-                    except Exception:  # noqa: BLE001 -- never fail on stderr
+                    except Exception:  # never fail on stderr
                         pass
             return {
                 "ok": True,

@@ -377,7 +377,7 @@ def open_shared(path: str):
     open-read-close, so no handle is held across polls.
     """
     if os.name != "nt":
-        return open(path, "rb")  # noqa: SIM115 -- closed by the caller's with-block
+        return open(path, "rb")  # closed by the caller's with-block
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -1425,7 +1425,7 @@ def _bus_tool(name: str, arguments: dict, bus_url: str, timeout: float) -> objec
         }
         if session:
             headers["Mcp-Session-Id"] = session
-        req = urllib.request.Request(  # noqa: S310 -- http on localhost only, checked above
+        req = urllib.request.Request(  # http on localhost only, checked above
             bus_url, data=json.dumps(payload).encode(), headers=headers, method="POST"
         )
         left = deadline - time.monotonic()
@@ -1526,7 +1526,7 @@ def all_already_acked(hits: list[str], bus_url: str) -> tuple[bool, str]:
             asked = ordered[i : i + _STATUS_MAX_IDS]
             try:
                 reply = inbox_status(inbox, asked, bus_url, max(0.1, deadline - time.monotonic()))
-            except Exception as exc:  # noqa: BLE001 -- any doubt wakes
+            except Exception as exc:  # any doubt wakes
                 why = " ".join(str(exc).split())[:120]
                 return False, f"ack check failed ({type(exc).__name__}: {why}); waking"
             if not _acked(reply, inbox, asked):
@@ -1593,7 +1593,7 @@ def _server_now(bus_url: str) -> float | None:
     20 min fast read a STOP 5 h 50 min old by the bus as stale ."""
     try:
         reply = _bus_tool("ping", {}, bus_url, _ACK_CHECK_TIMEOUT_S)
-    except Exception:  # noqa: BLE001 -- the clock falls back; it never fails the wait
+    except Exception:  # the clock falls back; it never fails the wait
         reply = None
     ts = (
         reply.get("ts") if isinstance(reply, dict) and reply.get("ok") is True else None
@@ -1742,7 +1742,7 @@ def all_pull_only_broadcasts(hits: list[str], bus_url: str) -> tuple[bool, str]:
         return False, ""
     try:
         reply = broadcast_headers(sorted(asked), bus_url, _ACK_CHECK_TIMEOUT_S)
-    except Exception as exc:  # noqa: BLE001 -- any doubt wakes
+    except Exception as exc:  # any doubt wakes
         why = " ".join(str(exc).split())[:120]
         return (
             False,
@@ -1885,7 +1885,7 @@ def exit_summary(
     read = reader or inbox_ids
     try:
         rows, complete = read(seat, bus_url, EXIT_SUMMARY_TIMEOUT_S)
-    except Exception as exc:  # noqa: BLE001 -- the summary must never block an exit
+    except Exception as exc:  # the summary must never block an exit
         why = " ".join(str(exc).split())[:120]
         rec["note"] = f"bus read failed ({type(exc).__name__}: {why}); read_inbox now"
         return rec

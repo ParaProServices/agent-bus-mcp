@@ -478,7 +478,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._send(code, f"{code}\n")
 
-    def do_GET(self) -> None:  # noqa: N802 -- http.server dispatch name
+    def do_GET(self) -> None:  # http.server dispatch name
         srv: _WebServer = self.server  # type: ignore[assignment]
         peer = self.client_address[0] if self.client_address else None
         refusal = request_refusal(
@@ -520,10 +520,10 @@ class _Handler(BaseHTTPRequestHandler):
     def log_request(self, code: Any = "-", size: Any = "-") -> None:
         sys.stderr.write(f"agent-bus-web: {self.command} -> {code}\n")
 
-    def log_error(self, format: str, *args: Any) -> None:  # noqa: A002 -- base signature
+    def log_error(self, format: str, *args: Any) -> None:  # base signature
         sys.stderr.write("agent-bus-web: request error\n")
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 -- base signature
+    def log_message(self, format: str, *args: Any) -> None:  # base signature
         return
 
 

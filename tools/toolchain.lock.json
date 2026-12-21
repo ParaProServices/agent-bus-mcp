@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "release_target": "0.3.0",
+  "base_commit": "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd",
+  "python_requires": ">=3.11",
+  "github_actions": {
+      "actions/attest": {
+          "tag": "v4.2.2",
+          "commit": "1e69f48acb82d1966a394da916b4c1698aa569d6",
+          "runtime": "node24"
+      },
+      "actions/checkout": {
+          "tag": "v7.0.1",
+          "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "runtime": "node24"
+      },
+      "actions/setup-python": {
+          "tag": "v7.1.0",
+          "commit": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+          "runtime": "node24"
+      },
+      "actions/upload-artifact": {
+          "tag": "v7.0.2",
+          "commit": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "runtime": "node24"
+      },
+      "actions/download-artifact": {
+          "tag": "v8.0.2",
+          "commit": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+          "runtime": "node24"
+      },
+      "pypa/gh-action-pypi-publish": {
+          "tag": "v1.14.3",
+          "commit": "7245906fb61fa33a13554f9d5fb856fe61758086",
+          "runtime": "composite"
+      },
+      "step-security/contributor-assistant-github-action": {
+          "tag": "pinned-cla",
+          "commit": "e78a04d5e8120e03ae6de2eb4ef6e4682c79e926",
+          "runtime": "node24"
+      }
+  },
+  "mcp_publisher": {
+    "version": "1.8.41",
+    "platform": "linux_amd64",
+    "url": "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz",
+    "sha256": "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821"
+  },
+  "compatibility_locks": {
+    "requirements-uv0311.lock": "7c91f0817fc60ae04b6b3265a244dad108edb95a305f50c4f52fb4ebb8079a8c",
+    "requirements-uv0580.lock": "8ea5a2bd0df5ca3a80bbab5643841bfcbd29a609f3b3ffe9d5a348e30f5d79ab"
+  },
+  "mcp_registry_schema": {
+    "url": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    "sha256": "3fba09590c99f61735d234822279f4223fab9e300c0a81e81c91ab62a4114de0",
+    "bytes": 22090
+  },
+  "quality_tools": {
+    "ruff": "0.15.20",
+    "vulture": "2.16",
+    "pytest": "9.0.2"
+  },
+  "runtime_bounds": {
+    "mcp": ">=1.30.0,<2",
+    "pydantic": ">=2.0.0",
+    "uvicorn": ">=0.31.1,<0.59",
+    "h11": ">=0.16.0,<0.17"
+  }
+}

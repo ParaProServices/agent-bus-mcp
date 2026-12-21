@@ -68,7 +68,7 @@ MIN_TIMEOUT_S = 0.2
 MAX_TIMEOUT_S = 3600.0
 DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_FAIL_THRESHOLD = 3
-#: POLL FAILING backs off to once every this many times --fail-threshold (lex-cli-11 S2).
+#: POLL FAILING backs off to once every this many times --fail-threshold (review S2).
 #: Every alert wakes the seat (it matches exit_wake.DEFAULT_PATTERN), so a flat
 #: re-alert cost one LLM turn per threshold cycles of outage: about 240 per hour at the
 #: defaults. At 64 the steady state is one alert per 192 cycles (about 16 minutes at
@@ -273,7 +273,7 @@ class IdOnlyBusClient:
             headers["Mcp-Session-Id"] = self._session_id
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
-        req = urllib.request.Request(  # noqa: S310 -- localhost validated in __init__
+        req = urllib.request.Request(  # localhost validated in __init__
             self.bus_url,
             data=json.dumps(payload).encode("utf-8"),
             headers=headers,
@@ -710,7 +710,7 @@ def poll_once(
             cursor = max(cursor, max(page_ids))
             if len(page_ids) < _PAGE_LIMIT:
                 break
-    except Exception as exc:  # noqa: BLE001 -- isolate directed error from broadcasts
+    except Exception as exc:  # isolate directed error from broadcasts
         errors.append((agent, exc))
     if directed_emit:
         pending_lines.append(format_worklist_line(agent, directed_emit, delivery="directed"))
@@ -767,7 +767,7 @@ def poll_once(
                         break
                 elif len(page_ids) < _PAGE_LIMIT or b_cursor == prev_b_cursor:
                     break
-        except Exception as exc:  # noqa: BLE001 -- isolate per-inbox broadcast error
+        except Exception as exc:  # isolate per-inbox broadcast error
             errors.append((b_inbox, exc))
 
         # Pages already returned are kept even if a stop arrived mid-paging (D6kLX):
@@ -957,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_USAGE
     # 0 is the documented "off" for rotation and the alert; a negative value only ever
-    # meant "off" by accident, and --max-polls 0 still ran a cycle (lex-cli-11 N3).
+    # meant "off" by accident, and --max-polls 0 still ran a cycle (review N3).
     if (
         args.max_log_bytes < 0
         or args.fail_threshold < 0
@@ -979,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     bus_dir = Path(args.bus_dir)
     try:
         bus_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:  # a regular file, say (lex-cli-11 N4)
+    except OSError as exc:  # a regular file, say (review N4)
         print(f"[buspoller] --bus-dir {bus_dir} is not a usable directory: {exc}", file=sys.stderr)
         return EXIT_USAGE
     log_path = Path(args.log) if args.log else (bus_dir / f"buswatch-{args.agent}-tethered.log")
@@ -1124,7 +1124,7 @@ def main(argv: list[str] | None = None) -> int:
                     written=written,
                 )
                 consecutive_failures = 0
-            except Exception as exc:  # noqa: BLE001 -- poll loop reports and retries
+            except Exception as exc:  # poll loop reports and retries
                 consecutive_failures += 1
                 err_name = type(exc).__name__
                 print(

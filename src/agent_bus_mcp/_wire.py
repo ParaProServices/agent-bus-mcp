@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Strict HTTP/1.1 framing for a single outstanding managed request."""
+
+import re
+import socket
+import time
+
+from . import _private_io as io
+from ._errors import ManagedError, check
+
+REQUEST_LIMIT = 4 * 1024**2
+RESPONSE_LIMIT = 16 * 1024**2
+_HEAD_LIMIT = 8192
+_FIELD = re.compile(rb"[!#$%&'*+.^_|~0-9A-Za-z-]+")
+
+
+class Deadline:
+    def __init__(self, seconds=45, *, end=None):
+        self.settle_waits = 10
+        self.end = min(time.monotonic() + seconds, end if end is not None else float("inf"))
+
+    def remaining(self):
+        left = self.end - time.monotonic()
+        if not left > 0:
+            raise TimeoutError
+        return left
+
+
+def authority(value):
+    match = re.fullmatch(r"(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})", value)
+    check(match and int(match[2]) <= 65535, "invalid_authority")
+    return (
+        socket.AF_INET if match[1] == "127.0.0.1" else socket.AF_INET6,
+        (match[1].strip("[]"), int(match[2])),
+    )
+
+
+def encode(obj, limit=REQUEST_LIMIT):
+    data = io.canonical(obj)[:-1]
+    check(len(data) <= limit, "request_too_large")
+    return data
+
+
+def request_bytes(bound, body, *, token=None, version=None):
+    authority(bound)
+    proof = token is None
+    check(len(body) <= (512 if proof else REQUEST_LIMIT), "request_too_large")
+    path = "/listener-proof" if proof else "/mcp"
+    fields = [
+        f"POST {path} HTTP/1.1",
+        f"Host: {bound}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+        "Cache-Control: no-store",
+        "Accept-Encoding: identity",
+    ]
+    if not proof:
+        fields.extend(
+            ["Accept: application/json, text/event-stream", "Authorization: Bearer " + token]
+        )
+        if version is not None:
+            check(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version))
+            fields.append("MCP-Protocol-Version: " + version)
+    check(all("\r" not in field and "\n" not in field for field in fields))
+    return ("\r\n".join(fields) + "\r\n\r\n").encode("ascii") + body
+
+
+def _fields(head):
+    lines = head.split(b"\r\n")
+    check(len(lines) <= 64)
+    status = re.fullmatch(rb"HTTP/1\.1 ([0-9]{3}) [\x20-\x7e]*", lines[0])
+    check(status)
+    headers = {}
+    for line in lines[1:]:
+        key, sep, value = line.partition(b":")
+        key = key.lower()
+        check(sep and _FIELD.fullmatch(key) and re.fullmatch(rb"[\t\x20-\x7e]*", value))
+        check(key not in headers)
+        headers[key] = value.strip().lower()
+    check(b"content-encoding" not in headers and b"upgrade" not in headers)
+    check(headers.get(b"connection", b"keep-alive") == b"keep-alive")
+    return int(status[1]), headers
+
+
+class _Reader:
+    def __init__(self, sock, deadline):
+        self.sock = sock
+        self.deadline = deadline
+        self.buffer = bytearray()
+
+    def _recv(self, amount):
+        self.sock.settimeout(self.deadline.remaining())
+        chunk = self.sock.recv(min(65536, amount))
+        if not chunk:
+            raise EOFError
+        self.buffer.extend(chunk)
+
+    def until(self, separator, limit):
+        while True:
+            idx = self.buffer.find(separator)
+            if idx >= 0:
+                check(idx + len(separator) <= limit)
+                part = bytes(self.buffer[:idx])
+                del self.buffer[: idx + len(separator)]
+                return part
+            check(len(self.buffer) < limit)
+            self._recv(limit - len(self.buffer))
+
+    def take(self, count):
+        while len(self.buffer) < count:
+            self._recv(count - len(self.buffer))
+        part = bytes(self.buffer[:count])
+        del self.buffer[:count]
+        return part
+
+    def chunks(self, limit):
+        body = bytearray()
+        while True:
+            line = self.until(b"\r\n", 128)
+            check(re.fullmatch(rb"[0-9a-fA-F]{1,16}", line))
+            size = int(line, 16)
+            if not size:
+                check(self.take(2) == b"\r\n")
+                return bytes(body)
+            check(size <= limit - len(body), "response_too_large")
+            body.extend(self.take(size))
+            check(self.take(2) == b"\r\n")
+
+    def entity(self, headers, limit, proof):
+        size = headers.get(b"content-length")
+        coding = headers.get(b"transfer-encoding")
+        if coding is not None:
+            check(not proof and size is None and coding == b"chunked")
+            return self.chunks(limit)
+        check(size and re.fullmatch(rb"0|[1-9][0-9]{0,18}", size))
+        check(int(size) <= limit, "response_too_large")
+        return self.take(int(size))
+
+
+def _events(body):
+    text = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    check(text.endswith("\n\n"))
+    lines = []
+    for line in text.split("\n"):
+        if not line:
+            if lines:
+                yield io.decode("\n".join(lines).encode())
+                lines = []
+        elif not line.startswith(":"):
+            key, _, value = line.partition(":")
+            check(key in ("data", "event", "id", "retry"))
+            if key == "data":
+                lines.append(value.removeprefix(" "))
+
+
+def _terminal(events, request_id):
+    result = None
+    for event in events:
+        check(type(event) is dict and event.get("jsonrpc") == "2.0")
+        if "method" in event:
+            check(
+                "id" not in event
+                and isinstance(event["method"], str)
+                and "result" not in event
+                and "error" not in event
+            )
+            continue
+        check(result is None and (("result" in event) != ("error" in event)))
+        check(type(event.get("id")) is type(request_id) and event["id"] == request_id)
+        result = event
+    check(result is not None)
+    check(len(io.canonical(result)) - 1 <= RESPONSE_LIMIT, "response_too_large")
+    return result
+
+
+def read_response(sock, deadline, *, proof=False, request_id=None, limit=RESPONSE_LIMIT):
+    reader = _Reader(sock, deadline)
+    status, headers = _fields(reader.until(b"\r\n\r\n", _HEAD_LIMIT))
+    if proof and status == 429:
+        raise ManagedError("overload_or_closed")
+    if not proof and status == 202 and request_id is None:
+        check(not reader.entity(headers, 0, False) and not reader.buffer)
+        deadline.remaining()
+        return None
+    check(status == 200)
+    mime = headers.get(b"content-type", b"")
+    if proof:
+        check(mime == b"application/json")
+    else:
+        check(re.fullmatch(rb"(application/json|text/event-stream)(; *charset=utf-8)?", mime))
+    body = reader.entity(headers, 1024 if proof else min(limit, RESPONSE_LIMIT), proof)
+    check(not reader.buffer)
+    if proof:
+        value = io.decode(body)
+    else:
+        check(request_id is not None)
+        events = _events(body) if mime.startswith(b"text/event-stream") else (io.decode(body),)
+        value = _terminal(events, request_id)
+    deadline.remaining()
+    return value

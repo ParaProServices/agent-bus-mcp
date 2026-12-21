@@ -137,6 +137,13 @@ def test_broadcast_allowlist_parity_between_server_and_exit_wake():
         assert srv_hit is expected, f"server mismatch on ({thread!r}, {subject!r})"
 
 
+def _liveness_supported() -> bool:
+    return ew._proc_ctime(os.getpid()) is not None
+
+
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 def test_heartbeat_status_never_and_armed(tmp_path):
     bus_dir = str(tmp_path)
     row = ew.wake_row(bus_dir, "agent-a")
@@ -269,11 +276,17 @@ def test_heartbeat_bad_beat_at_is_unreadable(tmp_path, bad):
     assert _write_hb(tmp_path, _armed(beat_at=bad))["state"] == "UNREADABLE"
 
 
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 @pytest.mark.parametrize("bad", _BAD_NUMBERS)
 def test_heartbeat_bad_heartbeat_every_is_unreadable(tmp_path, bad):
     assert _write_hb(tmp_path, _armed(heartbeat_every=bad))["state"] == "UNREADABLE"
 
 
+@pytest.mark.skipif(
+    not _liveness_supported(), reason="exit_wake cannot check process liveness here (no /proc)"
+)
 def test_heartbeat_good_numbers_still_read(tmp_path):
     """Controls: the same records with sane numbers read as before."""
     assert _write_hb(tmp_path, _armed())["state"] == "ARMED"
@@ -511,7 +524,7 @@ class _StalledConnect:
 
     attempts: list = []
 
-    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:  # noqa: A002
+    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:
         self._timeout = None
 
     def settimeout(self, value) -> None:
@@ -560,7 +573,7 @@ def test_dual_stack_connect_is_bounded_by_the_deadline_not_per_address(monkeypat
 class _NoIPv6Socket(_StalledConnect):
     """A host without IPv6: constructing an AF_INET6 socket fails; AF_INET connects at once."""
 
-    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:  # noqa: A002
+    def __init__(self, family=None, type=None, proto=0, *args, **kwargs) -> None:
         if family == socket.AF_INET6:
             raise OSError(97, "Address family not supported by protocol")
         super().__init__(family, type, proto)
@@ -605,7 +618,7 @@ class _McpHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
-    def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+    def do_POST(self) -> None:  # http.server's name
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if "id" not in req:
             self.send_response(202)

@@ -70,7 +70,7 @@ def _serve(bus: _Bus):
         def log_message(self, *a) -> None:
             pass
 
-        def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+        def do_POST(self) -> None:  # http.server's name
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             bus.auth.append(self.headers.get("Authorization"))
             if "id" not in req:
@@ -208,7 +208,7 @@ def _raw_server(respond) -> http.server.ThreadingHTTPServer:
         def log_message(self, *a) -> None:
             pass
 
-        def do_POST(self) -> None:  # noqa: N802 -- http.server's name
+        def do_POST(self) -> None:  # http.server's name
             self.req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             try:
                 respond(self)
@@ -1351,6 +1351,25 @@ def _exit_wake_exe() -> str | None:
     return None
 
 
+def _apply_source_pythonpath(env: dict[str, str]) -> None:
+    if os.environ.get("AGENT_BUS_INSTALLED_TEST") == "1":
+        env.pop("PYTHONPATH", None)
+        return
+    import agent_bus_mcp
+
+    src_dir = (ROOT / "src").resolve()
+    pkg_file = getattr(agent_bus_mcp, "__file__", None)
+    if pkg_file is not None and src_dir.is_dir():
+        try:
+            Path(pkg_file).resolve().relative_to(src_dir)
+        except ValueError:
+            env.pop("PYTHONPATH", None)
+            return
+        env["PYTHONPATH"] = str(src_dir)
+    else:
+        env.pop("PYTHONPATH", None)
+
+
 def _liveness_supported() -> bool:
     # exit_wake checks process liveness through Windows process times or Linux's /proc;
     # elsewhere (macOS) every pid reads as gone, so the waiter never arms.
@@ -1389,8 +1408,8 @@ def test_live_bus_wake_hook_exits_2_through_the_real_waiter(live_bus, tmp_path):
         AGENT_BUS_HOOK_BUS_DIR=str(bus_dir),
         AGENT_BUS_EXIT_WAKE=_exit_wake_exe(),
         CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data"),
-        PYTHONPATH=str(ROOT / "src"),
     )
+    _apply_source_pythonpath(env)
     # stdin comes from a file, not a pipe: on POSIX, communicate() flushes a piped stdin
     # first and raises "flush of closed file" once the test has closed it.
     hook_input = tmp_path / "hook-input.json"
@@ -1460,8 +1479,8 @@ def test_live_bus_wake_hook_wakes_for_mail_that_arrived_before_it_armed(live_bus
         AGENT_BUS_HOOK_BUS_DIR=str(bus_dir),
         AGENT_BUS_EXIT_WAKE=_exit_wake_exe(),
         CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin-data"),
-        PYTHONPATH=str(ROOT / "src"),
     )
+    _apply_source_pythonpath(env)
     hook_input = tmp_path / "hook-input.json"
     hook_input.write_text(json.dumps({"session_id": "live-backlog"}), encoding="utf-8")
     t0 = time.monotonic()

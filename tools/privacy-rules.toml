@@ -1,0 +1,60 @@
+version = 1
+
+# Separators repeat so a JSON- or shell-escaped path (two backslashes per separator) still matches.
+[[rule]]
+id = "user_path_windows"
+kind = "regex"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+pattern = "(?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]+(?:Users|ProgramData|Windows|wt|tmp)[\\\\/]+[^\\s\"'`<>]+"
+
+# A home directory reached directly, through a WSL or MSYS drive mount, or through a file URL.
+[[rule]]
+id = "user_path_posix"
+kind = "regex"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+pattern = "(?:file:/{1,3}(?:localhost/)?|(?<![A-Za-z0-9_./])/(?:mnt/[a-z]/|[a-z]/)?)(?:home|Users)/[A-Za-z0-9._-]+(?:/[^\\s\"'`<>]*)?"
+
+[[rule]]
+id = "email_address"
+kind = "regex"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+pattern = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+
+[[rule]]
+id = "private_ip"
+kind = "ip_nonpublic"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+
+[[rule]]
+id = "nonpublic_dns"
+kind = "regex"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+pattern = "\\b[A-Za-z0-9-]+\\.(?:local|internal|lan|corp|ts\\.net|home\\.arpa)\\b"
+
+[[rule]]
+id = "credential_bus_token"
+kind = "regex"
+case_sensitive = true
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+pattern = "\\bagentbus_[A-Za-z0-9_-]{8,}\\b"
+
+[[rule]]
+id = "credential_generic"
+kind = "regex"
+case_sensitive = true
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+pattern = "\\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})\\b|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+
+# Whatever src/agent_bus_mcp/_credentials.py refuses to store, the tree may not carry either.
+# The classifier is loaded from that file, so the two cannot drift apart.
+[[rule]]
+id = "credential_shipped_shape"
+kind = "credential_shape"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+
+[[rule]]
+id = "denied_token_digest"
+kind = "token_sha256"
+scopes = ["path", "body", "commit", "event", "release", "archive"]
+# Synthetic public canary digest for public-profile negative controls.
+sha256 = ["555d478b55e04b04f6d468e8ad6a6037330a17a0c25c1e1363407f2445990f65"]
