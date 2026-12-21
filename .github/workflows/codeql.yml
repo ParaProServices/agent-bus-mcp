@@ -47,6 +47,15 @@ jobs:
 
           folder = Path("codeql-evidence")
           tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          import json as _json
+          _sarif = _json.loads((folder / "codeql.sarif").read_text(encoding="utf-8"))
+          for _run in _sarif.get("runs", []):
+              for _res in _run.get("results", []):
+                  _loc = ((_res.get("locations") or [{}])[0].get("physicalLocation") or {})
+                  _uri = (_loc.get("artifactLocation") or {}).get("uri", "?")
+                  _ln = (_loc.get("region") or {}).get("startLine", "?")
+                  _msg = (_res.get("message") or {}).get("text", "")
+                  print(f"CODEQL_RESULT rule={_res.get('ruleId')} level={_res.get('level')} loc={_uri}:{_ln} msg={_msg}")
           receipt = codeql_receipt(folder / "codeql.sarif", os.environ["SOURCE_SHA"], tree,
                                    os.environ["GITHUB_WORKFLOW_SHA"], os.environ["GITHUB_RUN_ID"])
           (folder / "codeql-receipt.json").write_bytes(canonical(receipt))

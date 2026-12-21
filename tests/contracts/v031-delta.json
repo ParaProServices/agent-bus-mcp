@@ -48,85 +48,1377 @@
     "D030-068"
   ],
   "changes": [
-    {"id": "D030-001", "collector": "observed", "json_pointer": "/distribution/version", "before": {"present": true, "value": "0.2.2"}, "after": {"present": true, "value": "0.3.1"}, "reason": "Release version", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-002", "collector": "observed", "json_pointer": "/distribution/package_version_attr", "before": {"present": true, "value": "0.2.2"}, "after": {"present": true, "value": "0.3.1"}, "reason": "Release version", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-003", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/__version__/value", "before": {"present": true, "value": "0.2.2"}, "after": {"present": true, "value": "0.3.1"}, "reason": "Release version", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-004", "collector": "observed", "json_pointer": "/distribution/console_scripts/agent-bus-server/executable_present", "before": {"present": false}, "after": {"present": true, "value": true}, "reason": "Add unified agent-bus-server console script entry point", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-005", "collector": "observed", "json_pointer": "/distribution/console_scripts/agent-bus-server/resolved/callable", "before": {"present": false}, "after": {"present": true, "value": true}, "reason": "Add unified agent-bus-server console script entry point", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-006", "collector": "observed", "json_pointer": "/distribution/console_scripts/agent-bus-server/resolved/module", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp.cli"}, "reason": "Add unified agent-bus-server console script entry point", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-007", "collector": "observed", "json_pointer": "/distribution/console_scripts/agent-bus-server/resolved/qualname", "before": {"present": false}, "after": {"present": true, "value": "main"}, "reason": "Add unified agent-bus-server console script entry point", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-008", "collector": "observed", "json_pointer": "/distribution/console_scripts/agent-bus-server/target", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp.cli:main"}, "reason": "Add unified agent-bus-server console script entry point", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-009", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1__init__.py", "before": {"present": true, "value": "2a251905cba508c7dba84583e55babb5a368edeb1b3827159c24edb700ecc62b"}, "after": {"present": true, "value": "505eb1e149f603b4549219851312a373d21715e0f5db34b92cc1779a63509a51"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-010", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_audit.py", "before": {"present": false}, "after": {"present": true, "value": "b3a62b184ee49ed909bd1cc8dc40192b6b8127e3fbc31962c4ecdafb2d5d0d33"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-011", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_audit_health.py", "before": {"present": false}, "after": {"present": true, "value": "5697c2e139c0536d4a19b7bad76cdae98a079881cd7e1949f406e620a3481d8e"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-012", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_bootstrap.py", "before": {"present": false}, "after": {"present": true, "value": "6ae41b23c51ac80d3f3e606d62fd74ee1c4f9cc619793f6359dc65da60809c75"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-013", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_diagnostics.py", "before": {"present": false}, "after": {"present": true, "value": "de634263aed91e17bc0dcec8412fac99ccf58689cb0cb27d2ae96c2aab48cb01"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-014", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_enrollment.py", "before": {"present": false}, "after": {"present": true, "value": "8a5db8849e86334581daba12ade795a4f340016c3b4806266edc998e6635f94c"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-015", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_errors.py", "before": {"present": false}, "after": {"present": true, "value": "930fe701c39a25c951241bdcc65c431b20ba3ee0837d84817dda4c5ed7eb448b"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-016", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_generation.py", "before": {"present": false}, "after": {"present": true, "value": "ba8cdab7d23bac8c73281927696646c3934ad20902848c1c075fbb2275c794e5"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-017", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_h11_admission.py", "before": {"present": false}, "after": {"present": true, "value": "b052d554080880f45240bdaf29974a1f8189207dfe49037e198c274b253b7eb8"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-018", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_host_config.py", "before": {"present": false}, "after": {"present": true, "value": "768323ecee727acc96f0413d130938708bb1b6febb44c225e02360e9ac5cde63"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-019", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_identity.py", "before": {"present": false}, "after": {"present": true, "value": "9dc9f5f25a8f0aeab23c3cee4b571afdbe59910c18c53d21beb334e1ddf497d3"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-020", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_journal.py", "before": {"present": false}, "after": {"present": true, "value": "4fc7822f7379555dc1b1c668d73fa573758879d206596fc6a8434bc5085b9961"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-021", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_listener.py", "before": {"present": false}, "after": {"present": true, "value": "e2f034b6a6539a377899d2cca49b2f8b9d8dad46e525412b13d99c08836df280"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-022", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_managed_http.py", "before": {"present": false}, "after": {"present": true, "value": "7d4255beaf1fe861813db56f70f6f484daa47b080e08a9191c83fe06fd0a001b"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-023", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_operations.py", "before": {"present": false}, "after": {"present": true, "value": "efb8291e4defc09136a8fdb2d38dd9624d090698c2c647931229124493ac1cbf"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-024", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_paths.py", "before": {"present": false}, "after": {"present": true, "value": "7f6ca960e30e3622e3770d737018564f847eb8fc08c4ac28e09cfdc0e4ff6feb"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-025", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_private_io.py", "before": {"present": false}, "after": {"present": true, "value": "0a31010850e2f644285756b6d155b452c6f765f78607f6f7fe1dbcf9ea48dda2"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-026", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_proof.py", "before": {"present": false}, "after": {"present": true, "value": "a760ad520a7c5f075d14a1f44240ed38b8e99394c99e2b9bb21c70d391d4b604"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-027", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_restore.py", "before": {"present": false}, "after": {"present": true, "value": "a8d7a958a3dacb7f133e52fbd186d3c5eaa36b136f256fee6ceb2309917e15b0"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-028", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_schema.py", "before": {"present": false}, "after": {"present": true, "value": "7381f59c3edf4da9a868808a26e18bd4d01b3968cc2ac1b2f7c35efd63c58440"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-029", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_segments.py", "before": {"present": false}, "after": {"present": true, "value": "9315389d91b9120a9623d61fc54c06c20d1872360f0696710587900225b15984"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-030", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_stdio.py", "before": {"present": false}, "after": {"present": true, "value": "864536ee9ca334335264cfd6dc23c0330e32d3e6da88c5c34d382bdeb5c27c2b"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-031", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_windows_io.py", "before": {"present": false}, "after": {"present": true, "value": "f36403336ef15320f6b25022623cb506e158c1095b5a443f78c166d15cbdfb53"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-032", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_wire.py", "before": {"present": false}, "after": {"present": true, "value": "c59395da1d0e1b47a27e1cffc1b69f932f780ffdaa9c598180079863761d4029"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-033", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_write_admission.py", "before": {"present": false}, "after": {"present": true, "value": "c51d21ef11bf1e8d9d1c5fa2eea1ff394482219afc1d62eb8265a91da71a7eca"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-034", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1auth_client.py", "before": {"present": true, "value": "68edf6a6a78db96aef7fd5a5c7d7173e0db00f4d906447aee14fa38b350454d2"}, "after": {"present": true, "value": "cf8a4b2eb62437dbc0982dc2f2dcc9f268ba389ef6be6a9b4ca90f8975f6585d"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-035", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1auth_server.py", "before": {"present": true, "value": "efe4d3d680f8c2432480e7b591e2fbdfc65917b90331734ae3c00b7ce985739a"}, "after": {"present": true, "value": "0a18967b36854ad148932124b5f3134275d9758f1c7c881b34744e45bdd6ba9d"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-036", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1cli.py", "before": {"present": false}, "after": {"present": true, "value": "760e834c03d2acf4a9047fa61b4d461e2981f8535276eedde8fe3dd514178ffd"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-037", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1doctor.py", "before": {"present": false}, "after": {"present": true, "value": "147be8fb1e046073d3d3e8e0740070f8259a2c35a50da6f3d6890e3b57aa9a2a"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-038", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1exit_wake.py", "before": {"present": true, "value": "97717b191d206f20ff68b6fbe242f2471fbca4d36d37531b17eddbaba59a9a7a"}, "after": {"present": true, "value": "e4e339be582058a52a53c55865ca347cdf6e60ff8deba561b412a5ef51312f4c"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-039", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1poller.py", "before": {"present": true, "value": "da6aa43732040c0bb9774a73acbd76b8b8371515e3ffe025c6e7da6e30a722ce"}, "after": {"present": true, "value": "33ba5904ca2f4df3af6d591f3644690478753e11148f5ba557c740cfa66434ef"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-040", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1proxy.py", "before": {"present": false}, "after": {"present": true, "value": "4885c826eef55e01108ea13818f4da0352196b4dac9fa2009b95afae0f555911"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-041", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1web_view.py", "before": {"present": true, "value": "86b13b5c40deb172d0fe6350dbde2f146f2b4d117e6051b8baf9d5c12af36cd2"}, "after": {"present": true, "value": "627cc38e3c117e1ffe21dd6712ffbc73ff02c909175661111d944604983ed4df"}, "reason": "Managed implementation or approved hygiene change", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-042", "collector": "observed", "json_pointer": "/distribution/requires_dist/5", "before": {"present": true, "value": "uvicorn>=0.30.0"}, "after": {"present": true, "value": "uvicorn<0.59,>=0.31.1"}, "reason": "Preserve tightened uvicorn runtime compatibility", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-043", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp.auth_server/runtime/_write_admission/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-044", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp.auth_server/runtime/_write_admission/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._write_admission"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-045", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/0/as", "before": {"present": true, "value": "auth_client"}, "after": {"present": true, "value": "_write_admission"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-046", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/0/name", "before": {"present": true, "value": "auth_client"}, "after": {"present": true, "value": "_write_admission"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-047", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/1/as", "before": {"present": false}, "after": {"present": true, "value": "auth_client"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-048", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/1/name", "before": {"present": false}, "after": {"present": true, "value": "auth_client"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-049", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-050", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._audit"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-051", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit_health/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-052", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit_health/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._audit_health"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-053", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_errors/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-054", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_errors/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._errors"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-055", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_identity/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-056", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_identity/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._identity"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-057", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_journal/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-058", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_journal/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._journal"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-059", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_paths/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-060", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_paths/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._paths"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-061", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_private_io/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-062", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_private_io/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._private_io"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-063", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_schema/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-064", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_schema/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._schema"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-065", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_segments/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-066", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_segments/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._segments"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-067", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_windows_io/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-068", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_windows_io/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._windows_io"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-069", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_write_admission/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-070", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/_write_admission/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp._write_admission"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-071", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/cli/kind", "before": {"present": false}, "after": {"present": true, "value": "module"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D030-072", "collector": "observed", "json_pointer": "/symbols/agent_bus_mcp/runtime/cli/name", "before": {"present": false}, "after": {"present": true, "value": "agent_bus_mcp.cli"}, "reason": "Managed write admission, CLI, identity, and private module bindings", "requirement": "D1562", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-073", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_coordinator.py", "before": {"present": false}, "after": {"present": true, "value": "675c5117622a4fb9a5f503cbb3aa4380e2239d1906e2a1a05c34fa73ec5b9e73"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-074", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_service.py", "before": {"present": false}, "after": {"present": true, "value": "e726cc9a94c5fcf5707a26995a98348b5ebfe391a1d914acd3f2a78612a5d736"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-075", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_service_manager.py", "before": {"present": false}, "after": {"present": true, "value": "be8333a70bb146eef422542c4edce2f00d38da35ffba28ebea5d20549a80f4ef"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-076", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_service_process.py", "before": {"present": false}, "after": {"present": true, "value": "2157e662cc6382f0188f3f6d9c6427bc5b980c85077794806705c9c9216ad5f1"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-077", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_tether.py", "before": {"present": false}, "after": {"present": true, "value": "2c66eae3c2517b69f4299a0a003b432dc5dd6f2d21d73e2361583a313e02dfc5"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-078", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_wake_log.py", "before": {"present": false}, "after": {"present": true, "value": "595a04064040a8e61e4ce29d1ff65e3d89db026679c005082dc16f6d78a23450"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-079", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_watch.py", "before": {"present": false}, "after": {"present": true, "value": "c1aaa76b1dbee7d257301b322b2cbf069056ea308d2e57d7835d2d3293239d07"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"},
-    {"id": "D031-080", "collector": "observed", "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_watch_worker.py", "before": {"present": false}, "after": {"present": true, "value": "6a529931fdd11ad8106d96873d75af369e3504eb6257fb76236902713865bffa"}, "reason": "Candidate implementation", "requirement": "R09", "test_id": "test_delta_exact", "author": "release-engineering", "reviewer": "external-approval-required"}
+    {
+      "id": "D030-001",
+      "collector": "observed",
+      "json_pointer": "/distribution/version",
+      "before": {
+        "present": true,
+        "value": "0.2.2"
+      },
+      "after": {
+        "present": true,
+        "value": "0.3.1"
+      },
+      "reason": "Release version",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-002",
+      "collector": "observed",
+      "json_pointer": "/distribution/package_version_attr",
+      "before": {
+        "present": true,
+        "value": "0.2.2"
+      },
+      "after": {
+        "present": true,
+        "value": "0.3.1"
+      },
+      "reason": "Release version",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-003",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/__version__/value",
+      "before": {
+        "present": true,
+        "value": "0.2.2"
+      },
+      "after": {
+        "present": true,
+        "value": "0.3.1"
+      },
+      "reason": "Release version",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-004",
+      "collector": "observed",
+      "json_pointer": "/distribution/console_scripts/agent-bus-server/executable_present",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": true
+      },
+      "reason": "Add unified agent-bus-server console script entry point",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-005",
+      "collector": "observed",
+      "json_pointer": "/distribution/console_scripts/agent-bus-server/resolved/callable",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": true
+      },
+      "reason": "Add unified agent-bus-server console script entry point",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-006",
+      "collector": "observed",
+      "json_pointer": "/distribution/console_scripts/agent-bus-server/resolved/module",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp.cli"
+      },
+      "reason": "Add unified agent-bus-server console script entry point",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-007",
+      "collector": "observed",
+      "json_pointer": "/distribution/console_scripts/agent-bus-server/resolved/qualname",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "main"
+      },
+      "reason": "Add unified agent-bus-server console script entry point",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-008",
+      "collector": "observed",
+      "json_pointer": "/distribution/console_scripts/agent-bus-server/target",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp.cli:main"
+      },
+      "reason": "Add unified agent-bus-server console script entry point",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-009",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1__init__.py",
+      "before": {
+        "present": true,
+        "value": "2a251905cba508c7dba84583e55babb5a368edeb1b3827159c24edb700ecc62b"
+      },
+      "after": {
+        "present": true,
+        "value": "505eb1e149f603b4549219851312a373d21715e0f5db34b92cc1779a63509a51"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-010",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_audit.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "b3a62b184ee49ed909bd1cc8dc40192b6b8127e3fbc31962c4ecdafb2d5d0d33"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-011",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_audit_health.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "5697c2e139c0536d4a19b7bad76cdae98a079881cd7e1949f406e620a3481d8e"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-012",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_bootstrap.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "6ae41b23c51ac80d3f3e606d62fd74ee1c4f9cc619793f6359dc65da60809c75"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-013",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_diagnostics.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "de634263aed91e17bc0dcec8412fac99ccf58689cb0cb27d2ae96c2aab48cb01"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-014",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_enrollment.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "8a5db8849e86334581daba12ade795a4f340016c3b4806266edc998e6635f94c"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-015",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_errors.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "930fe701c39a25c951241bdcc65c431b20ba3ee0837d84817dda4c5ed7eb448b"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-016",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_generation.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "ba8cdab7d23bac8c73281927696646c3934ad20902848c1c075fbb2275c794e5"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-017",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_h11_admission.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "b052d554080880f45240bdaf29974a1f8189207dfe49037e198c274b253b7eb8"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-018",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_host_config.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "768323ecee727acc96f0413d130938708bb1b6febb44c225e02360e9ac5cde63"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-019",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_identity.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "9dc9f5f25a8f0aeab23c3cee4b571afdbe59910c18c53d21beb334e1ddf497d3"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-020",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_journal.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "9e314334caa95eea19ad2e8750dc68eb5ece937270b876d51a62130c3d01a49d"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-021",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_listener.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "e2f034b6a6539a377899d2cca49b2f8b9d8dad46e525412b13d99c08836df280"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-022",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_managed_http.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "7d4255beaf1fe861813db56f70f6f484daa47b080e08a9191c83fe06fd0a001b"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-023",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_operations.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "afd3b7b9df3d114c20f8c8b0ff98da4cfd70946bd158a9a8c0fa34442fe83c78"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-024",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_paths.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "7f6ca960e30e3622e3770d737018564f847eb8fc08c4ac28e09cfdc0e4ff6feb"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-025",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_private_io.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "00d8c525bad452c02e037091785c1686c2044bff791adbe91015ff59d0e3bc53"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-026",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_proof.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "a760ad520a7c5f075d14a1f44240ed38b8e99394c99e2b9bb21c70d391d4b604"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-027",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_restore.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "131527169983150f721934932c6a91b780eca99e0302e2aeff106e81198a6142"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-028",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_schema.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "774d75009cc74c119dae607c3386e72ab27a627d154d93029776abb4c0e8eb1d"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-029",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_segments.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "9315389d91b9120a9623d61fc54c06c20d1872360f0696710587900225b15984"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-030",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_stdio.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "864536ee9ca334335264cfd6dc23c0330e32d3e6da88c5c34d382bdeb5c27c2b"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-031",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_windows_io.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "15a5eacb88e3d0825e8b26ca11dc801b8aea2fc50b25a7aa3bbccdcb7a78f326"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-032",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_wire.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "c59395da1d0e1b47a27e1cffc1b69f932f780ffdaa9c598180079863761d4029"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-033",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_write_admission.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "c51d21ef11bf1e8d9d1c5fa2eea1ff394482219afc1d62eb8265a91da71a7eca"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-034",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1auth_client.py",
+      "before": {
+        "present": true,
+        "value": "68edf6a6a78db96aef7fd5a5c7d7173e0db00f4d906447aee14fa38b350454d2"
+      },
+      "after": {
+        "present": true,
+        "value": "8ca6e2f02d7eff06a82f08e39b117ae90544e4a4c5ef2f54929266eb68394529"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-035",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1auth_server.py",
+      "before": {
+        "present": true,
+        "value": "efe4d3d680f8c2432480e7b591e2fbdfc65917b90331734ae3c00b7ce985739a"
+      },
+      "after": {
+        "present": true,
+        "value": "0a18967b36854ad148932124b5f3134275d9758f1c7c881b34744e45bdd6ba9d"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-036",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1cli.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "dc74777ecd12d68fc623733cd6c838ec46199ea1ac14f0f484b3be05d20385aa"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-037",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1doctor.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "95635bad4861a484e07ec94941ed8967a19e42e2ff3f3d8e2ff8c55d30d838a8"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-038",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1exit_wake.py",
+      "before": {
+        "present": true,
+        "value": "97717b191d206f20ff68b6fbe242f2471fbca4d36d37531b17eddbaba59a9a7a"
+      },
+      "after": {
+        "present": true,
+        "value": "e4e339be582058a52a53c55865ca347cdf6e60ff8deba561b412a5ef51312f4c"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-039",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1poller.py",
+      "before": {
+        "present": true,
+        "value": "da6aa43732040c0bb9774a73acbd76b8b8371515e3ffe025c6e7da6e30a722ce"
+      },
+      "after": {
+        "present": true,
+        "value": "33ba5904ca2f4df3af6d591f3644690478753e11148f5ba557c740cfa66434ef"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-040",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1proxy.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "4885c826eef55e01108ea13818f4da0352196b4dac9fa2009b95afae0f555911"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-041",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1web_view.py",
+      "before": {
+        "present": true,
+        "value": "86b13b5c40deb172d0fe6350dbde2f146f2b4d117e6051b8baf9d5c12af36cd2"
+      },
+      "after": {
+        "present": true,
+        "value": "627cc38e3c117e1ffe21dd6712ffbc73ff02c909175661111d944604983ed4df"
+      },
+      "reason": "Managed implementation or approved hygiene change",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-042",
+      "collector": "observed",
+      "json_pointer": "/distribution/requires_dist/5",
+      "before": {
+        "present": true,
+        "value": "uvicorn>=0.30.0"
+      },
+      "after": {
+        "present": true,
+        "value": "uvicorn<0.59,>=0.31.1"
+      },
+      "reason": "Preserve tightened uvicorn runtime compatibility",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-043",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp.auth_server/runtime/_write_admission/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-044",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp.auth_server/runtime/_write_admission/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._write_admission"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-045",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/0/as",
+      "before": {
+        "present": true,
+        "value": "auth_client"
+      },
+      "after": {
+        "present": true,
+        "value": "_write_admission"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-046",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/0/name",
+      "before": {
+        "present": true,
+        "value": "auth_client"
+      },
+      "after": {
+        "present": true,
+        "value": "_write_admission"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-047",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/1/as",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "auth_client"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-048",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp.auth_server/static/from_imports/agent_bus_mcp/1/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "auth_client"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-049",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-050",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._audit"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-051",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit_health/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-052",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_audit_health/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._audit_health"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-053",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_errors/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-054",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_errors/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._errors"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-055",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_identity/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-056",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_identity/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._identity"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-057",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_journal/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-058",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_journal/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._journal"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-059",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_paths/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-060",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_paths/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._paths"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-061",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_private_io/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-062",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_private_io/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._private_io"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-063",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_schema/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-064",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_schema/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._schema"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-065",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_segments/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-066",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_segments/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._segments"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-067",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_windows_io/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-068",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_windows_io/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._windows_io"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-069",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_write_admission/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-070",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/_write_admission/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp._write_admission"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-071",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/cli/kind",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "module"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D030-072",
+      "collector": "observed",
+      "json_pointer": "/symbols/agent_bus_mcp/runtime/cli/name",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "agent_bus_mcp.cli"
+      },
+      "reason": "Managed write admission, CLI, identity, and private module bindings",
+      "requirement": "D1562",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-073",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_coordinator.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "28adeed44d80fae41b1a72258b6680e5809b40327fd21e0cdbfaa718df3973b0"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-074",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_service.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "11037ebe6382cd1be9eb8ae984fd054671116cfa34e3e3fed3c78e3a0b0cfd63"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-075",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_service_manager.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "4304607fad59ca33d93e9f78888926d01810ac7fc677f8c239674524e85b221e"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-076",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_service_process.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "14ee99f68e2521b602ff181c0a006158d0a2e430264da910e18df53fe2d61293"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-077",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_tether.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "6b912893b372c043275c32b9d06770d7fc233d5b436e32c3c25488cfcf7e6d38"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-078",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_wake_log.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "76b4e6bde221020e5914bb0dbd2e5ada88550e7a786413fe48be352691b9ead5"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-079",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_watch.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "b64caf5f432e8ef54afbb0c8944ed600b812a6fb2df5edb5353ced607b87a2d8"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    },
+    {
+      "id": "D031-080",
+      "collector": "observed",
+      "json_pointer": "/distribution/installed_py_sha256/agent_bus_mcp~1_watch_worker.py",
+      "before": {
+        "present": false
+      },
+      "after": {
+        "present": true,
+        "value": "dd8b8c8fabacdfd91de0816835047e73e11afd32b2617c87c3374ecec4e59400"
+      },
+      "reason": "Candidate implementation",
+      "requirement": "R09",
+      "test_id": "test_delta_exact",
+      "author": "release-engineering",
+      "reviewer": "external-approval-required"
+    }
   ]
 }
