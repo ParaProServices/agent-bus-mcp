@@ -163,10 +163,9 @@ def test_i7_existing_shared_dir_db_files_still_chmod_0600(
     """I7: Even in a pre-existing 0750 directory, bus.db/-wal/-shm are restricted to 0600."""
     _clean_bus_env(monkeypatch, tmp_path)
     shared_dir = tmp_path / "preexisting-shared"
-    shared_dir.mkdir(mode=0o750)
-    os.chmod(shared_dir, 0o750)
     db_path = shared_dir / "bus.db"
     old_umask = os.umask(0o022)
+    shared_dir.mkdir(mode=0o750)
     try:
         inst = server.build_server_instance(
             host="127.0.0.1",
