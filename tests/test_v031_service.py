@@ -7,6 +7,7 @@ import os
 import shutil
 import site
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -504,7 +505,12 @@ def test_win_uv_tool_junction_install_and_rebind(store, monkeypatch):
 
     def junction(target):
         subprocess.run([command, "/d", "/c", "mklink", "/J", str(uv), str(target)], check=True, capture_output=True)
-        assert os.path.isjunction(uv)
+        is_junction = (
+            os.path.isjunction(uv)
+            if hasattr(os.path, "isjunction")
+            else bool(os.lstat(uv).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        )
+        assert is_junction
 
     real_tool = os.environ.get("TEST_MODE") == "installed" and os.environ.get("MATRIX_CANDIDATE_WHEEL")
     junction(Path(sys._base_executable).parent if real_tool else one)

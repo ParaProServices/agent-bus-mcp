@@ -351,6 +351,7 @@ def linux_sink_retry(spec, patch, writer, batches, epoch):
                 raise
 
         retry_patch.setattr(io, "_lock", count_contention)
+        retry_patch.setattr(io.time, "sleep", lambda _: None)
         _, writer_lock = worker._lock_writer(spec.root, epoch, writer.seat, PerfDeadline(perf_counter() + 1))
         with writer_lock:
             assert writer.stream_position("directed") == (64, 64)
