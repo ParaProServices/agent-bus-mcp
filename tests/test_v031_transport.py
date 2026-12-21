@@ -158,6 +158,15 @@ def test_connect_cancellation_has_owner_priority(spec, monkeypatch):
         entered = threading.Event()
         errors = []
 
+        class _WakingSocket(socket.socket):
+            def __init__(self):
+                super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+                self.shut_down = threading.Event()
+
+            def shutdown(self, how):
+                self.shut_down.set()
+                return super().shutdown(how)
+
         class ConnectGate:
             """Model a connect syscall that wakes when its socket is shut down."""
 
@@ -166,7 +175,9 @@ def test_connect_cancellation_has_owner_priority(spec, monkeypatch):
                 try:
                     srv.bind(("127.0.0.1", 0))
                     srv.listen(1)
-                    self.sock = socket.create_connection(srv.getsockname(), timeout=2)
+                    self.sock = _WakingSocket()
+                    self.sock.settimeout(2)
+                    self.sock.connect(srv.getsockname())
                     self.peer, _ = srv.accept()
                 finally:
                     srv.close()
@@ -177,7 +188,7 @@ def test_connect_cancellation_has_owner_priority(spec, monkeypatch):
 
             def connect(self):
                 entered.set()
-                self.sock.recv(1)
+                assert self.sock.shut_down.wait(2)
                 raise ConnectionRefusedError
 
         with managed(spec.root, abort=abort) as client:
