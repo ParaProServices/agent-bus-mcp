@@ -344,7 +344,7 @@ def linux_sink_retry(spec, patch, writer, batches, epoch):
             try:
                 return lock(candidate, **kwargs)
             except ManagedError as exc:
-                if candidate == path and exc.exit_code == 5:
+                if candidate.resolve() == path.resolve() and exc.exit_code == 5:
                     retries += 1
                     if retries == 3:
                         blocker.close()

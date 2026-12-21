@@ -7,6 +7,7 @@ import http.server
 import importlib.util
 import io as stdlib_io
 import json
+import os
 import secrets
 import socketserver
 import sys
