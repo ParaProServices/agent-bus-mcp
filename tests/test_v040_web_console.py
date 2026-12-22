@@ -563,6 +563,7 @@ def test_web_console_win32_uses_py311_compatible_asyncio_runner(
 
     db = _make_bus_db(tmp_path / "bus.db")
     monkeypatch.setattr(console, "_verify_managed_bus_listener", lambda *_a: (db, "a" * 32))
+    sock = listener.open_listener("127.0.0.1", 0)
     monkeypatch.setattr(stdlib_sys, "platform", "win32")
 
     runner_calls: list[object] = []
@@ -583,18 +584,18 @@ def test_web_console_win32_uses_py311_compatible_asyncio_runner(
     def _forbid_asyncio_run(*_a, **_kw):
         raise AssertionError("asyncio.run(loop_factory=...) is Python 3.12+ only")
 
-    orig_open = listener.open_listener
-    monkeypatch.setattr(
-        listener, "open_listener", lambda h, _p, *, backlog=32: orig_open(h, 0, backlog=backlog)
-    )
+    monkeypatch.setattr(listener, "open_listener", lambda *_a, **_kw: sock)
     monkeypatch.setattr(asyncio, "Runner", _FakeRunner)
     monkeypatch.setattr(asyncio, "run", _forbid_asyncio_run)
 
-    rc = console.run_web_console(
-        tmp_path,
-        {"host": "127.0.0.1", "port": 8766, "json": True},
-        stdout=stdlib_io.StringIO(),
-        stderr=stdlib_io.StringIO(),
-    )
+    try:
+        rc = console.run_web_console(
+            tmp_path,
+            {"host": "127.0.0.1", "port": 8766, "json": True},
+            stdout=stdlib_io.StringIO(),
+            stderr=stdlib_io.StringIO(),
+        )
+    finally:
+        sock.close()
     assert rc == 0
     assert runner_calls == [asyncio.SelectorEventLoop]
