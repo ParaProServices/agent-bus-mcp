@@ -25,6 +25,7 @@ __all__ = [
     "STREAMS",
     "ingest_ids",
     "load_profile_epoch",
+    "mark_budget_expired",
     "mark_health",
     "read_health",
     "retire_id",
@@ -37,6 +38,8 @@ MAX_JOURNAL_BYTES = 4 * 1024 * 1024
 MAX_PENDING_IDS = 10_000
 MAX_RETIRED_IDS = 20_000
 MAX_RECEIPTS_PER_ID = 32
+_FETCH_PAGE_LIMIT = 200
+_MAX_FETCH_PAGES = 64
 STREAMS = frozenset({"directed", "broadcast"})
 _STATES = frozenset({"ok", "uncertain", "degraded", "cap_reached", "revoked", "corrupt"})
 _POS_INT_RE = re.compile(r"[1-9][0-9]{0,18}")
@@ -132,6 +135,7 @@ def _empty_journal(epoch: str, seat: str) -> dict[str, Any]:
         "seat": seat,
         "pending": {"directed": {}, "broadcast": {}},
         "retired": {"directed": [], "broadcast": []},
+        "cursors": {"directed": 0, "broadcast": 0},
     }
 
 
@@ -158,7 +162,8 @@ def _validate_entry(key: Any, entry: Any) -> None:
 
 
 def _validate_journal(doc: Any, epoch: str, seat: str) -> dict[str, Any]:
-    if not isinstance(doc, dict) or set(doc) != {"v", "bus_epoch", "seat", "pending", "retired"}:
+    base_keys = {"v", "bus_epoch", "seat", "pending", "retired"}
+    if not isinstance(doc, dict) or set(doc) not in (base_keys, base_keys | {"cursors"}):
         raise ManagedError("spool_corrupt", Exit.OPERATION)
     if doc["v"] != 1 or doc["bus_epoch"] != epoch or doc["seat"] != seat:
         raise ManagedError("spool_corrupt", Exit.OPERATION)
@@ -171,6 +176,14 @@ def _validate_journal(doc: Any, epoch: str, seat: str) -> dict[str, Any]:
         or set(retired) != STREAMS
     ):
         raise ManagedError("spool_corrupt", Exit.OPERATION)
+    cursors = doc.get("cursors")
+    if cursors is not None:
+        if not isinstance(cursors, dict) or set(cursors) != STREAMS:
+            raise ManagedError("spool_corrupt", Exit.OPERATION)
+        for stream in STREAMS:
+            cval = cursors[stream]
+            if type(cval) is not int or not (0 <= cval <= 2**63 - 1):
+                raise ManagedError("spool_corrupt", Exit.OPERATION)
     total_pending = 0
     for stream in STREAMS:
         bucket = pending[stream]
@@ -187,6 +200,8 @@ def _validate_journal(doc: Any, epoch: str, seat: str) -> dict[str, Any]:
                 raise ManagedError("spool_corrupt", Exit.OPERATION)
     if total_pending > MAX_PENDING_IDS:
         raise ManagedError("spool_corrupt", Exit.OPERATION)
+    if "cursors" not in doc:
+        doc["cursors"] = {"directed": 0, "broadcast": 0}
     return doc
 
 
@@ -323,16 +338,20 @@ def ingest_ids(
     *,
     stream: str = "directed",
     session_id: str | None = None,
+    cursor: int | None = None,
     now: float | None = None,
     max_bytes: int = MAX_JOURNAL_BYTES,
     max_pending: int = MAX_PENDING_IDS,
     deadline_s: float = 2.0,
+    deadline_end: float | None = None,
 ) -> dict[str, Any]:
     """Idempotently ingest positive integer IDs into the per-seat spool journal."""
     stream = _valid_stream(stream)
     paths.seat_name(seat)
     if session_id is not None:
         session_id = _valid_session(session_id)
+    if cursor is not None and (type(cursor) is not int or not (0 <= cursor <= 2**63 - 1)):
+        raise ManagedError("invalid_cursor", Exit.REFUSED)
     clean_ids = sorted({_valid_id(i) for i in ids})
     ts = round(time.time() if now is None else float(now), 3)
     epoch, _ = load_profile_epoch(root)
@@ -353,6 +372,30 @@ def ingest_ids(
             else:
                 bucket[key] = {"first_seen": ts, "last_seen": ts, "receipts": {}}
                 added.append(mid)
+        if cursor is not None and cursor > int(doc["cursors"][stream]):
+            doc["cursors"][stream] = cursor
+        if deadline_end is not None and time.perf_counter() > deadline_end:
+            if added or cursor is not None:
+                with suppress(ManagedError, OSError):
+                    _save_journal_unlocked(
+                        sdir,
+                        doc,
+                        epoch=epoch,
+                        seat=seat,
+                        now=ts,
+                        max_bytes=max_bytes,
+                        max_pending=max_pending,
+                    )
+            _write_health_unlocked(
+                sdir,
+                epoch=epoch,
+                seat=seat,
+                state="uncertain",
+                doc=doc,
+                journal_bytes=len(io.canonical(doc)),
+                last_error="hook_budget_expired",
+            )
+            raise ManagedError("request_timeout", Exit.OPERATION)
         pending_ids = sorted(int(k) for k in bucket)
         receipts_out: list[dict[str, Any]] = []
         newly_announced: list[int] = []
@@ -393,6 +436,7 @@ def ingest_ids(
         "pending_ids": pending_ids,
         "newly_announced_ids": newly_announced,
         "receipts": receipts_out,
+        "cursor": int(doc["cursors"][stream]),
         "journal_bytes": size,
         "health": health,
     }
@@ -454,6 +498,49 @@ def retire_id(
         "journal_bytes": size,
         "health": health,
     }
+
+
+def mark_budget_expired(
+    root: Path,
+    seat: str,
+    *,
+    stream: str = "directed",
+    session_id: str | None = None,
+    revert_ids: list[int] | tuple[int, ...] = (),
+    deadline_s: float = 0.5,
+) -> dict[str, Any]:
+    """Roll back unemitted session receipts on budget expiry and mark health uncertain."""
+    stream = _valid_stream(stream)
+    paths.seat_name(seat)
+    sid = _valid_session(session_id) if session_id is not None else None
+    epoch, _ = load_profile_epoch(root)
+    with _locked_spool(root, epoch, seat, deadline_s=deadline_s) as sdir:
+        doc = None
+        size = 0
+        with suppress(ManagedError, OSError):
+            doc, size = _read_journal_unlocked(sdir, epoch, seat)
+        if doc is not None and sid is not None and revert_ids:
+            bucket = doc["pending"][stream]
+            changed = False
+            for mid in revert_ids:
+                entry = bucket.get(str(mid))
+                if entry is not None and sid in entry["receipts"]:
+                    del entry["receipts"][sid]
+                    changed = True
+            if changed:
+                encoded = io.canonical(doc)
+                if len(encoded) <= MAX_JOURNAL_BYTES:
+                    io.replace(sdir / "journal.json", encoded)
+                    size = len(encoded)
+        return _write_health_unlocked(
+            sdir,
+            epoch=epoch,
+            seat=seat,
+            state="uncertain",
+            doc=doc,
+            journal_bytes=size,
+            last_error="hook_budget_expired",
+        )
 
 
 def mark_health(
@@ -559,15 +646,58 @@ def read_health(root: Path, seat: str) -> dict[str, Any]:
     }
 
 
-def _fetch_ids_managed(
+def _read_cursor_hint(root: Path, seat: str, stream: str) -> int:
+    with suppress(ManagedError, OSError, ValueError, TypeError):
+        epoch, _ = load_profile_epoch(root)
+        sdir = spool_dir(root, epoch, seat)
+        if (sdir / "journal.json").exists():
+            doc, _ = _read_journal_unlocked(sdir, epoch, seat)
+            val = doc["cursors"][stream]
+            if type(val) is int and val >= 0:
+                return val
+    return 0
+
+
+def _advance_fetch_cursor(
+    stream: str, payload: dict[str, Any], ids: list[int], cursor: int
+) -> tuple[int, bool]:
+    if stream == "directed":
+        new_cursor = max(cursor, max(ids)) if ids else cursor
+        return new_cursor, len(ids) < _FETCH_PAGE_LIMIT
+    nxt = payload.get("next_since_id")
+    if type(nxt) is int and nxt > cursor:
+        new_cursor = nxt
+    elif ids:
+        new_cursor = max(cursor, max(ids))
+    else:
+        new_cursor = cursor
+    scanned = payload.get("scanned")
+    head_id = payload.get("head_id")
+    done = (
+        new_cursor <= cursor
+        or (type(scanned) is int and scanned < _FETCH_PAGE_LIMIT)
+        or (type(head_id) is int and new_cursor >= head_id)
+        or (type(scanned) is not int and len(ids) < _FETCH_PAGE_LIMIT)
+    )
+    return new_cursor, done
+
+
+def _fetch_ids_with_cursor(
     root: Path,
     seat: str,
     role: str,
     stream: str,
     deadline: wire.PerfDeadline,
-) -> list[int]:
+    *,
+    since_id: int = 0,
+) -> tuple[list[int], int]:
     tool_name = "read_inbox_ids" if stream == "directed" else "read_broadcast_wake_ids"
-    target = seat if stream == "directed" else "fleet-primary"
+    _, profile = load_profile_epoch(root)
+    target = seat if stream == "directed" else str(profile.get("machine") or "fleet-primary")
+    total_budget = max(0.05, deadline.end - time.perf_counter())
+    reserve_s = min(0.15, total_budget * 0.15)
+    cursor = max(0, int(since_id))
+    collected: list[int] = []
     prev_seat = os.environ.get("AGENT_BUS_SEAT")
     os.environ["AGENT_BUS_SEAT"] = seat
     try:
@@ -578,28 +708,48 @@ def _fetch_ids_managed(
             required=(tool_name,),
             verify_registry_snapshot=True,
         ) as client:
-            frame = {
-                "jsonrpc": "2.0",
-                "id": secrets.token_hex(16),
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": {"agent": target, "limit": 200}},
-            }
-            raw = client.request(frame, deadline=deadline)
+            for page_idx in range(_MAX_FETCH_PAGES):
+                if page_idx > 0 and (deadline.end - time.perf_counter()) <= reserve_s:
+                    break
+                frame = {
+                    "jsonrpc": "2.0",
+                    "id": secrets.token_hex(16),
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": {
+                            "agent": target,
+                            "since_id": cursor,
+                            "limit": _FETCH_PAGE_LIMIT,
+                        },
+                    },
+                }
+                raw = client.request(frame, deadline=deadline)
+                payload = wire.unwrap_tool_response(raw)
+                if payload.get("ok") is not True:
+                    code = str(payload.get("error") or "bus_read_refused")
+                    raise ManagedError(
+                        code, Exit.REFUSED if code in _REVOKED_CODES else Exit.OPERATION
+                    )
+                if payload.get("agent") != target:
+                    raise ManagedError("agent_mismatch", Exit.REFUSED)
+                ids = payload.get("ids")
+                if (
+                    not isinstance(ids, list)
+                    or len(ids) > _FETCH_PAGE_LIMIT
+                    or not all(type(i) is int and i > 0 for i in ids)
+                ):
+                    raise ManagedError("invalid_bus_ids", Exit.OPERATION)
+                collected.extend(ids)
+                cursor, done = _advance_fetch_cursor(stream, payload, ids, cursor)
+                if done:
+                    break
     finally:
         if prev_seat is None:
             os.environ.pop("AGENT_BUS_SEAT", None)
         else:
             os.environ["AGENT_BUS_SEAT"] = prev_seat
-    payload = wire.unwrap_tool_response(raw)
-    if payload.get("ok") is not True:
-        code = str(payload.get("error") or "bus_read_refused")
-        raise ManagedError(code, Exit.REFUSED if code in _REVOKED_CODES else Exit.OPERATION)
-    if payload.get("agent") != target:
-        raise ManagedError("agent_mismatch", Exit.REFUSED)
-    ids = payload.get("ids")
-    if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
-        raise ManagedError("invalid_bus_ids", Exit.OPERATION)
-    return list(ids)
+    return collected, cursor
 
 
 def sync_once(
@@ -618,9 +768,15 @@ def sync_once(
     if session_id is not None:
         session_id = _valid_session(session_id)
     limit = deadline or wire.PerfDeadline(time.perf_counter() + 10.0)
-    fetch_fn = fetcher or _fetch_ids_managed
+    next_cursor: int | None = None
     try:
-        ids = fetch_fn(root, seat, role, stream, limit)
+        if fetcher is None:
+            start_cursor = _read_cursor_hint(root, seat, stream)
+            ids, next_cursor = _fetch_ids_with_cursor(
+                root, seat, role, stream, limit, since_id=start_cursor
+            )
+        else:
+            ids = fetcher(root, seat, role, stream, limit)
     except TimeoutError:
         with suppress(ManagedError, OSError):
             mark_health(root, seat, "uncertain", last_error="request_timeout", deadline_s=0.2)
@@ -638,7 +794,16 @@ def sync_once(
         with suppress(ManagedError, OSError):
             mark_health(root, seat, "uncertain", last_error="request_timeout", deadline_s=0.2)
         raise ManagedError("request_timeout", Exit.OPERATION)
-    return ingest_ids(root, seat, ids, stream=stream, session_id=session_id, deadline_s=rem)
+    return ingest_ids(
+        root,
+        seat,
+        ids,
+        stream=stream,
+        session_id=session_id,
+        cursor=next_cursor,
+        deadline_s=rem,
+        deadline_end=limit.end,
+    )
 
 
 def run_spool(

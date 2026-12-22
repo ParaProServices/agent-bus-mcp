@@ -91,8 +91,6 @@ class Config:
     token: Optional[str]
     bus_dir: Optional[str]
     auth_mode: str = AUTH_MODE_LEGACY
-    state_root: Optional[str] = None
-    role: str = "seat"
     managed_kid: Optional[str] = None
     managed_gen: Optional[int] = None
     managed_pin: Optional[bytes] = None
@@ -252,8 +250,6 @@ def _load_managed_config(env: Mapping[str, str], seat: str, state_root: str) -> 
         token=token,
         bus_dir=bus_dir,
         auth_mode=AUTH_MODE_MANAGED,
-        state_root=state_root,
-        role=role,
         managed_kid=kid,
         managed_gen=gen,
         managed_pin=pin_bytes,
@@ -326,16 +322,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 
 
-def _opener(deadline: float):
-    """No proxy (an ambient HTTP_PROXY would carry the token off the host), no redirect,
-    and every socket operation bounded by the time left until ``deadline``.
-
-    ``deadline`` is a ``time.monotonic()`` value. A plain ``timeout`` bounds each socket
-    operation alone, so a server that sent one byte per interval held ``resp.read`` for as
-    long as it liked. Here connect, send, the status line, headers and each body read get
-    only what is left; past it they raise ``TimeoutError``. The same pattern as
-    ``agent_bus_mcp.exit_wake._local_opener``.
-    """
+def _deadline_connection_class(deadline: float) -> type[http.client.HTTPConnection]:
+    """HTTPConnection subclass bounding connect, send, and every read by ``deadline``."""
 
     def arm(sock: socket.socket) -> None:
         left = deadline - time.monotonic()
@@ -402,6 +390,21 @@ def _opener(deadline: float):
             self.sock = _DeadlineSocket(
                 plain.family, plain.type, plain.proto, fileno=plain.detach()
             )
+
+    return _DeadlineConnection
+
+
+def _opener(deadline: float):
+    """No proxy (an ambient HTTP_PROXY would carry the token off the host), no redirect,
+    and every socket operation bounded by the time left until ``deadline``.
+
+    ``deadline`` is a ``time.monotonic()`` value. A plain ``timeout`` bounds each socket
+    operation alone, so a server that sent one byte per interval held ``resp.read`` for as
+    long as it liked. Here connect, send, the status line, headers and each body read get
+    only what is left; past it they raise ``TimeoutError``. The same pattern as
+    ``agent_bus_mcp.exit_wake._local_opener``.
+    """
+    _DeadlineConnection = _deadline_connection_class(deadline)
 
     class _DeadlineHandler(urllib.request.HTTPHandler):
         def http_open(self, req):
@@ -512,7 +515,7 @@ def _call_tool_managed(cfg: Config, name: str, arguments: dict, timeout: float) 
     left = deadline - time.monotonic()
     if left <= 0:
         raise BusUnavailable("timed out")
-    conn = http.client.HTTPConnection(host, port, timeout=left)
+    conn = _deadline_connection_class(deadline)(host, port, timeout=left)
     session: Optional[str] = None
     try:
         nonce = secrets.token_bytes(32)
@@ -1049,11 +1052,7 @@ def wake(
                     return wake_session(ids, truncated)
             priming = not primed
             wait_s = min(left, ARM_PRIME_S) if priming else left
-            argv = [exe, "--seat", cfg.seat]
-            if cfg.auth_mode == AUTH_MODE_MANAGED and cfg.state_root:
-                argv += ["--managed", "--state-root", cfg.state_root, "--role", cfg.role]
-            else:
-                argv += ["--bus-url", cfg.bus_url]
+            argv = [exe, "--seat", cfg.seat, "--bus-url", cfg.bus_url]
             if cfg.bus_dir:
                 # One token: a separate value that starts with "-" would parse as an option.
                 argv += [f"--bus-dir={cfg.bus_dir}"]

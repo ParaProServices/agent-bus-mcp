@@ -916,7 +916,8 @@ def run_web_console(
     server = uvicorn.Server(config)
     try:
         if sys.platform == "win32":
-            asyncio.run(server.serve(sockets=[sock]), loop_factory=asyncio.SelectorEventLoop)
+            with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+                runner.run(server.serve(sockets=[sock]))
         else:
             asyncio.run(server.serve(sockets=[sock]))
     except KeyboardInterrupt:

@@ -278,7 +278,13 @@ def run_hook(
         raise
     if time.perf_counter() > deadline.end:
         with suppress(ManagedError, OSError):
-            spool.mark_health(root, seat, "uncertain", last_error="hook_budget_expired")
+            spool.mark_budget_expired(
+                root,
+                seat,
+                stream="directed",
+                session_id=session_id,
+                revert_ids=synced["newly_announced_ids"],
+            )
         return 0, _neutral_envelope(
             harness,
             event,
@@ -288,24 +294,24 @@ def run_hook(
             seat=seat,
             budget_expired=True,
         )
-    announce_ids = synced["newly_announced_ids"]
-    host_output = _format_host_output(harness, event, seat, announce_ids, synced["receipts"])
+    deliver_ids = synced["pending_ids"] if event in _STOP_EVENTS else synced["newly_announced_ids"]
+    host_output = _format_host_output(harness, event, seat, deliver_ids, synced["receipts"])
     return 0, {
         "v": 1,
         "ok": True,
-        "changed": bool(synced["added_ids"] or announce_ids),
+        "changed": bool(synced["added_ids"] or synced["newly_announced_ids"]),
         "harness": harness,
         "tier": 1,
         "event": event,
         "seat": seat,
         "session_id": session_id,
-        "action": "deliver" if announce_ids else "noop",
+        "action": "deliver" if deliver_ids else "noop",
         "health": synced["health"]["state"],
         "budget_expired": False,
         "stub": False,
         "bus_epoch": synced["bus_epoch"],
         "pending_ids": synced["pending_ids"],
-        "announced_ids": announce_ids,
-        "receipts": [r for r in synced["receipts"] if r["id"] in announce_ids],
+        "announced_ids": deliver_ids,
+        "receipts": [r for r in synced["receipts"] if r["id"] in deliver_ids],
         "host_output": host_output,
     }
