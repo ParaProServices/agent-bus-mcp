@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from statistics import median
 
-from . import __version__, _generation, _service, auth_client
+from . import __version__, _generation, _identity, _service, auth_client
 from . import _diagnostics as diag
 from . import _managed_http as http
 from . import _paths as paths
@@ -310,7 +310,7 @@ def _committed_evidence(log_path, epoch, seat, machine, streams, logs):
     from . import _coordinator as coord
     from . import _wake_log as wake
 
-    targets = {"directed": streams.get("directed", 0), "broadcast": streams.get(f"broadcast:{machine}", 0)}
+    targets = {"directed": streams.get("directed", 0), "broadcast": streams.get("broadcast", 0)}
     if not any(targets.values()):
         return False
     found = False
@@ -381,8 +381,11 @@ def _stable_watch(root, profile, seat):
 def _watch_drift(root, lease, meta):
     try:
         executable = Path(meta["executable"])
+        lease_exec = lease.get("executable")
         if (
-            Path(lease["executable"]) != executable or lease["version"] != __version__
+            not isinstance(lease_exec, str) or not lease_exec
+            or _identity._norm_path(Path(lease_exec)) != _identity._norm_path(executable)
+            or lease["version"] != __version__
             or lease["installed_sha256"] != _service._file_sha(executable)
         ):
             return "fail", "install_drift"

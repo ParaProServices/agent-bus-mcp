@@ -553,3 +553,48 @@ def test_web_console_nonce_cache_fifo_eviction_preserves_recent_nonces(tmp_path:
     assert state.verify_and_mint_code(extra_nonce.hex(), extra_tag) is not None
     assert state.verify_and_mint_code(recent_nonce.hex(), recent_tag) is None
     assert len(state._seen_nonces) == console.MAX_SEEN_NONCES
+
+
+def test_web_console_win32_uses_py311_compatible_asyncio_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io as stdlib_io
+    import sys as stdlib_sys
+
+    db = _make_bus_db(tmp_path / "bus.db")
+    monkeypatch.setattr(console, "_verify_managed_bus_listener", lambda *_a: (db, "a" * 32))
+    monkeypatch.setattr(stdlib_sys, "platform", "win32")
+
+    runner_calls: list[object] = []
+
+    class _FakeRunner:
+        def __init__(self, *, loop_factory=None) -> None:
+            runner_calls.append(loop_factory)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def run(self, coro) -> None:
+            coro.close()
+
+    def _forbid_asyncio_run(*_a, **_kw):
+        raise AssertionError("asyncio.run(loop_factory=...) is Python 3.12+ only")
+
+    orig_open = listener.open_listener
+    monkeypatch.setattr(
+        listener, "open_listener", lambda h, _p, *, backlog=32: orig_open(h, 0, backlog=backlog)
+    )
+    monkeypatch.setattr(asyncio, "Runner", _FakeRunner)
+    monkeypatch.setattr(asyncio, "run", _forbid_asyncio_run)
+
+    rc = console.run_web_console(
+        tmp_path,
+        {"host": "127.0.0.1", "port": 8766, "json": True},
+        stdout=stdlib_io.StringIO(),
+        stderr=stdlib_io.StringIO(),
+    )
+    assert rc == 0
+    assert runner_calls == [asyncio.SelectorEventLoop]

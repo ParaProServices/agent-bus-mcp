@@ -839,3 +839,333 @@ def test_reparse_and_symlink_hardening_in_spool_and_bus_hook(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_managed_wake_uses_supported_exit_wake_flags(tmp_path: Path) -> None:
+    bh = _load_bus_hook()
+    root, _ = _make_profile_root(tmp_path, bound="127.0.0.1:8765")
+    _install_managed_seat(root, seat="seat-a")
+    bus_dir = tmp_path / "busdir"
+    bus_dir.mkdir()
+    cursor_file = bus_dir / "buswake-seat-a.cursor.json"
+    cursor_file.write_text('{"offset": 0}\n', encoding="utf-8")
+
+    captured: list[list[str]] = []
+
+    def fake_run_waiter(argv: list[str], _timeout: float) -> int:
+        captured.append(list(argv))
+        return 0
+
+    def fake_fetch(_cfg, _timeout=None, since_id=-1):
+        # Empty on arm check before waiter runs; unread id 42 once waiter returns.
+        return ([42], False) if captured else ([], False)
+
+    env = {
+        "AGENT_BUS_SEAT": "seat-a",
+        "AGENT_BUS_STATE_ROOT": str(root),
+        "AGENT_BUS_HOOK_BUS_DIR": str(bus_dir),
+        "AGENT_BUS_EXIT_WAKE": "/opt/fake/agent-bus-exit-wake",
+        "CLAUDE_PLUGIN_DATA": str(tmp_path / "plugin-data"),
+    }
+    rc, msg = bh.wake(
+        b'{"stop_hook_active": false, "session_id": "wake-sess-1"}',
+        env,
+        60.0,
+        run_waiter=fake_run_waiter,
+        fetch=fake_fetch,
+        sleep=lambda _s: None,
+    )
+    assert rc == 2
+    assert "42" in msg
+    assert len(captured) == 1
+    argv = captured[0]
+    assert "--managed" not in argv
+    assert "--state-root" not in argv
+    assert "--role" not in argv
+    assert "--bus-url" in argv
+    assert "http://127.0.0.1:8765/mcp" in argv
+    assert "--no-exit-summary" in argv
+    assert "--no-ack-filter" in argv
+    assert "--no-broadcast-filter" in argv
+
+
+def test_managed_bus_call_enforces_overall_deadline_on_trickling_server(tmp_path: Path) -> None:
+    import time as stdlib_time
+
+    bh = _load_bus_hook()
+    root, epoch = _make_profile_root(tmp_path)
+    token, _bik, pin = _install_managed_seat(root, seat="seat-a")
+
+    class _TrickleHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return None
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length)
+            if self.path == "/listener-proof":
+                req = proof.parse_request(raw)
+                s_nonce = secrets.token_bytes(32)
+                bound = f"127.0.0.1:{self.server.server_address[1]}"
+                inst = secrets.token_bytes(16)
+                resp_obj = proof.ProofResponse(
+                    server_nonce=s_nonce,
+                    instance_id=inst,
+                    bus_epoch=bytes.fromhex(epoch),
+                    bound=bound,
+                )
+                tag = proof.derive_tag(pin, req, resp_obj)
+                body = proof.encode_response(
+                    proof.ProofResponse(
+                        server_nonce=s_nonce,
+                        instance_id=inst,
+                        bus_epoch=bytes.fromhex(epoch),
+                        bound=bound,
+                        tag=tag,
+                    )
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            # Trickle 1 byte every 50ms (well below per-read timeout=0.3s, but 2s total > 0.3s).
+            payload = b" " * 40
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                for idx in range(len(payload)):
+                    self.wfile.write(payload[idx : idx + 1])
+                    self.wfile.flush()
+                    stdlib_time.sleep(0.05)
+            except OSError:
+                return
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _TrickleHandler)
+    srv.daemon_threads = True
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        pdoc = private_io.read(root / "profile.json")
+        pdoc["bus"] = f"127.0.0.1:{srv.server_address[1]}"
+        private_io.persist(root / "profile.json", pdoc)
+        cfg = bh.load_config({"AGENT_BUS_SEAT": "seat-a", "AGENT_BUS_STATE_ROOT": str(root)})
+        assert cfg is not None
+        assert cfg.token == token
+        started = stdlib_time.monotonic()
+        with pytest.raises(bh.BusUnavailable):
+            bh.unread_ids(cfg, timeout=0.3)
+        elapsed = stdlib_time.monotonic() - started
+        assert elapsed < 1.2, f"trickling listener bypassed overall deadline ({elapsed:.2f}s)"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_stop_guard_blocks_on_already_announced_pending_mail(tmp_path: Path) -> None:
+    root, _ = _make_profile_root(tmp_path)
+    payload_false = json.dumps({"stop_hook_active": False, "session_id": "sess-repeat"}).encode()
+    payload_true = json.dumps({"stop_hook_active": True, "session_id": "sess-repeat"}).encode()
+
+    # 1. PreToolUse announces [811] and records the session receipt.
+    rc1, out1 = hook.run_hook(
+        root,
+        {"harness": "claude-code", "event": "PreToolUse", "seat": "seat-a"},
+        stdlib_io.BytesIO(payload_false),
+        fetcher=lambda *_a: [811],
+    )
+    assert rc1 == 0
+    assert out1["action"] == "deliver"
+    assert out1["host_output"].get("systemMessage")
+
+    # 2. A second PreToolUse for the same session is a noop (avoids repeat tool-call spam).
+    rc2, out2 = hook.run_hook(
+        root,
+        {"harness": "claude-code", "event": "PreToolUse", "seat": "seat-a"},
+        stdlib_io.BytesIO(payload_false),
+        fetcher=lambda *_a: [811],
+    )
+    assert rc2 == 0
+    assert out2["action"] == "noop"
+    assert out2["host_output"] == {}
+
+    # 3. Stop MUST still block while directed mail [811] remains pending & unretired.
+    rc3, out3 = hook.run_hook(
+        root,
+        {"harness": "claude-code", "event": "Stop", "seat": "seat-a"},
+        stdlib_io.BytesIO(payload_false),
+        fetcher=lambda *_a: [811],
+    )
+    assert rc3 == 0
+    assert out3["action"] == "deliver"
+    assert out3["host_output"]["decision"] == "block"
+    assert "811" in out3["host_output"]["reason"]
+    assert [r["id"] for r in out3["receipts"]] == [811]
+
+    # 4. Stop continuation (stop_hook_active=True) still exits cleanly without looping.
+    rc4, out4 = hook.run_hook(
+        root,
+        {"harness": "claude-code", "event": "Stop", "seat": "seat-a"},
+        stdlib_io.BytesIO(payload_true),
+        fetcher=lambda *_a: [811],
+    )
+    assert rc4 == 0
+    assert out4["action"] == "neutral_stop_continuation"
+    assert out4["host_output"] == {}
+
+
+def test_hook_budget_expiry_after_sync_preserves_retryable_announcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as stdlib_time
+
+    root, _ = _make_profile_root(tmp_path)
+    stdin_bytes = json.dumps({"session_id": "sess-budget-retry"}).encode()
+
+    # Simulate sync_once finishing just past deadline.end (slow disk write crossing budget).
+    orig_sync = spool.sync_once
+
+    def slow_finish_sync(*args, **kwargs):
+        res = orig_sync(*args, **kwargs)
+        # Advance perf_counter inside run_hook past deadline.end (0.08s > 0.05s budget).
+        stdlib_time.sleep(0.08)
+        return res
+
+    monkeypatch.setattr(spool, "sync_once", slow_finish_sync)
+    rc1, out1 = hook.run_hook(
+        root,
+        {"harness": "claude-code", "event": "PreToolUse", "seat": "seat-a", "budget": 0.05},
+        stdlib_io.BytesIO(stdin_bytes),
+        fetcher=lambda *_a: [912],
+    )
+    assert rc1 == 0
+    assert out1["action"] == "neutral_budget_fallback"
+    assert out1["budget_expired"] is True
+    assert out1["host_output"] == {}
+
+    # Next non-Stop hook invocation in the SAME session MUST still announce [912].
+    monkeypatch.setattr(spool, "sync_once", orig_sync)
+    rc2, out2 = hook.run_hook(
+        root,
+        {"harness": "claude-code", "event": "PreToolUse", "seat": "seat-a", "budget": 2.0},
+        stdlib_io.BytesIO(stdin_bytes),
+        fetcher=lambda *_a: [912],
+    )
+    assert rc2 == 0
+    assert out2["action"] == "deliver"
+    assert out2["announced_ids"] == [912]
+    assert "912" in out2["host_output"]["systemMessage"]
+
+
+def test_spool_fetch_paginates_directed_and_broadcast_streams_and_persists_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_bus_mcp import _managed_http as managed_http
+
+    root, _ = _make_profile_root(tmp_path)
+    seen_calls: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def request(self, frame: dict[str, object], *, deadline=None) -> dict[str, object]:
+            params = frame["params"]
+            assert isinstance(params, dict)
+            name = str(params["name"])
+            args = dict(params["arguments"])
+            seen_calls.append((name, args))
+            since_id = int(args["since_id"])
+            if name == "read_inbox_ids":
+                if since_id == 0:
+                    ids = list(range(1, 201))
+                elif since_id == 200:
+                    ids = [201, 202, 203]
+                else:
+                    ids = []
+                body = {
+                    "ok": True,
+                    "agent": args["agent"],
+                    "ids": ids,
+                    "ts": {str(i): 1.0 for i in ids},
+                    "next_since_id": ids[-1] if ids else since_id,
+                }
+            else:
+                # 200 non-waking historical broadcasts on page 1, urgent broadcast 249 on page 2.
+                if since_id == 0:
+                    body = {
+                        "ok": True,
+                        "agent": args["agent"],
+                        "ids": [],
+                        "ts": {},
+                        "next_since_id": 200,
+                        "scanned": 200,
+                        "head_id": 250,
+                    }
+                elif since_id == 200:
+                    body = {
+                        "ok": True,
+                        "agent": args["agent"],
+                        "ids": [249],
+                        "ts": {"249": 2.0},
+                        "next_since_id": 250,
+                        "scanned": 50,
+                        "head_id": 250,
+                    }
+                else:
+                    body = {
+                        "ok": True,
+                        "agent": args["agent"],
+                        "ids": [],
+                        "ts": {},
+                        "next_since_id": since_id,
+                        "scanned": 0,
+                        "head_id": 250,
+                    }
+            return {
+                "jsonrpc": "2.0",
+                "id": frame["id"],
+                "result": {"structuredContent": body},
+            }
+
+    monkeypatch.setattr(managed_http, "ManagedClient", _FakeClient)
+
+    # Directed stream paginates past 200 and persists cursor=203.
+    dir1 = spool.sync_once(root, "seat-a", stream="directed", session_id="sess-page")
+    assert len(dir1["pending_ids"]) == 203
+    assert dir1["pending_ids"][-3:] == [201, 202, 203]
+    assert dir1["cursor"] == 203
+    assert [c[1]["since_id"] for c in seen_calls if c[0] == "read_inbox_ids"] == [0, 200]
+
+    # Second directed sync starts from persisted cursor=203.
+    seen_calls.clear()
+    dir2 = spool.sync_once(root, "seat-a", stream="directed", session_id="sess-page")
+    assert dir2["cursor"] == 203
+    assert [c[1]["since_id"] for c in seen_calls if c[0] == "read_inbox_ids"] == [203]
+
+    # Broadcast stream skips 200 non-waking rows to deliver row 249 and persists cursor=250.
+    seen_calls.clear()
+    bc1 = spool.sync_once(root, "seat-a", stream="broadcast", session_id="sess-page")
+    assert bc1["pending_ids"] == [249]
+    assert bc1["cursor"] == 250
+    assert [c[1]["since_id"] for c in seen_calls if c[0] == "read_broadcast_wake_ids"] == [0, 200]
+
+    # Second broadcast sync resumes from cursor=250.
+    seen_calls.clear()
+    bc2 = spool.sync_once(root, "seat-a", stream="broadcast", session_id="sess-page")
+    assert bc2["cursor"] == 250
+    assert [c[1]["since_id"] for c in seen_calls if c[0] == "read_broadcast_wake_ids"] == [250]

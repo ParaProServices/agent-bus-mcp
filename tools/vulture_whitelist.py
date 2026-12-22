@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
     ("plugins/agent-bus/scripts/bus_hook.py", "method", "_NoRedirect.redirect_request", 60, "9275cf3cf64d115b47e60f4dfdf9916dcf6069055864af06e9dc544a1503ea7b"),
     ("plugins/agent-bus/scripts/bus_hook.py", "variable", "_NoRedirect.redirect_request.newurl", 100, "9275cf3cf64d115b47e60f4dfdf9916dcf6069055864af06e9dc544a1503ea7b"),
-    ("plugins/agent-bus/scripts/bus_hook.py", "attribute", "_opener._DeadlineConnection.connect._create_connection", 60, "aca369fc0fd8537496de5352d4975383a5b6f8ed91340d29eaf5b2b7410b09b0"),
+    ("plugins/agent-bus/scripts/bus_hook.py", "attribute", "_deadline_connection_class._DeadlineConnection.connect._create_connection", 60, "aca369fc0fd8537496de5352d4975383a5b6f8ed91340d29eaf5b2b7410b09b0"),
     ("plugins/agent-bus/scripts/bus_hook.py", "method", "_opener._DeadlineHandler.http_open", 60, "da9c4c8fa8713c9efc73d52ef3ded65dc36b4dd40d407528ba4061c8aef135d3"),
     ("src/agent_bus_mcp/auth_client.py", "variable", "RC_AUTH_CONFIG", 60, "976e6bf63027bef2432e35fa6931781cb359a0b5260ee86702ae0d5ad7d14826"),
     ("src/agent_bus_mcp/auth_client.py", "variable", "TOKEN_PREFIX", 60, "829e83331a195ca014cea656ebd83363424b8114e1285c35cc7e134d4fc40601"),
