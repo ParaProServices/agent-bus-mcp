@@ -1,5 +1,5 @@
 {
-  "description": "agent-bus-mcp: block a stop while directed mail is unread, and wake an idle session when new mail arrives",
+  "description": "agent-bus-mcp: block a stop while directed mail is unread and wake an idle session via FR-0 managed credentials behind listener proof (1-release token_env fallback)",
   "hooks": {
     "Stop": [
       {

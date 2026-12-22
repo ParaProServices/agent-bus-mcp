@@ -411,7 +411,14 @@ def _validate_case_row(
         reason = str(rec.get("skip_reason") or "")
         if not (
             reason.startswith(("profile=protected", "platform="))
-            or reason in {"stage=pre_ga_study", "stage=dedicated_timing", "stage=staging", "stage=draft_publication"}
+            or reason
+            in {
+                "stage=pre_ga_study",
+                "stage=dedicated_timing",
+                "stage=staging",
+                "stage=draft_publication",
+                "stage=claude_cli",
+            }
         ):
             errors.append(f"case {cid}: skipped on public profile without profile=protected reason")
     if rec["cleanup"] != "clean":

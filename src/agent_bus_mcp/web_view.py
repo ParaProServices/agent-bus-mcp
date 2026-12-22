@@ -645,5 +645,18 @@ def main(argv: list[str] | None = None) -> None:
         httpd.server_close()
 
 
+def run_console(
+    root: Path,
+    opts: dict[str, Any],
+    *,
+    stdout: Any = None,
+    stderr: Any = None,
+) -> int:
+    """Run the FR-10 managed read-only loopback console (launcher proof + cookie + SSE)."""
+    from . import _web_console
+
+    return _web_console.run_web_console(root, opts, stdout=stdout, stderr=stderr)
+
+
 if __name__ == "__main__":
     main()

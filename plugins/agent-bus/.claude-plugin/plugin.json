@@ -1,13 +1,18 @@
 {
   "name": "agent-bus",
-  "version": "0.1.0",
-  "description": "Stop guard and idle wake for an agent-bus-mcp seat. Reads ids and counts only, never message text.",
+  "version": "0.4.0",
+  "description": "Six skills for a local Agent Bus seat, with Stop and idle-wake hooks that read message IDs and counts.",
   "author": {
     "name": "David O'Rourke"
   },
   "repository": "https://github.com/ParaProServices/agent-bus-mcp",
+  "homepage": "https://github.com/ParaProServices/agent-bus-mcp",
   "license": "Apache-2.0",
-  "keywords": ["agent-bus", "mcp", "multi-agent", "hooks"],
+  "keywords": ["agent-bus", "mcp", "inbox", "hooks", "agent-skills"],
+  "icon": "./assets/icon.svg",
+  "network": {
+    "hosts": ["127.0.0.1", "[::1]", "localhost"]
+  },
   "userConfig": {
     "seat": {
       "type": "string",

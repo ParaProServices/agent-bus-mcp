@@ -1,205 +1,868 @@
-{"v":1,
- "modes":["source","installed","sdist"],
- "source_only":[{"group":"T01","reason":"Git ancestry and source quality checks require the original tree","counterpart":"source"}],
- "platform_counterparts":[
-   {"when":"Windows","requires":"Linux","reason":"POSIX permissions, FIFO and signal behavior"},
-   {"when":"Linux or Darwin","requires":"Windows","reason":"DACL and sharing semantics"},
-   {"when":"source","requires":"installed","reason":"installed entry point unavailable"},
-   {"when":"Darwin","requires":"Linux","reason":"process liveness requires procfs"}
- ],
- "cases":[
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_scrub_blobs"},
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_privacy_scopes"},
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_private_denylist_receipt", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_archives"},
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_checksum_set"},
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_quality_controls"},
-  {"group": "T01", "test_id": "tests/test_v030_hygiene.py::test_action_pins"},
-  {"group": "T02", "test_id": "tests/test_v030_contract.py::test_seal_before_candidate", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T02", "test_id": "tests/test_v030_contract.py::test_custody_pair", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T02", "test_id": "tests/test_v030_contract.py::test_both_orders", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T02", "test_id": "tests/test_v030_contract.py::test_live_rebinding", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T02", "test_id": "tests/test_v030_contract.py::test_delta_exact", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T02", "test_id": "tests/test_v030_contract.py::test_mutants", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T03", "test_id": "tests/test_v030_schema.py::test_new_idempotent"},
-  {"group": "T03", "test_id": "tests/test_v030_schema.py::test_old_online_backup"},
-  {"group": "T03", "test_id": "tests/test_v030_schema.py::test_migration_race"},
-  {"group": "T03", "test_id": "tests/test_v030_schema.py::test_header_and_wal"},
-  {"group": "T03", "test_id": "tests/test_v030_schema.py::test_schema_equality_v022", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T03", "test_id": "tests/test_v030_contract.py::test_actual_old_wheel", "profile": "protected", "stage_or_profile": "profile=protected"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_reserve_edges"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_required_audit_atomic"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_dark_reader_savepoint"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_bootstrap_and_upgrade_first_serve"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_checkpoint_before_rename"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_independent_checkpoint_and_12_rotation_expiry"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_corrupt_chain_halts"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_postcommit_sink_failure"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_postcommit_real_logger_crash_recovery"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_torn_final_line_and_interior_corrupt"},
-  {"group": "T04", "test_id": "tests/test_v030_audit.py::test_drop_saturation"},
-  {"group": "T04", "test_id": "tests/test_v030_restore.py::test_quiesced_export"},
-  {"group": "T04", "test_id": "tests/test_v030_restore.py::test_reconcile_authority"},
-  {"group": "T04", "test_id": "tests/test_v030_restore.py::test_epoch_last"},
-  {"group": "T04", "test_id": "tests/test_v030_restore.py::test_populated_restore_archive_and_interrupted_genesis"},
-  {"group": "T04", "test_id": "tests/test_v030_restore.py::test_resume_twice"},
-  {"group": "T05", "test_id": "tests/test_v030_bootstrap.py::test_plan_zero_effect"},
-  {"group": "T05", "test_id": "tests/test_v030_bootstrap.py::test_init_setup_same_path"},
-  {"group": "T05", "test_id": "tests/test_v030_bootstrap.py::test_lock_race"},
-  {"group": "T05", "test_id": "tests/test_v030_bootstrap.py::test_publish_last"},
-  {"group": "T05", "test_id": "tests/test_v030_bootstrap.py::test_genesis_certificate_and_first_serve"},
-  {"group": "T06", "test_id": "tests/test_v030_enrollment.py::test_owner_only"},
-  {"group": "T06", "test_id": "tests/test_v030_enrollment.py::test_roles_and_adopt"},
-  {"group": "T06", "test_id": "tests/test_v030_enrollment.py::test_registry_commit"},
-  {"group": "T06", "test_id": "tests/test_v030_enrollment.py::test_removal_restart"},
-  {"group": "T06", "test_id": "tests/test_v030_enrollment.py::test_outside_sentinel"},
-  {"group": "T06", "test_id": "tests/test_v030_enrollment.py::test_windows_acl_interop"},
-  {"group": "T07", "test_id": "tests/test_v030_host.py::test_closed_required"},
-  {"group": "T07", "test_id": "tests/test_v030_host.py::test_exclusive_path"},
-  {"group": "T07", "test_id": "tests/test_v030_host.py::test_canonical_resume"},
-  {"group": "T07", "test_id": "tests/test_v030_host.py::test_conflict_replan"},
-  {"group": "T07", "test_id": "tests/test_v030_host.py::test_remove_owned_only"},
-  {"group": "T07", "test_id": "tests/test_v030_host.py::test_float_fidelity"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_bind_is_exclusive_on_the_exact_literal", "acceptance": "native_bind"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_response_round_trip_and_strict_grammar", "acceptance": "proof_grammar"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_proof_head_caps_8192_bytes_and_64_lines", "acceptance": "proof_caps"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_ceiling_counts_silent_slow_and_active_proofs_together", "acceptance": "bounded_admission"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_seam_selftest_fails_closed_on_changed_hook", "acceptance": "seam_selftest_16_mutants"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_accept_burst_at_the_ceiling_stays_bounded", "acceptance": "selector_256_abort_eviction"},
-  {"group": "T08", "test_id": "tests/test_v030_wave_b_join.py::test_live_barrier"},
-  {"group": "T08", "test_id": "tests/test_v030_matrix.py::test_env_blanket_strip"},
-  {"group": "T08", "test_id": "tests/test_v030_listener.py::test_hit_and_every_miss_run_the_same_four_stages_and_two_hmacs", "acceptance": "equal_stages"},
-  {"group": "T08", "test_id": "tests/test_v030_matrix.py::test_timing_screen", "stage": "dedicated_timing", "stage_or_profile": "stage=dedicated_timing"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_nine_refusals"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_canonical_wrong_tag"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_original_socket"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_three_connections"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_identity_map"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_grant_before_dispatch"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_idle_keepalive_probe"},
-  {"group": "T09", "test_id": "tests/test_v030_client.py::test_first_failure_table"},
-  {"group": "T10", "test_id": "tests/test_v030_generation.py::test_coexist_and_force"},
-  {"group": "T10", "test_id": "tests/test_v030_generation.py::test_replacement_orders"},
-  {"group": "T10", "test_id": "tests/test_v030_generation.py::test_settle_budget"},
-  {"group": "T10", "test_id": "tests/test_v030_generation.py::test_rotation_journal"},
-  {"group": "T10", "test_id": "tests/test_v030_wave_b_join.py::test_restart_live"},
-  {"group": "T11", "test_id": "tests/test_v030_operations.py::test_parser_streams"},
-  {"group": "T11", "test_id": "tests/test_v030_operations.py::test_task_lifecycle"},
-  {"group": "T11", "test_id": "tests/test_v030_operations.py::test_secret_canary"},
-  {"group": "T11", "test_id": "tests/test_v030_operations.py::test_restricted_ids"},
-  {"group": "T11", "test_id": "tests/test_v030_operations.py::test_legacy_parity"},
-  {"group": "T11", "test_id": "tests/test_v030_operations.py::test_commit_lost"},
-  {"group": "T12", "test_id": "tests/test_v030_distribution.py::test_metadata_roundtrip"},
-  {"group": "T12", "test_id": "tests/test_v030_distribution.py::test_order_and_cache"},
-  {"group": "T12", "test_id": "tests/test_v030_distribution.py::test_script_collision"},
-  {"group": "T12", "test_id": "tests/test_v030_distribution.py::test_consumer_argv"},
-  {"group": "T12", "test_id": "tests/test_v030_distribution.py::test_invalid_manifest"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_anchor_and_check"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_revision_frame"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_stream_fragments"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_fifo_deadline"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_real_id_limits"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_cancel_late"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_pool_reload"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_multi_write_wait"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_postcommit_disconnect"},
-  {"group": "T13", "test_id": "tests/test_v030_proxy.py::test_idle_keepalive_and_worker_isolation"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_precedence_pairs"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_offline_no_io"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_cadence_edges"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_drift_and_birth"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_freshness_deltas"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_interrupted_reads"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_zero_disk_mutation"},
-  {"group": "T14", "test_id": "tests/test_v030_doctor.py::test_checkpoint_alert_and_unclean_stop"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_eleven_cells"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_installed_origins"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_digest_required"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_available_prefix"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_artifact_smoke"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_fork_and_protected_gate_controls"},
-  {"group": "T15", "test_id": "tests/test_v030_matrix.py::test_host_study", "stage": "pre_ga_study", "stage_or_profile": "stage=pre_ga_study"},
-  {"group": "T16", "test_id": "tests/test_v030_release.py::test_real_event_privacy", "stage": "staging", "stage_or_profile": "stage=staging"},
-  {"group": "T16", "test_id": "tests/test_v030_release.py::test_signed_subjects", "stage": "staging", "stage_or_profile": "stage=staging"},
-  {"group": "T16", "test_id": "tests/test_v030_release.py::test_staged_oidc", "stage": "staging", "stage_or_profile": "stage=staging"},
-  {"group": "T16", "test_id": "tests/test_v030_release.py::test_reconciliation_grid", "stage": "staging", "stage_or_profile": "stage=staging"},
-  {"group": "T17", "test_id": "tests/test_v030_release.py::test_draft_identity", "stage": "draft_publication", "stage_or_profile": "stage=draft_publication"},
-  {"group": "T17", "test_id": "tests/test_v030_release.py::test_project_readback", "stage": "draft_publication", "stage_or_profile": "stage=draft_publication"},
-  {"group": "T17", "test_id": "tests/test_v030_release.py::test_registry_readback", "stage": "draft_publication", "stage_or_profile": "stage=draft_publication"},
-  {"group": "T17", "test_id": "tests/test_v030_release.py::test_installed_consumer", "stage": "draft_publication", "stage_or_profile": "stage=draft_publication"},
-  {"group": "T17", "test_id": "tests/test_v030_release.py::test_promotion_lock", "stage": "draft_publication", "stage_or_profile": "stage=draft_publication"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_ack_framing_and_identity"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_unarmed_ack_table"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_watchdog_rolling_and_stale"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_watchdog_does_not_extend_expired_phase"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_watchdog_failsafe_with_blocked_containment"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_owner_resolution"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_bounded_raw_write_under_backpressure"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_windows_pending_ack_calls_cancel"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_windows_spawn_fails_closed"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_linux_retains_zombie_for_killpg_and_scan"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_linux_pre_ack_nobirth_uses_only_pid"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_linux_parent_death_signal"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_auto_owner_rechecks_chain"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_darwin_libproc_abi_and_lstart"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_linux_sole_reaper_retained_zombie_killpg"},
-  {"group": "T18", "test_id": "tests/test_v031_tether.py::test_watchdog_process_expiry_under_blocked_target"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_coordinator_identity_lock_errors_and_multiseat_barrier"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_lock_retry_and_io_failure"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_readonly_hot_journal_and_foreign_sidecar"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_clear_result_checks_nonce_and_budget"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_emit_replay_preserves_occurrences_and_rejects_complete_damage"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_noclubber_repairs_both_crash_windows"},
-  {"group": "T19", "test_id": "tests/test_v031_coordinator.py::test_windows_share_seven_and_sharing_retry"},
-  {"group": "T20", "test_id": "tests/test_v031_restore.py::test_backup_non_destructive_byte_identical"},
-  {"group": "T20", "test_id": "tests/test_v031_restore.py::test_restore_crash_resumable_disposition_and_service_lock"},
-  {"group": "T20", "test_id": "tests/test_v031_restore.py::test_export_only_custody_and_complete_invalid_row"},
-  {"group": "T20", "test_id": "tests/test_v031_restore.py::test_restore_service_handoff_and_runtime_lock"},
-  {"group": "T20", "test_id": "tests/test_v031_restore.py::test_continuity_and_startup_marker"},
-  {"group": "T20", "test_id": "tests/test_v031_restore.py::test_backup_drift_uses_committed_log_witness_and_disposition"},
-  {"group": "T21", "test_id": "tests/test_v031_watch.py::test_watch_cli_once_stale_takeover_and_standby"},
-  {"group": "T21", "test_id": "tests/test_v031_watch.py::test_monitor_separates_graceful_and_abort"},
-  {"group": "T21", "test_id": "tests/test_v031_watch.py::test_once_stdout_or_timeout_is_terminal"},
-  {"group": "T21", "test_id": "tests/test_v031_watch.py::test_daemon_graceful_exit_clears_active_lease"},
-  {"group": "T21", "test_id": "tests/test_v031_watch.py::test_once_watchdog_reserves_unwind_and_output"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_identity_rotation_two_phase_and_whole_effect_waiter"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_g1_g2_ack_status_and_legacy_controls"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_opt_in_dark_reader_advisory_is_idempotent"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_corrupt_committed_extent_and_cursor_mismatch"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_abort_after_ack_before_commit"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_rotation_sharing_waits_are_outside_sqlite_fence"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_maximal_line_and_output_packing"},
-  {"group": "T22", "test_id": "tests/test_v031_delivery.py::test_rotation_backpressure_and_snapshot_mismatch"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_prd_1575_transport_abort_and_negative_controls"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_explicit_refusals_are_permanent"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_selected_key_churn_only"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_connect_cancellation_has_owner_priority"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_sigterm_interrupts_proof_recv_in_cli"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_listener_proof_rejects_previously_accepted_response"},
-  {"group": "T23", "test_id": "tests/test_v031_transport.py::test_legacy_reads_during_unrelated_registry_churn"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_supervise_lifecycle_stop_latch_and_conflict"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_service_readiness_rollback_restore_handoff_and_xml"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_win_uv_tool_junction_install_and_rebind"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_stop_companion_only_and_no_maintenance_probe"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_supervised_listener_signed_readiness_and_certified_stop"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_service_cli_early_refusal_envelope"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_record_projection_excludes_installer_rows"},
-  {"group": "T24", "test_id": "tests/test_v031_service.py::test_service_uv_launcher_copy_requires_receipt_and_record_bytes"},
-  {"group": "T25", "test_id": "tests/test_v031_doctor.py::test_doctor_candidate_cadence_and_service_matrix"},
-  {"group": "T25", "test_id": "tests/test_v031_doctor.py::test_watcher_snapshot_correlates_committed_extent_and_optional_mirror"},
-  {"group": "T25", "test_id": "tests/test_v031_doctor.py::test_enclosing_revision_retries_after_log_scan"},
-  {"group": "T25", "test_id": "tests/test_v031_doctor.py::test_forward_cadence_uses_four_distinct_cycle_boundaries"},
-  {"group": "T25", "test_id": "tests/test_v031_doctor.py::test_service_matrix_runs_when_live_proof_raises"},
-  {"group": "T26", "test_id": "tests/test_v031_contract.py::test_cumulative_contract"},
-  {"group": "T26", "test_id": "tests/test_v031_contract.py::test_direct_legacy_upgrade_and_snapshot_rollback"},
-  {"group": "T26", "test_id": "tests/test_v031_contract.py::test_prefix_upgrade_and_downgrade_path_a"},
-  {"group": "T26", "test_id": "tests/test_v031_contract.py::test_downgrade_path_b_same_root"},
-  {"group": "T26", "test_id": "tests/test_v031_contract.py::test_auth_audit_growth_per_thousand_polls"},
-  {"group": "T27", "test_id": "tests/test_v031_release.py::test_codeql_evidence_attests_both_subjects"},
-  {"group": "T27", "test_id": "tests/test_v031_release.py::test_codeql_rejects_unqualified_results"},
-  {"group": "T27", "test_id": "tests/test_v031_release.py::test_codeql_rejects_empty_runs_and_rules"},
-  {"group": "T27", "test_id": "tests/test_v031_release.py::test_r09_wheel_vs_installed_record_projection_matches_exactly"},
-  {"group": "T27", "test_id": "tests/test_v031_release.py::test_consumer_requires_execution_origin"}
- ]}
+{
+  "v": 1,
+  "modes": [
+    "source",
+    "installed",
+    "sdist"
+  ],
+  "source_only": [
+    {
+      "group": "T01",
+      "reason": "Git ancestry and source quality checks require the original tree",
+      "counterpart": "source"
+    }
+  ],
+  "platform_counterparts": [
+    {
+      "when": "Windows",
+      "requires": "Linux",
+      "reason": "POSIX permissions, FIFO and signal behavior"
+    },
+    {
+      "when": "Linux or Darwin",
+      "requires": "Windows",
+      "reason": "DACL and sharing semantics"
+    },
+    {
+      "when": "source",
+      "requires": "installed",
+      "reason": "installed entry point unavailable"
+    },
+    {
+      "when": "Darwin",
+      "requires": "Linux",
+      "reason": "process liveness requires procfs"
+    }
+  ],
+  "cases": [
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_scrub_blobs"
+    },
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_privacy_scopes"
+    },
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_private_denylist_receipt",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_archives"
+    },
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_checksum_set"
+    },
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_quality_controls"
+    },
+    {
+      "group": "T01",
+      "test_id": "tests/test_v030_hygiene.py::test_action_pins"
+    },
+    {
+      "group": "T02",
+      "test_id": "tests/test_v030_contract.py::test_seal_before_candidate",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T02",
+      "test_id": "tests/test_v030_contract.py::test_custody_pair",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T02",
+      "test_id": "tests/test_v030_contract.py::test_both_orders",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T02",
+      "test_id": "tests/test_v030_contract.py::test_live_rebinding",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T02",
+      "test_id": "tests/test_v030_contract.py::test_delta_exact",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T02",
+      "test_id": "tests/test_v030_contract.py::test_mutants",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T03",
+      "test_id": "tests/test_v030_schema.py::test_new_idempotent"
+    },
+    {
+      "group": "T03",
+      "test_id": "tests/test_v030_schema.py::test_old_online_backup"
+    },
+    {
+      "group": "T03",
+      "test_id": "tests/test_v030_schema.py::test_migration_race"
+    },
+    {
+      "group": "T03",
+      "test_id": "tests/test_v030_schema.py::test_header_and_wal"
+    },
+    {
+      "group": "T03",
+      "test_id": "tests/test_v030_schema.py::test_schema_equality_v022",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T03",
+      "test_id": "tests/test_v030_contract.py::test_actual_old_wheel",
+      "profile": "protected",
+      "stage_or_profile": "profile=protected"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_reserve_edges"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_required_audit_atomic"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_dark_reader_savepoint"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_bootstrap_and_upgrade_first_serve"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_checkpoint_before_rename"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_independent_checkpoint_and_12_rotation_expiry"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_corrupt_chain_halts"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_postcommit_sink_failure"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_postcommit_real_logger_crash_recovery"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_torn_final_line_and_interior_corrupt"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_audit.py::test_drop_saturation"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_restore.py::test_quiesced_export"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_restore.py::test_reconcile_authority"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_restore.py::test_epoch_last"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_restore.py::test_populated_restore_archive_and_interrupted_genesis"
+    },
+    {
+      "group": "T04",
+      "test_id": "tests/test_v030_restore.py::test_resume_twice"
+    },
+    {
+      "group": "T05",
+      "test_id": "tests/test_v030_bootstrap.py::test_plan_zero_effect"
+    },
+    {
+      "group": "T05",
+      "test_id": "tests/test_v030_bootstrap.py::test_init_setup_same_path"
+    },
+    {
+      "group": "T05",
+      "test_id": "tests/test_v030_bootstrap.py::test_lock_race"
+    },
+    {
+      "group": "T05",
+      "test_id": "tests/test_v030_bootstrap.py::test_publish_last"
+    },
+    {
+      "group": "T05",
+      "test_id": "tests/test_v030_bootstrap.py::test_genesis_certificate_and_first_serve"
+    },
+    {
+      "group": "T06",
+      "test_id": "tests/test_v030_enrollment.py::test_owner_only"
+    },
+    {
+      "group": "T06",
+      "test_id": "tests/test_v030_enrollment.py::test_roles_and_adopt"
+    },
+    {
+      "group": "T06",
+      "test_id": "tests/test_v030_enrollment.py::test_registry_commit"
+    },
+    {
+      "group": "T06",
+      "test_id": "tests/test_v030_enrollment.py::test_removal_restart"
+    },
+    {
+      "group": "T06",
+      "test_id": "tests/test_v030_enrollment.py::test_outside_sentinel"
+    },
+    {
+      "group": "T06",
+      "test_id": "tests/test_v030_enrollment.py::test_windows_acl_interop"
+    },
+    {
+      "group": "T07",
+      "test_id": "tests/test_v030_host.py::test_closed_required"
+    },
+    {
+      "group": "T07",
+      "test_id": "tests/test_v030_host.py::test_exclusive_path"
+    },
+    {
+      "group": "T07",
+      "test_id": "tests/test_v030_host.py::test_canonical_resume"
+    },
+    {
+      "group": "T07",
+      "test_id": "tests/test_v030_host.py::test_conflict_replan"
+    },
+    {
+      "group": "T07",
+      "test_id": "tests/test_v030_host.py::test_remove_owned_only"
+    },
+    {
+      "group": "T07",
+      "test_id": "tests/test_v030_host.py::test_float_fidelity"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_bind_is_exclusive_on_the_exact_literal",
+      "acceptance": "native_bind"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_response_round_trip_and_strict_grammar",
+      "acceptance": "proof_grammar"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_proof_head_caps_8192_bytes_and_64_lines",
+      "acceptance": "proof_caps"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_ceiling_counts_silent_slow_and_active_proofs_together",
+      "acceptance": "bounded_admission"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_seam_selftest_fails_closed_on_changed_hook",
+      "acceptance": "seam_selftest_16_mutants"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_accept_burst_at_the_ceiling_stays_bounded",
+      "acceptance": "selector_256_abort_eviction"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_wave_b_join.py::test_live_barrier"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_matrix.py::test_env_blanket_strip"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_listener.py::test_hit_and_every_miss_run_the_same_four_stages_and_two_hmacs",
+      "acceptance": "equal_stages"
+    },
+    {
+      "group": "T08",
+      "test_id": "tests/test_v030_matrix.py::test_timing_screen",
+      "stage": "dedicated_timing",
+      "stage_or_profile": "stage=dedicated_timing"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_nine_refusals"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_canonical_wrong_tag"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_original_socket"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_three_connections"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_identity_map"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_grant_before_dispatch"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_idle_keepalive_probe"
+    },
+    {
+      "group": "T09",
+      "test_id": "tests/test_v030_client.py::test_first_failure_table"
+    },
+    {
+      "group": "T10",
+      "test_id": "tests/test_v030_generation.py::test_coexist_and_force"
+    },
+    {
+      "group": "T10",
+      "test_id": "tests/test_v030_generation.py::test_replacement_orders"
+    },
+    {
+      "group": "T10",
+      "test_id": "tests/test_v030_generation.py::test_settle_budget"
+    },
+    {
+      "group": "T10",
+      "test_id": "tests/test_v030_generation.py::test_rotation_journal"
+    },
+    {
+      "group": "T10",
+      "test_id": "tests/test_v030_wave_b_join.py::test_restart_live"
+    },
+    {
+      "group": "T11",
+      "test_id": "tests/test_v030_operations.py::test_parser_streams"
+    },
+    {
+      "group": "T11",
+      "test_id": "tests/test_v030_operations.py::test_task_lifecycle"
+    },
+    {
+      "group": "T11",
+      "test_id": "tests/test_v030_operations.py::test_secret_canary"
+    },
+    {
+      "group": "T11",
+      "test_id": "tests/test_v030_operations.py::test_restricted_ids"
+    },
+    {
+      "group": "T11",
+      "test_id": "tests/test_v030_operations.py::test_legacy_parity"
+    },
+    {
+      "group": "T11",
+      "test_id": "tests/test_v030_operations.py::test_commit_lost"
+    },
+    {
+      "group": "T12",
+      "test_id": "tests/test_v030_distribution.py::test_metadata_roundtrip"
+    },
+    {
+      "group": "T12",
+      "test_id": "tests/test_v030_distribution.py::test_order_and_cache"
+    },
+    {
+      "group": "T12",
+      "test_id": "tests/test_v030_distribution.py::test_script_collision"
+    },
+    {
+      "group": "T12",
+      "test_id": "tests/test_v030_distribution.py::test_consumer_argv"
+    },
+    {
+      "group": "T12",
+      "test_id": "tests/test_v030_distribution.py::test_invalid_manifest"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_anchor_and_check"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_revision_frame"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_stream_fragments"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_fifo_deadline"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_real_id_limits"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_cancel_late"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_pool_reload"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_multi_write_wait"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_postcommit_disconnect"
+    },
+    {
+      "group": "T13",
+      "test_id": "tests/test_v030_proxy.py::test_idle_keepalive_and_worker_isolation"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_precedence_pairs"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_offline_no_io"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_cadence_edges"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_drift_and_birth"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_freshness_deltas"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_interrupted_reads"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_zero_disk_mutation"
+    },
+    {
+      "group": "T14",
+      "test_id": "tests/test_v030_doctor.py::test_checkpoint_alert_and_unclean_stop"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_eleven_cells"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_installed_origins"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_digest_required"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_available_prefix"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_artifact_smoke"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_fork_and_protected_gate_controls"
+    },
+    {
+      "group": "T15",
+      "test_id": "tests/test_v030_matrix.py::test_host_study",
+      "stage": "pre_ga_study",
+      "stage_or_profile": "stage=pre_ga_study"
+    },
+    {
+      "group": "T16",
+      "test_id": "tests/test_v030_release.py::test_real_event_privacy",
+      "stage": "staging",
+      "stage_or_profile": "stage=staging"
+    },
+    {
+      "group": "T16",
+      "test_id": "tests/test_v030_release.py::test_signed_subjects",
+      "stage": "staging",
+      "stage_or_profile": "stage=staging"
+    },
+    {
+      "group": "T16",
+      "test_id": "tests/test_v030_release.py::test_staged_oidc",
+      "stage": "staging",
+      "stage_or_profile": "stage=staging"
+    },
+    {
+      "group": "T16",
+      "test_id": "tests/test_v030_release.py::test_reconciliation_grid",
+      "stage": "staging",
+      "stage_or_profile": "stage=staging"
+    },
+    {
+      "group": "T17",
+      "test_id": "tests/test_v030_release.py::test_draft_identity",
+      "stage": "draft_publication",
+      "stage_or_profile": "stage=draft_publication"
+    },
+    {
+      "group": "T17",
+      "test_id": "tests/test_v030_release.py::test_project_readback",
+      "stage": "draft_publication",
+      "stage_or_profile": "stage=draft_publication"
+    },
+    {
+      "group": "T17",
+      "test_id": "tests/test_v030_release.py::test_registry_readback",
+      "stage": "draft_publication",
+      "stage_or_profile": "stage=draft_publication"
+    },
+    {
+      "group": "T17",
+      "test_id": "tests/test_v030_release.py::test_installed_consumer",
+      "stage": "draft_publication",
+      "stage_or_profile": "stage=draft_publication"
+    },
+    {
+      "group": "T17",
+      "test_id": "tests/test_v030_release.py::test_promotion_lock",
+      "stage": "draft_publication",
+      "stage_or_profile": "stage=draft_publication"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_ack_framing_and_identity"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_unarmed_ack_table"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_watchdog_rolling_and_stale"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_watchdog_does_not_extend_expired_phase"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_watchdog_failsafe_with_blocked_containment"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_owner_resolution"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_bounded_raw_write_under_backpressure"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_windows_pending_ack_calls_cancel"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_windows_spawn_fails_closed"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_linux_retains_zombie_for_killpg_and_scan"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_linux_pre_ack_nobirth_uses_only_pid"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_linux_parent_death_signal"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_auto_owner_rechecks_chain"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_darwin_libproc_abi_and_lstart"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_linux_sole_reaper_retained_zombie_killpg"
+    },
+    {
+      "group": "T18",
+      "test_id": "tests/test_v031_tether.py::test_watchdog_process_expiry_under_blocked_target"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_coordinator_identity_lock_errors_and_multiseat_barrier"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_lock_retry_and_io_failure"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_readonly_hot_journal_and_foreign_sidecar"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_clear_result_checks_nonce_and_budget"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_emit_replay_preserves_occurrences_and_rejects_complete_damage"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_noclubber_repairs_both_crash_windows"
+    },
+    {
+      "group": "T19",
+      "test_id": "tests/test_v031_coordinator.py::test_windows_share_seven_and_sharing_retry"
+    },
+    {
+      "group": "T20",
+      "test_id": "tests/test_v031_restore.py::test_backup_non_destructive_byte_identical"
+    },
+    {
+      "group": "T20",
+      "test_id": "tests/test_v031_restore.py::test_restore_crash_resumable_disposition_and_service_lock"
+    },
+    {
+      "group": "T20",
+      "test_id": "tests/test_v031_restore.py::test_export_only_custody_and_complete_invalid_row"
+    },
+    {
+      "group": "T20",
+      "test_id": "tests/test_v031_restore.py::test_restore_service_handoff_and_runtime_lock"
+    },
+    {
+      "group": "T20",
+      "test_id": "tests/test_v031_restore.py::test_continuity_and_startup_marker"
+    },
+    {
+      "group": "T20",
+      "test_id": "tests/test_v031_restore.py::test_backup_drift_uses_committed_log_witness_and_disposition"
+    },
+    {
+      "group": "T21",
+      "test_id": "tests/test_v031_watch.py::test_watch_cli_once_stale_takeover_and_standby"
+    },
+    {
+      "group": "T21",
+      "test_id": "tests/test_v031_watch.py::test_monitor_separates_graceful_and_abort"
+    },
+    {
+      "group": "T21",
+      "test_id": "tests/test_v031_watch.py::test_once_stdout_or_timeout_is_terminal"
+    },
+    {
+      "group": "T21",
+      "test_id": "tests/test_v031_watch.py::test_daemon_graceful_exit_clears_active_lease"
+    },
+    {
+      "group": "T21",
+      "test_id": "tests/test_v031_watch.py::test_once_watchdog_reserves_unwind_and_output"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_identity_rotation_two_phase_and_whole_effect_waiter"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_g1_g2_ack_status_and_legacy_controls"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_opt_in_dark_reader_advisory_is_idempotent"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_corrupt_committed_extent_and_cursor_mismatch"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_abort_after_ack_before_commit"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_rotation_sharing_waits_are_outside_sqlite_fence"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_maximal_line_and_output_packing"
+    },
+    {
+      "group": "T22",
+      "test_id": "tests/test_v031_delivery.py::test_rotation_backpressure_and_snapshot_mismatch"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_prd_1575_transport_abort_and_negative_controls"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_explicit_refusals_are_permanent"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_selected_key_churn_only"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_connect_cancellation_has_owner_priority"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_sigterm_interrupts_proof_recv_in_cli"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_listener_proof_rejects_previously_accepted_response"
+    },
+    {
+      "group": "T23",
+      "test_id": "tests/test_v031_transport.py::test_legacy_reads_during_unrelated_registry_churn"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_supervise_lifecycle_stop_latch_and_conflict"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_service_readiness_rollback_restore_handoff_and_xml"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_win_uv_tool_junction_install_and_rebind"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_stop_companion_only_and_no_maintenance_probe"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_supervised_listener_signed_readiness_and_certified_stop"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_service_cli_early_refusal_envelope"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_record_projection_excludes_installer_rows"
+    },
+    {
+      "group": "T24",
+      "test_id": "tests/test_v031_service.py::test_service_uv_launcher_copy_requires_receipt_and_record_bytes"
+    },
+    {
+      "group": "T25",
+      "test_id": "tests/test_v031_doctor.py::test_doctor_candidate_cadence_and_service_matrix"
+    },
+    {
+      "group": "T25",
+      "test_id": "tests/test_v031_doctor.py::test_watcher_snapshot_correlates_committed_extent_and_optional_mirror"
+    },
+    {
+      "group": "T25",
+      "test_id": "tests/test_v031_doctor.py::test_enclosing_revision_retries_after_log_scan"
+    },
+    {
+      "group": "T25",
+      "test_id": "tests/test_v031_doctor.py::test_forward_cadence_uses_four_distinct_cycle_boundaries"
+    },
+    {
+      "group": "T25",
+      "test_id": "tests/test_v031_doctor.py::test_service_matrix_runs_when_live_proof_raises"
+    },
+    {
+      "group": "T26",
+      "test_id": "tests/test_v031_contract.py::test_cumulative_contract"
+    },
+    {
+      "group": "T26",
+      "test_id": "tests/test_v031_contract.py::test_direct_legacy_upgrade_and_snapshot_rollback"
+    },
+    {
+      "group": "T26",
+      "test_id": "tests/test_v031_contract.py::test_prefix_upgrade_and_downgrade_path_a"
+    },
+    {
+      "group": "T26",
+      "test_id": "tests/test_v031_contract.py::test_downgrade_path_b_same_root"
+    },
+    {
+      "group": "T26",
+      "test_id": "tests/test_v031_contract.py::test_auth_audit_growth_per_thousand_polls"
+    },
+    {
+      "group": "T27",
+      "test_id": "tests/test_v031_release.py::test_codeql_evidence_attests_both_subjects"
+    },
+    {
+      "group": "T27",
+      "test_id": "tests/test_v031_release.py::test_codeql_rejects_unqualified_results"
+    },
+    {
+      "group": "T27",
+      "test_id": "tests/test_v031_release.py::test_codeql_rejects_empty_runs_and_rules"
+    },
+    {
+      "group": "T27",
+      "test_id": "tests/test_v031_release.py::test_r09_wheel_vs_installed_record_projection_matches_exactly"
+    },
+    {
+      "group": "T27",
+      "test_id": "tests/test_v031_release.py::test_consumer_requires_execution_origin"
+    },
+    {
+      "group": "T28",
+      "test_id": "tests/test_v040_plugin_and_skills.py::test_live_claude_validation",
+      "stage": "claude_cli",
+      "stage_or_profile": "stage=claude_cli"
+    }
+  ]
+}
