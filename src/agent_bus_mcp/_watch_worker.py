@@ -376,7 +376,7 @@ def _arm(db, root, sdir, epoch, opts, owner, deadline, abort, nonce, client, met
                 creds.kid,
                 creds.machine,
                 opts.get("interval", 5),
-                sys.executable,
+                meta.get("executable") or sys.executable,
                 meta.get("version"),
                 meta.get("installed_sha256"),
                 now,
@@ -553,6 +553,7 @@ def main():
     parser.add_argument("--nonce", required=True)
     parser.add_argument("--interval", type=int, required=True)
     parser.add_argument("--max-log-bytes", type=int, required=True)
+    parser.add_argument("--executable", default="")
     parser.add_argument("--version", required=True)
     parser.add_argument("--installed-sha256", required=True)
     parser.add_argument("--no-broadcast", action="store_true")

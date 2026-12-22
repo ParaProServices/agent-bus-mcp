@@ -310,3 +310,52 @@ def test_backup_drift_uses_committed_log_witness_and_disposition(spec):
     assert restore.restore(
         root, first, last, authority, apply=True, disposition=_disposition(root, unresolved)
     )["changed"]
+
+
+def test_restore_resume_handoff_checks_destination_profile(spec, monkeypatch):
+    initialized(spec)
+    root = spec.root
+    first, last, authority = _export_pair(spec)
+    dest_profile = io.read(root / "profile.json")
+    old_epoch = dest_profile["bus_epoch"]
+
+    # Case 1: resume before publish() when export profile differs from live destination profile.
+    pre_entry = {
+        "old_sha256": io.digest(root / "profile.json"),
+        "new_sha256": "0" * 64,
+        "dest_old_epoch": old_epoch,
+    }
+    export_profile = dict(dest_profile, bus_epoch="f" * 32)
+    chosen = restore._handoff_profile(root, export_profile, None, pre_entry)
+    assert chosen["bus_epoch"] == old_epoch and chosen == dest_profile
+
+    # Case 2: crash after publish() writes new profile.json and before ticket removal.
+    real_remove = io.remove
+    ticket = root / "journal/maintenance.json"
+
+    def crash_before_ticket_remove(path):
+        if path == ticket:
+            raise InterruptedError("crash before removing maintenance ticket")
+        return real_remove(path)
+
+    with monkeypatch.context() as hook:
+        hook.setattr(io, "remove", crash_before_ticket_remove)
+        with pytest.raises(InterruptedError):
+            restore.restore(root, first, last, authority, apply=True)
+
+    assert ticket.exists()
+    live_new_profile = io.read(root / "profile.json")
+    assert live_new_profile["bus_epoch"] != old_epoch
+
+    seen = []
+
+    def capture_handoff(candidate, prof, *, archived_marker=None):
+        seen.append(prof["bus_epoch"])
+        return []
+
+    from agent_bus_mcp import _service
+
+    with monkeypatch.context() as hook:
+        hook.setattr(_service, "check_restore_quiescence", capture_handoff)
+        assert restore.restore(root, first, last, authority, apply=True)["changed"]
+    assert seen == [live_new_profile["bus_epoch"]]

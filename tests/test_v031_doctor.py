@@ -176,3 +176,89 @@ def test_doctor_reports_invalid_service_and_watcher_errors_with_storage_checks(s
     assert checks["service"]["evidence"] == "service_receipt_invalid"
     assert checks["lock"]["status"] == "unknown"
     assert report["sqlite"] and checks["storage"]["status"] != "unknown"
+
+
+def test_watcher_snapshot_recognizes_broadcast_only_committed_evidence(spec, monkeypatch):
+    from agent_bus_mcp import _wake_log as log
+
+    setup_state(spec, monkeypatch)
+    root = spec.root
+    profile = io.read(root / "profile.json")
+    key = profile["seats"][0]["key_id"]
+    epoch, sdir, writer = make_writer(spec)
+    with closing(writer.db) as db:
+        db.execute(
+            "UPDATE writer_lease SET lease_state='active', worker_pid=?,worker_birth='123',"
+            "interval_s=1,role='seat',key_id=?,authorized_machine='test-machine'",
+            (os.getpid() + 100, key),
+        )
+        coord.bump_state_rev(db)
+        bline = log.encode_line(
+            log.record(epoch, SEAT, "broadcast", "test-machine", [77], {"77": 1.0}, None)
+        )
+        assert writer.append(bline, "broadcast", 77, 77)
+    monkeypatch.setattr(service, "_process", lambda *_: "live")
+    report = doctor.run(root, SEAT, offline=True, identity=lambda: {})
+    checks = {row["id"]: row for row in report["checks"]}
+    assert checks["watcher_observed"]["status"] == "pass"
+    assert checks["watcher_observed"]["evidence"] == "watcher_observed"
+
+
+def test_watch_drift_matches_armed_launcher_identity(spec, tmp_path, monkeypatch):
+    import sys
+    import time
+
+    from agent_bus_mcp import _tether as tether
+    from agent_bus_mcp import _wake_log as log
+    from agent_bus_mcp import _watch as watch
+    from agent_bus_mcp import _watch_worker as worker
+    from agent_bus_mcp._managed_http import _AbortController
+    from agent_bus_mcp._wire import PerfDeadline
+
+    setup_state(spec, monkeypatch)
+    root = spec.root
+    profile = io.read(root / "profile.json")
+    key = profile["seats"][0]["key_id"]
+    epoch = profile["bus_epoch"]
+    sdir = io.private(coord.seat_dir(root, epoch, SEAT))
+    db_path = sdir / "coordinator.sqlite3"
+    launcher = tmp_path / "agent-bus-server"
+    launcher.write_bytes(b"fake-launcher-binary-v031")
+    launcher_sha = service._file_sha(launcher)
+    meta = {
+        "executable": str(launcher),
+        "version": doctor.__version__,
+        "installed_sha256": launcher_sha,
+    }
+    sup = watch._Supervisor(root, {"seat": SEAT}, meta, None)
+    sup.epoch = epoch
+    sup.owner = SimpleNamespace(pid=1, birth=2)
+    argv = sup._arguments(10.0, False)
+    assert "--executable" in argv and argv[argv.index("--executable") + 1] == str(launcher)
+
+    registry = io.read(root / "auth/auth_keys.json")
+    record = next(row for row in registry["keys"] if row["key_id"] == key)
+    client = SimpleNamespace(
+        credentials=SimpleNamespace(epoch=epoch, kid=key, machine=record["machine"])
+    )
+    owner = (os.getpid(), tether.process_birth(os.getpid()))
+    with closing(coord.open_coordinator_rw(db_path, busy_timeout_ms=200)) as db:
+        worker._arm(
+            db,
+            root,
+            sdir,
+            epoch,
+            {"seat": SEAT, "role": "seat", "interval": 1},
+            owner,
+            PerfDeadline(time.perf_counter() + 5),
+            _AbortController(),
+            "nonce-1",
+            client,
+            meta,
+        )
+        lease = log.lease_row(db)
+    assert lease["executable"] == str(launcher)
+    assert lease["executable"] != sys.executable
+    assert doctor._watch_drift(root, lease, meta) == ("pass", "inventory_match")
+    launcher.write_bytes(b"mutated-launcher-binary")
+    assert doctor._watch_drift(root, lease, meta) == ("fail", "install_drift")
