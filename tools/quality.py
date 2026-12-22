@@ -403,7 +403,7 @@ def run_quality_gate(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run v0.3.0 Ruff C901 + two-pass Vulture quality gate."
+        description="Run v0.3.1 Ruff C901 + two-pass Vulture quality gate."
     )
     parser.add_argument("--root", default=".", help="Repository root directory.")
     parser.add_argument("--whitelist", default=None, help="Path to vulture_whitelist.py.")

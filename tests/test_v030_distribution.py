@@ -42,12 +42,12 @@ _CANONICAL_MANIFEST: dict[str, Any] = {
     "name": "io.github.ParaProServices/agent-bus-server",
     "description": "Authenticated local multi-agent message bus MCP server over stdio and loopback HTTP.",
     "repository": {"url": "https://github.com/ParaProServices/agent-bus-mcp", "source": "github"},
-    "version": "0.3.0",
+    "version": "0.3.1",
     "packages": [
         {
             "registryType": "pypi",
             "identifier": "agent-bus-server",
-            "version": "0.3.0",
+            "version": "0.3.1",
             "runtimeHint": "uvx",
             "transport": {"type": "stdio"},
             "environmentVariables": [
@@ -115,7 +115,7 @@ def _find_candidate_wheel(tmp_path: Path) -> Path | None:
             return p
     dist_dir = REPO / "dist"
     if dist_dir.is_dir():
-        found = sorted(dist_dir.glob("agent_bus_server-*.whl"))
+        found = sorted(dist_dir.glob("agent_bus_server-0.3.1-*.whl"))
         if found:
             return found[-1]
     if not _HAS_SOURCE_TREE or importlib.util.find_spec("build") is None:
@@ -139,7 +139,7 @@ def _verify_installed_dist() -> dict[str, Any] | None:
         dist = importlib_metadata.distribution("agent-bus-server")
     except importlib_metadata.PackageNotFoundError:
         return None
-    assert dist.version == "0.3.0"
+    assert dist.version == "0.3.1"
     scripts = {ep.name: ep.value for ep in dist.entry_points if ep.group == "console_scripts"}
     assert scripts == _EXPECTED_SCRIPTS
     if dist.read_text("RECORD") is not None:
@@ -195,9 +195,9 @@ def _check_isolated_wheel_install(wheel: Path, tmp_path: Path) -> None:
         assert res.returncode == 0, f"isolated install failed (warm={warm}): {res.stdout}\n{res.stderr}"
     assert launcher.is_file()
     ver = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, env=pip_env, check=False)
-    assert ver.returncode == 0 and ver.stdout.strip() == "0.3.0" and ver.stderr == ""
+    assert ver.returncode == 0 and ver.stdout.strip() == "0.3.1" and ver.stderr == ""
     guard_probe = subprocess.run(
-        [str(vpy), "-c", "from agent_bus_mcp import _identity; m = _identity.guard(argv0='agent-bus-server'); assert m['version']=='0.3.0'"],
+        [str(vpy), "-c", "from agent_bus_mcp import _identity; m = _identity.guard(argv0='agent-bus-server'); assert m['version']=='0.3.1'"],
         capture_output=True,
         text=True,
         env={**pip_env, "PATH": f"{scripts}{os.pathsep}{pip_env.get('PATH', '')}"},
@@ -212,7 +212,7 @@ def test_metadata_roundtrip(tmp_path: Path) -> None:
     if _HAS_SOURCE_TREE and vd is not None:
         errs, info = vd.verify_tree_metadata(REPO, "WORKTREE")
         assert errs == [], f"tree metadata errors: {errs}"
-        assert info["version"] == "0.3.0" and info["scripts"] == 7
+        assert info["version"] == "0.3.1" and info["scripts"] == 7
     wheel = _find_candidate_wheel(tmp_path)
     if wheel is not None:
         if vd is not None:
@@ -265,6 +265,7 @@ def test_order_and_cache(tmp_path: Path) -> None:
         path_env=str(scripts_dir),
         distributions=[clean],
         script_dir=scripts_dir,
+        expected_version="0.3.0",
         package_file=init_file,
         cli_file=cli_file,
     )
@@ -277,6 +278,7 @@ def test_order_and_cache(tmp_path: Path) -> None:
             path_env=str(scripts_dir),
             distributions=[clean],
             script_dir=scripts_dir,
+            expected_version="0.3.0",
             package_file=init_file,
             cli_file=cli_file,
         )
@@ -290,6 +292,7 @@ def test_order_and_cache(tmp_path: Path) -> None:
             path_env=str(scripts_dir),
             distributions=[bad_ver],
             script_dir=scripts_dir,
+            expected_version="0.3.0",
             package_file=init_file,
             cli_file=cli_file,
         )
@@ -303,6 +306,7 @@ def test_order_and_cache(tmp_path: Path) -> None:
             path_env=str(scripts_dir),
             distributions=[tampered],
             script_dir=scripts_dir,
+            expected_version="0.3.0",
             package_file=init_file,
             cli_file=cli_file,
         )
@@ -318,6 +322,7 @@ def test_order_and_cache(tmp_path: Path) -> None:
             path_env=str(scripts_dir),
             distributions=[clean],
             script_dir=scripts_dir,
+            expected_version="0.3.0",
             package_file=stale_init,
             cli_file=cli_file,
         )
@@ -328,6 +333,12 @@ def test_script_collision(tmp_path: Path, monkeypatch: Any) -> None:
     """Verify foreign console_scripts refusal, PATH shadow refusal, and non-shadowing redacted PATH warnings."""
     site, scripts_dir, init_file, cli_file, _, good_record = _make_install(tmp_path / "env2")
     ours = _FakeDist("agent-bus-server", "0.3.0", scripts=dict(_EXPECTED_SCRIPTS), record=good_record, root=site)
+    original_guard = _identity.guard
+
+    def historical_guard(**kwargs):
+        return original_guard(expected_version="0.3.0", **kwargs)
+
+    monkeypatch.setattr(_identity, "guard", historical_guard)
     foreign = _FakeDist("other-package", "1.0.0", scripts={"agent-bus-mcp": "other:main"})
 
     with pytest.raises(ManagedError) as ei:
@@ -403,7 +414,7 @@ def test_consumer_argv(monkeypatch: Any) -> None:
     err = io.StringIO()
     rc = cli.main(
         [],
-        identity=lambda: {"distribution": "agent-bus-server", "version": "0.3.0"},
+        identity=lambda: {"distribution": "agent-bus-server", "version": "0.3.1"},
         stdin=io.StringIO(""),
         stdout=out,
         stderr=err,
@@ -447,7 +458,7 @@ def test_invalid_manifest(tmp_path: Path) -> None:
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "required": ["name", "version"],
-            "properties": {"name": {"type": "string"}, "version": {"const": "0.3.0"}},
+            "properties": {"name": {"type": "string"}, "version": {"const": "0.3.1"}},
         }
     ).encode("utf-8")
     mini_schema.write_bytes(schema_bytes)

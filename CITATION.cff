@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use agent-bus-mcp in research or engineering workflows, please cite it as below."
 type: software
 title: "agent-bus-mcp: Fail-Closed Local SQLite MCP Governance Bus for Multi-LLM Agent Fleets"
-version: 0.3.0
+version: 0.3.1
 date-released: "2026-12-20"
 license: Apache-2.0
 authors:

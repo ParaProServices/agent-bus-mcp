@@ -148,7 +148,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - name: T02 and T03::test_actual_old_wheel,T03::test_schema_equality_v022
+      - name: Verify the v0.3.1 contract and native qualification
         shell: bash
         env:
           MATRIX_PROFILE: protected
@@ -158,10 +158,13 @@ jobs:
         run: |
           python tools/check_contract.py --${{ matrix.mode }} --bundle P6 --wheel ./*.whl --delta delta.json --source "$HEAD_SHA" --collection collection.json --out raw
           python -m pip install --no-deps ./*.whl
+          unset PYTHONPATH
+          python -s -c 'import sys; sys.path.insert(0, "tools"); import agent_bus_mcp; from run_matrix import installed_origin; installed_origin(agent_bus_mcp.__file__)'
           T03_WORK="$(python -c 'import os, tempfile; print(tempfile.mkdtemp(prefix="t03-work-", dir=os.environ.get("LOCALAPPDATA") if os.name == "nt" else None))')/store"
           python -s tools/receipts.py schema-rows --work "$T03_WORK" --out raw/t03-schema-rows.json
-          python -s -m pytest -q tests/test_v030_contract.py tests/test_v030_schema.py::test_schema_equality_v022 \
-            -k 'not delta_ids and not tagged_leaf_control' --junitxml=raw/tests.xml
+          selection=$(python -c 'import sys; sys.path.insert(0,"tools"); from protected_gate import SELECT_BY_MODE; sys.stdout.buffer.write("\n".join(SELECT_BY_MODE[sys.argv[1]]).encode())' '${{ matrix.mode }}')
+          mapfile -t nodes <<< "$selection"
+          python -s -m pytest -q --rootdir=. "${nodes[@]}" --junitxml=raw/tests.xml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

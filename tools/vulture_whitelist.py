@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reviewed Vulture whitelist and structured disposition ledger for v0.3.0+.
+"""Reviewed Vulture whitelist and structured disposition ledger for managed releases.
 
 Every approved dynamic callback or framework entry added after the v0.2.2 baseline
 must register an exact disposition entry below (with its AST source-fragment SHA-256
@@ -7,6 +7,28 @@ and expiry date) AND expose a matching reference for Pass 2 of tools/quality.py.
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent_bus_mcp import _h11_admission, _identity, _restore, _tether
+
+    # ctypes reads the Win32 fields through native pointers.
+    # The restore callback is exercised by the Wave 1 service handoff test.
+    def _native_and_service_references() -> None:
+        (
+            _restore.register_service_handoff_hook,
+            _identity.installed_record_witness,
+            _tether._PROCESSENTRY32W.dwSize,
+            _tether._STARTUPINFOW.cb,
+            _tether._STARTUPINFOW.dwFlags,
+            _tether._STARTUPINFOW.hStdInput,
+            _tether._STARTUPINFOW.hStdOutput,
+            _tether._STARTUPINFOW.hStdError,
+            _h11_admission.uvicorn.Server.should_exit,
+            _tether._STARTUPINFOEXW.lpAttributeList,
+            _tether._JOB_BASIC_LIMIT.LimitFlags,
+        )
 
 # (rel_path, kind, qualname, confidence, source_fragment_sha256)
 BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
@@ -48,4 +70,173 @@ BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
     ("src/agent_bus_mcp/web_view.py", "variable", "_WebServer.daemon_threads", 60, "716e7244b1290452093614771fc9c0be61622c072116b42efa520220b474166f"),
 )
 
-DISPOSITIONS: tuple[dict[str, str | int], ...] = ()
+DISPOSITIONS: tuple[dict[str, str | int], ...] = (
+    {
+        "rel_path": "src/agent_bus_mcp/_identity.py",
+        "kind": "function",
+        "qualname": "installed_record_witness",
+        "confidence": 60,
+        "source_fragment_sha256": "79412d9d747618b2e35e402bb369ed185cb7e95695680e1aaa937a800f3931af",
+        "owner": "maintainers",
+        "reason": "The isolated Registry command invokes the packaged RECORD witness.",
+        "dynamic_consumer": "Registry consumer interpreter probe",
+        "live_test_id": "tests/test_v031_release.py::test_r09_wheel_vs_installed_record_projection_matches_exactly",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_restore.py",
+        "kind": "function",
+        "qualname": "register_service_handoff_hook",
+        "confidence": 60,
+        "source_fragment_sha256": "281d648fe372fae8d936463acf7776e2c5df0ad6f8cc74005aa4f91bf90cbb1e",
+        "owner": "maintainers",
+        "reason": "Wave 1 tests the callable before the corresponding production integration wave.",
+        "dynamic_consumer": "service restore handoff",
+        "live_test_id": "tests/test_v031_restore.py::test_restore_service_handoff_and_runtime_lock",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_tether.py",
+        "kind": "attribute",
+        "qualname": "_win_ppid_map.dwSize",
+        "confidence": 60,
+        "source_fragment_sha256": "848b130fe2b6bd3bb1f2180d2ada86fcf7941a9e3b3ea56bc62f5e2bbb8d2791",
+        "owner": "maintainers",
+        "reason": "The OS consumes this ctypes structure field through its address.",
+        "dynamic_consumer": "Win32 Toolhelp API",
+        "live_test_id": "tests/test_v031_tether.py::test_owner_resolution",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_tether.py",
+        "kind": "attribute",
+        "qualname": "_win_create_suspended.cb",
+        "confidence": 60,
+        "source_fragment_sha256": "ec2d1c84533f12872b3fdc5f2602630fb449c54880a1773197c8c90b0ac4d3bb",
+        "owner": "maintainers",
+        "reason": "The OS consumes this ctypes structure field through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW",
+        "live_test_id": "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_tether.py",
+        "kind": "attribute",
+        "qualname": "_win_create_suspended.lpAttributeList",
+        "confidence": 60,
+        "source_fragment_sha256": "ec2d1c84533f12872b3fdc5f2602630fb449c54880a1773197c8c90b0ac4d3bb",
+        "owner": "maintainers",
+        "reason": "The OS consumes this ctypes structure field through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW",
+        "live_test_id": "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_tether.py",
+        "kind": "attribute",
+        "qualname": "win_spawn_worker.LimitFlags",
+        "confidence": 60,
+        "source_fragment_sha256": "d05c6d356507242e41bc6efe0b864ce71b4f7a1174af947be6f114fc6cfe0be6",
+        "owner": "maintainers",
+        "reason": "The OS consumes this ctypes structure field through its address.",
+        "dynamic_consumer": "Win32 SetInformationJobObject",
+        "live_test_id": "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.LimitFlags",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.cb",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.dwFlags",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.hStdInput",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.hStdError",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.hStdOutput",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "_win_spawn.lpAttributeList",
+        "confidence": 60,
+        "source_fragment_sha256": "fa8dd4aa3b57ecad60011bf21fa0186fba3e3a31a8909cd7fc9608d844df25f2",
+        "owner": "maintainers",
+        "reason": "Native process creation consumes the ctypes structure through its address.",
+        "dynamic_consumer": "Win32 CreateProcessW and Job Object startup structures",
+        "live_test_id": "tests/test_v031_service.py::test_windows_spawn_two_standard_handles_and_private_event",
+        "expiry": "2027-06-30",
+    },
+    {
+        "rel_path": "src/agent_bus_mcp/_service_process.py",
+        "kind": "attribute",
+        "qualname": "child_stop_monitor.monitor.should_exit",
+        "confidence": 60,
+        "source_fragment_sha256": "e96450b28c138b1bf14b0e6336662f5ab5f3bd26d1ba29b5db4ed3df0ab28edc",
+        "owner": "maintainers",
+        "reason": "The server reads this attribute to enter its lifespan shutdown.",
+        "dynamic_consumer": "Uvicorn server shutdown loop",
+        "live_test_id": "tests/test_v031_service.py::test_supervised_listener_signed_readiness_and_certified_stop",
+        "expiry": "2027-06-30",
+    },
+)

@@ -160,13 +160,12 @@ def test_i1_i7_fresh_db_parent_and_db_files_protected_with_default_log_dir(
 def test_i7_existing_shared_dir_db_files_still_chmod_0600(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """I7: Even in a pre-existing 0755 directory, bus.db/-wal/-shm are restricted to 0600."""
+    """I7: Even in a pre-existing 0750 directory, bus.db/-wal/-shm are restricted to 0600."""
     _clean_bus_env(monkeypatch, tmp_path)
     shared_dir = tmp_path / "preexisting-shared"
-    shared_dir.mkdir(mode=0o755)
-    os.chmod(shared_dir, 0o755)
     db_path = shared_dir / "bus.db"
     old_umask = os.umask(0o022)
+    shared_dir.mkdir(mode=0o750)
     try:
         inst = server.build_server_instance(
             host="127.0.0.1",
@@ -177,7 +176,7 @@ def test_i7_existing_shared_dir_db_files_still_chmod_0600(
         )
         try:
             # Pre-existing directory permissions are not clobbered, while DB files are 0600
-            assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+            assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o750
             assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
             with inst._conn() as c:
                 c.execute("SELECT 1").fetchone()

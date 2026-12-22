@@ -436,12 +436,17 @@ def _match_token_sha256(text: str, digests: frozenset[str] | Rule) -> list[str]:
 @functools.cache
 def shipped_credentials() -> ModuleType:
     """The credential classifier the server itself ships, loaded by path and never copied."""
-    spec = importlib.util.spec_from_file_location("_agent_bus_shipped_credentials", SHIPPED_CREDENTIALS)
-    if spec is None or spec.loader is None or not SHIPPED_CREDENTIALS.is_file():
-        raise GuardInputError("shipped credential classifier missing")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    if SHIPPED_CREDENTIALS.is_file():
+        spec = importlib.util.spec_from_file_location("_agent_bus_shipped_credentials", SHIPPED_CREDENTIALS)
+        if spec is None or spec.loader is None:
+            raise GuardInputError("shipped credential classifier missing")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    try:
+        return importlib.import_module("agent_bus_mcp._credentials")
+    except ImportError as exc:
+        raise GuardInputError("shipped credential classifier missing") from exc
 
 
 def _credential_candidates(module: ModuleType, line: str) -> list[str]:

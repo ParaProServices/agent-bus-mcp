@@ -303,6 +303,7 @@ def serve_managed(
     backlog: int = 32,
     on_lifespan_shutdown: Callable[[], Any] | None = None,
     allow_uncertified_fixture: bool = False,
+    stop_binding: tuple | None = None,
     **uvicorn_options: Any,
 ) -> int:
     """Serve ``app`` on ``sock`` until stopped and return the exit status: 0 after a
@@ -325,6 +326,11 @@ def serve_managed(
             **({"allow_uncertified_fixture": True} if allow_uncertified_fixture else {}),
             **uvicorn_options,
         )
+        if stop_binding is not None:
+            from ._service_process import child_stop_monitor
+
+            with child_stop_monitor(*stop_binding, server):
+                return run_managed_server(server, sock, certification_ok=lifespan.certification_ok)
         return run_managed_server(server, sock, certification_ok=lifespan.certification_ok)
     finally:
         sock.close()

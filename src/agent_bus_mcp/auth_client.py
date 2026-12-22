@@ -396,6 +396,19 @@ def _get_win_dlls() -> tuple[Any, Any]:
         ctypes.c_void_p,
     ]
     kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CreateDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(_SECURITY_ATTRIBUTES)]
+    kernel32.CreateDirectoryW.restype = ctypes.c_int
+    kernel32.GetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.GetFileInformationByHandle.restype = ctypes.c_int
+    kernel32.ReplaceFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    kernel32.ReplaceFileW.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
@@ -582,9 +595,7 @@ def create_private_empty_file_windows(path: Path) -> bool:
             err = ctypes.get_last_error()
             if err == 80:  # ERROR_FILE_EXISTS
                 return False
-            raise PermissionError(
-                f"failed to atomically create private Windows file {anchored} (err={err})"
-            )
+            raise ctypes.WinError(err)
         kernel32.CloseHandle(handle)
     finally:
         if sd.value:
@@ -733,7 +744,7 @@ def _check_no_reparse_ancestors(target: Path) -> None:
         is_target = False
 
 
-def _verify_windows_dacl(path: Path) -> None:
+def _verify_windows_dacl(path: Path, *, require_protected: bool = True) -> None:
     """Verify SE_DACL_PRESENT + SE_DACL_PROTECTED + strict SID allowlist.
 
     Allowlist: current process token user SID, ``SYSTEM`` (S-1-5-18), and
@@ -793,7 +804,7 @@ def _verify_windows_dacl(path: Path) -> None:
                 "token_acl_null_dacl",
                 f"{path} has no DACL present (grants full access to Everyone)",
             )
-        if not (control.value & _SE_DACL_PROTECTED):
+        if require_protected and not (control.value & _SE_DACL_PROTECTED):
             raise BusAuthConfigError(
                 "token_acl_inherited",
                 f"{path} does not have SE_DACL_PROTECTED (ACL inheritance must be disabled)",

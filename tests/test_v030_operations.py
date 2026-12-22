@@ -80,7 +80,7 @@ def test_parser_streams(tmp_path: Path, monkeypatch: Any) -> None:
     rc, out, err = _run_cli(["--help"])
     assert rc == 0 and "agent-bus-server" in out and err == ""
     rc, out, err = _run_cli(["--version"])
-    assert rc == 0 and out.strip() == "0.3.0" and err == ""
+    assert rc == 0 and out.strip() == "0.3.1" and err == ""
     rc, out, err = _run_cli([], stdin=_FakeTTY("", tty=True))
     assert rc == 2 and "usage: agent-bus-server" in out and err == ""
 

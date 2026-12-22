@@ -4,6 +4,7 @@
 import asyncio
 import contextvars
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -20,7 +21,7 @@ import anyio
 from . import _audit, _paths, _schema
 from . import _audit_health as health
 from . import _private_io as io
-from ._errors import check, match
+from ._errors import ManagedError, check, match
 
 __all__ = ["WriteAdmission", "_managed_context", "non_db", "invoke"]
 
@@ -247,8 +248,15 @@ class WriteAdmission:
                 return
             self.errors.append((stage, type(error).__name__, getattr(error, "errno", None)))
             self.stopped.set()
+            marker = self.root / "blocked.json"
             try:
-                io.persist(self.root / "blocked.json", {"fault": self.errors[-1]})
+                if stage == "startup":
+                    try:
+                        io.create(marker, io.canonical({"fault": self.errors[-1]}))
+                    except FileExistsError:
+                        pass
+                else:
+                    io.persist(marker, {"fault": self.errors[-1]})
             except Exception as exc:
                 self.errors.append(("marker", type(exc).__name__, getattr(exc, "errno", None)))
 
@@ -263,6 +271,12 @@ class WriteAdmission:
                 check(io.read(self.clean) == report, "unclean")
                 check(self.bus_epoch == report["bus_epoch"], "epoch")
                 io.move(self.clean, self.root / "active.json", overwrite=True)
+                try:
+                    sidecar = self.root / "clean_shutdown.instance.json"
+                    if os.path.lexists(sidecar):
+                        io.remove(sidecar)
+                except (OSError, ManagedError):
+                    logging.getLogger(__name__).warning("could not remove clean shutdown instance receipt")
                 bus._init_db()
                 self.proof_drops.publish(self.root, bus.audit_logger.log_alarm)
                 self.timer = threading.Thread(target=self._refresh, daemon=True)
@@ -292,6 +306,14 @@ class WriteAdmission:
                         )
                     )
                     io.persist(self.clean, report)
+                    try:
+                        io.persist(self.root / "clean_shutdown.instance.json", {
+                            "v": 1, "bus_epoch": report["bus_epoch"],
+                            "serve_instance_id": self.proof_drops.instance_id,
+                            "clean_shutdown_sha256": io.sha(io.canonical(report)), "stopped_at": time.time(),
+                        })
+                    except (OSError, ManagedError):
+                        logging.getLogger(__name__).warning("could not write clean shutdown instance receipt")
             except Exception as error:
                 self.fail("shutdown", error)
             finally:

@@ -3,11 +3,11 @@
   "name": "io.github.ParaProServices/agent-bus-server",
   "description": "Authenticated local agent coordination over a configured SQLite message bus.",
   "repository": {"url": "https://github.com/ParaProServices/agent-bus-mcp", "source": "github"},
-  "version": "0.3.0",
+  "version": "0.3.1",
   "packages": [{
     "registryType": "pypi",
     "identifier": "agent-bus-server",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "runtimeHint": "uvx",
     "transport": {"type": "stdio"},
     "environmentVariables": [

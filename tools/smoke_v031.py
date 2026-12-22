@@ -14,6 +14,7 @@ import tempfile
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from check_contract import canonical, digest, read, require
 
@@ -132,7 +133,7 @@ class Fixture:
         )
         self.env.update(UV_CACHE_DIR=str(base / "cache"), PYTHONUTF8="1", PYTHONNOUSERSITE="1")
         self.uvx = [shutil.which("uvx")] + (
-            ["--from", args.wheel, "agent-bus-server"] if args.wheel else ["agent-bus-server@0.3.0"]
+            ["--from", args.wheel, "agent-bus-server"] if args.wheel else ["agent-bus-server@0.3.1"]
         )
         python = self.exe.with_name("python.exe" if os.name == "nt" else "python")
         self.invoke(
@@ -169,12 +170,12 @@ class Fixture:
                 "-I",
                 "-c",
                 "import importlib.metadata as m,sys,pathlib; d=m.distribution('agent-bus-server');"
-                "sys.exit(0 if d.version=='0.3.0' and pathlib.Path(sys.argv[1]) in "
+                "sys.exit(0 if d.version=='0.3.1' and pathlib.Path(sys.argv[1]) in "
                 "[d.locate_file(f).resolve() for f in d.files] else 1)",
                 exe,
             ]
         )
-        require(self.invoke([exe, "--version"]).replace(b"\r\n", b"\n") == b"0.3.0\n", "version")
+        require(self.invoke([exe, "--version"]).replace(b"\r\n", b"\n") == b"0.3.1\n", "version")
         for script in [exe, *[exe.with_name("agent-bus-" + name + exe.suffix) for name in LEGACY]]:
             require(self.invoke([script, "--help"]), "missing help")
 
@@ -415,12 +416,79 @@ def run_fixture(args, operation):
                     raise
 
 
+# Loaded by the interpreter that runs the Registry command. It has no candidate sources on its path.
+CONSUMER_PROBE = """# SPDX-License-Identifier: Apache-2.0
+import atexit
+import json
+import os
+import sys
+from pathlib import Path
+
+@atexit.register
+def capture():
+    if "agent_bus_mcp.cli" not in sys.modules:
+        return
+    from agent_bus_mcp._identity import installed_record_witness
+    prefix = Path(sys.prefix).resolve()
+    roots = [Path(os.environ[key]).resolve() for key in ("UV_CACHE_DIR", "UV_TOOL_DIR")]
+    if not any(prefix.is_relative_to(root) for root in roots):
+        raise RuntimeError("Registry command ran outside its dedicated tool environment")
+    projection, count = installed_record_witness()
+    with Path(os.environ["RECORD_WITNESS"]).open("x", encoding="utf-8") as stream:
+        json.dump([projection, count], stream)
+"""
+
+
+def registry_consumer(executable, folder):
+    from release_verify import WHEEL, consumer, readback
+    from verify_distribution import wheel_record_projection_sha256
+
+    package, = readback(folder, "registry")["packages"]
+    argv = [package["runtimeHint"], f"{package['identifier']}@{package['version']}"]
+    seat = SEATS[0]
+    result = {}
+
+    def exercise(fixture):
+        fixture.setup(seat)
+        with fixture.server(seat):
+            probe = fixture.cwd / "probe"
+            probe.mkdir()
+            (probe / "sitecustomize.py").write_text(CONSUMER_PROBE, encoding="utf-8")
+            witness = fixture.cwd / "record-witness.json"
+            cache = fixture.cwd / "registry-cache"
+            tools = fixture.cwd / "registry-tools"
+            cache.mkdir()
+            tools.mkdir()
+            fixture.env.update(
+                UV_CACHE_DIR=str(cache), UV_TOOL_DIR=str(tools), PYTHONPATH=str(probe),
+                RECORD_WITNESS=str(witness),
+            )
+            roundtrip(fixture.invoke(argv, seat, frames(), silent=False), seat)
+            projection, count = read(witness)
+            fixture.env.pop("PYTHONPATH")
+            fixture.invoke(argv, code=2, silent=False)
+            cached = {digest(p) for p in cache.rglob(WHEEL) if p.is_file()}
+            require(len(cached) <= 1, "ambiguous cached wheel")
+            result.update(
+                argv=argv, cached_wheel_sha256=next(iter(cached), None),
+                installed_record_projection_sha256=projection, verified_package_files_count=count,
+                initialized=True, listed=True, seat=seat, absent_anchor_exit=2,
+            )
+
+    run_fixture(SimpleNamespace(executable=executable, wheel=None), exercise)
+    wheel = folder / WHEEL
+    consumer(result, expected_wheel_sha=digest(wheel),
+             expected_record_projection_sha=wheel_record_projection_sha256(wheel))
+    return result
+
+
 def main():
     require(__debug__, "optimized execution prohibited")
     parser = argparse.ArgumentParser()
     origin = parser.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--registry", type=Path)
     origin.add_argument("--wheel", type=Path)
-    origin.add_argument("--published", choices=["0.3.0"])
+    origin.add_argument("--published", choices=["0.3.1"])
     parser.add_argument("--executable", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -430,13 +498,18 @@ def main():
                 path.is_absolute() and path.is_file() and not path.is_symlink(),
                 "absolute local file required",
             )
+    if args.registry:
+        report = registry_consumer(args.executable, args.registry)
+        with args.out.open("xb") as stream:
+            stream.write(canonical(report))
+        return
     args.out.mkdir(parents=True, exist_ok=False)
     run_fixture(args, Fixture.exercise)
     run_fixture(args, Fixture.convenience)
     (args.out / "result.json").write_bytes(
         canonical(
             dict(
-                version="0.3.0",
+                version="0.3.1",
                 executable=digest(args.executable),
                 wheel=digest(args.wheel) if args.wheel else None,
                 clean=True,

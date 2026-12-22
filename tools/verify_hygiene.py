@@ -286,7 +286,7 @@ def verify_action_pins(repo: Path, rev: str, lock_rel: str = "tools/toolchain.lo
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Verify v0.3.0 repository hygiene controls.")
+    parser = argparse.ArgumentParser(description="Verify repository hygiene controls.")
     parser.add_argument("--repo", default=".", help="Git repository root.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_scrub = sub.add_parser("scrub")

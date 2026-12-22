@@ -2420,8 +2420,10 @@ def test_positive_control_valid_proof_is_followed_by_the_bearer_request():
     )
 
 
-def test_three_seats_of_sixteen_sockets_all_become_ready(server, record):
+def test_three_seats_of_sixteen_sockets_all_become_ready(server_factory, record):
     """48 sockets at once against a 32-socket anonymous ceiling."""
+    # The kernel listen backlog and the application's admission ceiling are separate.
+    server = server_factory(backlog=64)
     server.app.proof_delay = 0.1
     clients = [server.client() for _ in range(48)]
     errors: list[str] = []
@@ -4334,17 +4336,23 @@ def _signal_stop(tmp_path: Path, mode: str, signal_name: str, store: Any = None)
         stderr=subprocess.PIPE,
         **group,
     )
+    bound = ""
+
+    def started_or_exited():
+        nonlocal bound
+        try:
+            bound = (out / "started").read_text()
+        except (FileNotFoundError, PermissionError):
+            # NTFS can expose the replacement name before a sharing-open succeeds.
+            return process.poll() is not None
+        return bool(bound)
+
     try:
-        wait_for(
-            lambda: (out / "started").exists() or process.poll() is not None,
-            60,
-            "child start",
-        )
+        wait_for(started_or_exited, 60, "child start")
         if mode != "early":
             assert process.poll() is None, process.communicate()
             # A complete reply needs several turns of the event loop, so it shows the server
             # is past startup: a signal during startup is a different case, tested below.
-            bound = (out / "started").read_text()
             request = f"GET / HTTP/1.1\r\nhost: {bound}\r\nconnection: close\r\n\r\n"
             assert exchange(int(bound.rpartition(":")[2]), request.encode())[0] >= 400
             process.send_signal(getattr(signal, signal_name))

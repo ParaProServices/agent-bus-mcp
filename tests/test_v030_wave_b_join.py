@@ -445,7 +445,7 @@ def test_live_registry(enrolled):
 
 def test_smoke_bind_race(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
-    import smoke_v030 as smoke
+    import smoke_v031 as smoke
 
     addresses = []
     monkeypatch.setattr(smoke, "Fixture", lambda *_: smoke.port())

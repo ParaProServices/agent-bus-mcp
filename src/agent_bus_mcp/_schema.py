@@ -8,10 +8,12 @@ import struct
 import time
 from contextlib import closing, contextmanager
 
+from . import __version__
 from . import _private_io as io
 from ._errors import Evidence, Exit, ManagedError, check
 
-BUILD = "agent-bus-server 0.3.0"
+BUILD = f"agent-bus-server {__version__}"
+ALLOWED_BUILDS_RE = re.compile(r"^agent-bus-server 0\.3\.([01])$")
 _META = "CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
 
@@ -161,6 +163,14 @@ def inspect(db):
         yield conn
 
 
+def build_patch(value):
+    m = ALLOWED_BUILDS_RE.fullmatch(value) if isinstance(value, str) else None
+    return int(m.group(1)) if m else None
+
+
+assert build_patch(BUILD) is not None
+
+
 def metadata(epoch):
     return dict(bus_epoch=epoch, schema_version="1", created_by=BUILD, last_migrated_by=BUILD)
 
@@ -169,7 +179,17 @@ def epoch_of(conn):
     check(conn.execute("PRAGMA user_version").fetchone()[0] == 1)
     meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
     epoch = meta.get("bus_epoch", "")
-    check(re.fullmatch("[0-9a-f]{32}", epoch) and meta == metadata(epoch), "metadata")
+    created = build_patch(meta.get("created_by"))
+    migrated = build_patch(meta.get("last_migrated_by"))
+    check(
+        set(meta) == {"bus_epoch", "schema_version", "created_by", "last_migrated_by"}
+        and meta.get("schema_version") == "1"
+        and re.fullmatch("[0-9a-f]{32}", epoch)
+        and created is not None
+        and migrated is not None
+        and created <= migrated,
+        "metadata",
+    )
     return epoch
 
 

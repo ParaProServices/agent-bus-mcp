@@ -2,15 +2,214 @@
 """Offline recovery. Authority comes from two independently attested exports."""
 
 import datetime
+import hashlib
+import os
+import re
 import secrets
+import sqlite3
+import time
+from collections import defaultdict, deque
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from . import _audit_health as health
+from . import _coordinator as coord
 from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
 from . import _schema as schema
-from ._errors import check, match
+from ._errors import Exit, ManagedError, check, match
+
+_SERVICE_HANDOFF_HOOK = None
+
+
+def register_service_handoff_hook(hook):
+    global _SERVICE_HANDOFF_HOOK
+    _SERVICE_HANDOFF_HOOK = hook
+
+
+def _service_identifier(root):
+    raw = str(io.safe(root))
+    canonical = os.path.normcase(os.path.normpath(os.path.realpath(raw))) if os.name == "nt" else os.path.realpath(raw)
+    sha8 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    slug = re.sub(r"[^a-z0-9]+", "-", os.path.basename(canonical).lower()).strip("-")[:32] or "default"
+    return slug, sha8
+
+
+def _check_lone_live_supervisor(root):
+    """Check the supervisor receipt under the runtime fence even without manager definitions."""
+    sup_path = root / "services" / "supervisor.json"
+    if not sup_path.exists():
+        return
+    from . import _tether as tether
+
+    try:
+        sup = io.read(sup_path)
+    except Exception as exc:
+        raise ManagedError("supervisor_receipt_unreadable", Exit.UNKNOWN) from exc
+    try:
+        if not isinstance(sup, dict):
+            raise ValueError
+        pid = sup.get("supervisor_pid", sup.get("pid"))
+        birth = sup.get("supervisor_birth", sup.get("birth"))
+        if type(pid) is not int or not 0 < pid < 2**31 or tether.parse_birth(birth) <= 0:
+            raise ValueError
+        state = tether.inspect_process(pid, birth)
+    except (TypeError, ValueError, OSError) as exc:
+        raise ManagedError("supervisor_receipt_unreadable", Exit.UNKNOWN) from exc
+    if state == "live":
+        raise ManagedError("service_supervisor_running", Exit.CONFLICT)
+    if state == "inaccessible":
+        raise ManagedError("service_supervisor_inaccessible", Exit.UNKNOWN)
+
+
+def _service_handoff_check(root, profile, entry=None):
+    _check_lone_live_supervisor(root)
+    if _SERVICE_HANDOFF_HOOK is not None:
+        return _SERVICE_HANDOFF_HOOK(root, profile)
+    # Earlier releases delegated unversioned markers to an optional hook.
+    marker = root / "services/managed.json"
+    if marker.exists() and io.read(marker) == {"v": 1}:
+        raise ManagedError("service_handoff_hook_unregistered", Exit.UNKNOWN)
+    from . import _service
+
+    prior_marker = None
+    if entry and not marker.exists():
+        row = next((row for row in (entry["services_archive_entries"] or []) if row["path"] == "services/managed.json"), None)
+        if row is not None:
+            archived = io.relative(root, f"archives/{entry['archive_id']}/{row['path']}")
+            match(io.digest(archived) == row["pre_sha256"])
+            prior_marker = io.read(archived)
+    return _service.check_restore_quiescence(root, profile, archived_marker=prior_marker)
+
+
+def _log_path(sdir, role):
+    return sdir / (f"buswatch-{sdir.name}.log" + (".1" if role == "rotated_1" else ""))
+
+
+def _effective_logs(conn, sdir, *, allow_drift):
+    rows = {
+        r[0]: coord.FileIdentity(*r[1:])
+        for r in conn.execute(
+            "SELECT log_role,file_dev,file_ino,committed_size,head_len,head_sha256 FROM log_state"
+        )
+    }
+    check(set(rows) == {"current_log", "rotated_1"}, "corrupt_coordinator_seat_state")
+    rotation = conn.execute(
+        "SELECT state,src_dev,src_ino,src_committed_size,src_head_len,src_head_sha256 "
+        "FROM rotation_intent WHERE singleton=1"
+    ).fetchone()
+    if rotation and rotation[0] == "renaming":
+        _, rows["current_log"], rows["rotated_1"] = coord.resolve_dead_writer_renaming(
+            sdir, sdir.name, rows["current_log"], rows["rotated_1"],
+            coord.FileIdentity(*rotation[1:]), allow_drift=allow_drift,
+        )
+    for role, fid in rows.items():
+        if fid.file_ino == 0:
+            check(fid == coord.FileIdentity(0, 0, 0, 0, ""), "corrupt_coordinator_seat_state")
+        else:
+            check(
+                coord.physical_file_matches_witness(_log_path(sdir, role), fid, allow_drift=allow_drift),
+                "coordinator_identity_mismatch",
+            )
+    return rows
+
+
+def _cursor_mapping(conn, sdir, logs, *, allow_drift):
+    result = {}
+    for cid, dev, ino, offset, head_len, head_sha in conn.execute(
+        "SELECT consumer_id,file_dev,file_ino,byte_offset,head_len,head_sha256 FROM consumer_cursors"
+    ):
+        if ino == 0:
+            check(dev == offset == head_len == 0 and head_sha == "", "restore_copied_cursor_ambiguous")
+            result[cid] = ["sentinel", 0]
+            continue
+        exact, copied = [], []
+        for role, fid in logs.items():
+            if not fid.file_ino or not 0 <= offset <= fid.committed_size:
+                continue
+            if (fid.head_len, fid.head_sha256) != (head_len, head_sha):
+                continue
+            with io.stream_shared_ro(_log_path(sdir, role)) as f:
+                if offset:
+                    f.seek(offset - 1)
+                    if f.read(1) != b"\n":
+                        continue
+            if (fid.file_dev, fid.file_ino) == (dev, ino):
+                exact.append(role)
+            copied.append(role)
+        matches = exact or (copied if allow_drift else [])
+        check(len(matches) == 1, "restore_copied_cursor_ambiguous")
+        result[cid] = [matches[0], offset]
+    return result
+
+
+def _backup_coordinator_ro(root, out, profile, *, allow_device_drift=False):
+    """Non-destructive read-only coordinator snapshot (never creates missing locks/dirs)."""
+    croot = coord.coordinator_root(root)
+    barrier = coord.barrier_lock_path(root)
+    if not croot.exists():
+        return []
+    check(barrier.exists(), "coordinator_barrier_missing")
+    files = []
+    ep16 = coord.epoch16(profile["bus_epoch"])
+    ep_dir = croot / ep16
+    bus_id = coord.bus_db_identity(root)
+    with ExitStack() as stack:
+        stack.enter_context(io.lease_retry(barrier, deadline=time.perf_counter() + 1.0, create_file=False))
+        if not ep_dir.exists():
+            return []
+        seats = _seat_dirs(ep_dir)
+        for sdir in seats:
+            for lname in (".writer.lock", ".waiter.lock"):
+                lp = sdir / lname
+                if lp.exists():
+                    stack.enter_context(io.lease_retry(lp, deadline=time.perf_counter() + 0.05, create_file=False))
+        for sdir in seats:
+            cdb = sdir / "coordinator.sqlite3"
+            coord._refuse_foreign_wal_sidecars(cdb)
+            if not cdb.exists():
+                continue
+            if io.identity(cdb).st_size == 0:
+                with io.stream_shared_ro(cdb):
+                    _check_uninitialized_seat(sdir)
+                continue
+            with io.pinned(root):
+                with closing(coord.open_coordinator_ro(cdb, busy_timeout_ms=500)) as src:
+                    try:
+                        meta = dict(src.execute("SELECT key, value FROM coordinator_meta"))
+                        coord.verify_coordinator_meta(
+                            meta,
+                            state_root=root,
+                            bus_epoch=profile["bus_epoch"],
+                            seat=sdir.name,
+                            bus_db_id=bus_id,
+                            allow_device_drift=allow_device_drift,
+                        )
+                        logs = _effective_logs(src, sdir, allow_drift=allow_device_drift)
+                        _cursor_mapping(src, sdir, logs, allow_drift=allow_device_drift)
+                        rel_db = f"coordinator/{ep16}/{sdir.name}/coordinator.sqlite3"
+                        dst_db = io.relative(out, rel_db)
+                        io.private(dst_db.parent)
+                        io.create(dst_db)
+                        with closing(sqlite3.connect(str(dst_db))) as dst:
+                            src.backup(dst)
+                        with io.stream(dst_db, "r+b") as f:
+                            os.fsync(f.fileno())
+                        files.append(_component(dst_db, rel_db))
+                    except sqlite3.Error as exc:
+                        raise coord.classify_sqlite_error(exc) from exc
+            for item in sorted(sdir.iterdir()):
+                if item.is_dir() or item.name in ("coordinator.sqlite3", ".writer.lock", ".waiter.lock"):
+                    continue
+                if item.name.endswith(("-journal", "-wal", "-shm")):
+                    continue
+                rel = f"coordinator/{ep16}/{sdir.name}/{item.name}"
+                dst = io.relative(out, rel)
+                io.private(dst.parent)
+                copy(item, dst)
+                files.append(_component(dst, rel))
+    return files
 
 
 def copy(source, dest):
@@ -51,8 +250,12 @@ def _now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def _archive_id(old_epoch):
+    return old_epoch or "pre-v1-" + _now().strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
+
+
 def plan_archive(root, ticket, entry, old_epoch):
-    name = old_epoch or "pre-v1-" + _now().strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
+    name = entry.get("archive_id") or _archive_id(old_epoch)
     directory = Path(entry["profile"]["audit_checkpoint_dir"])
     files = [
         dict(base=base, path=key, dest=f"archives/{name}/{key}", sha256=io.digest(p))
@@ -158,14 +361,18 @@ def _quiescent(root):
     return profile
 
 
-def backup(root, out, *, apply=False):
+def backup(root, out, *, apply=False, allow_coordinator_device_drift=False):
     profile = _quiescent(root)
     check(io.safe(out).parent == root / "backups/exports", "export destination")
     check(not out.exists() or not any(out.iterdir()))
     io.reserve(root, io.inspect_parent(out))
     if not apply:
         return verify_store(root, profile)
-    with io.lease(root / ".maintenance.lock"), io.lease(root / ".generation.lock"):
+    with ExitStack() as locks:
+        locks.enter_context(io.lease_retry(root / ".maintenance.lock", deadline=time.perf_counter(), create_file=False))
+        generation = root / ".generation.lock"
+        if generation.exists():
+            locks.enter_context(io.lease_retry(generation, deadline=time.perf_counter(), create_file=False))
         profile = _quiescent(root)
         ids, report = verify_store(root, profile)
         io.private(out)
@@ -177,6 +384,11 @@ def backup(root, out, *, apply=False):
             io.private(dest.parent)
             copy(path, dest)
             files.append(_component(dest, key))
+        files.extend(
+            _backup_coordinator_ro(
+                root, out, profile, allow_device_drift=allow_coordinator_device_drift
+            )
+        )
         manifest = out / "manifest.json"
         check(verify_store(out, profile, export=True) == (ids, report))
         check(not (root / "journal/maintenance.json").exists())
@@ -195,6 +407,7 @@ def backup(root, out, *, apply=False):
                 checkpoint_head=report["head"],
                 ids=ids,
                 files=sorted(files, key=lambda item: item["path"]),
+                **({"coordinator_device_drift": True} if allow_coordinator_device_drift else {}),
             ),
         )
         return manifest
@@ -219,7 +432,7 @@ def _verify(root, path, inventory):
         }
     )
     p = paths.validate(io.read(folder / "profile.json"), root, m["bus_epoch"])
-    check(m["build"] == schema.BUILD and m["generation"] == p["listener"])
+    check(schema.build_patch(m.get("build")) is not None and m["generation"] == p["listener"])
     check(m["registry_revision"] == io.digest(folder / "auth/auth_keys.json"))
     ids, report = verify_store(folder, p, export=True)
     check(ids == m["ids"] and report["head"] == m["checkpoint_head"])
@@ -343,7 +556,502 @@ def _destination(root, profile, folder):
     return current
 
 
-def restore(root, manifest, reconcile, inventory, *, apply=False):
+def _seat_dirs(epoch_dir):
+    if epoch_dir is None or not epoch_dir.exists():
+        return []
+    with io.pinned(epoch_dir):
+        seats = sorted(epoch_dir.iterdir())
+        for sdir in seats:
+            coord.validate_wake_seat(sdir.name)
+            with io.pinned(sdir):
+                pass
+        return seats
+
+
+def _lock_old_coordinator(locks, root, epoch_dir):
+    barrier = coord.barrier_lock_path(root)
+    if barrier.exists():
+        locks.enter_context(io.lease_retry(barrier, deadline=time.perf_counter() + 0.15, create_file=False))
+    seats = _seat_dirs(epoch_dir)
+    check(not seats or barrier.exists(), "coordinator_barrier_missing")
+    for sdir in seats:
+        for name in (".writer.lock", ".waiter.lock"):
+            lock = sdir / name
+            if os.path.lexists(lock):
+                locks.enter_context(io.lease_retry(lock, deadline=time.perf_counter(), create_file=False))
+    return seats
+
+
+def _db_sidecar(db):
+    return db.with_name(db.name + "-journal")
+
+
+def _digest_if_present(path):
+    return io.digest(path) if os.path.lexists(path) else None
+
+
+def _read_coordinator_file(path):
+    if path.name == "coordinator.sqlite3-journal":
+        with io.stream_shared_ro(path, sqlite_journal=True) as stream:
+            return stream.read()
+    return io.load(path)
+
+
+def _coordinator_file_digest(path):
+    if path.name == "coordinator.sqlite3-journal":
+        with io.stream_shared_ro(path, sqlite_journal=True) as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    return io.digest(path)
+
+
+def _capture_raw(sdir, root, entry):
+    db = sdir / "coordinator.sqlite3"
+    coord._refuse_foreign_wal_sidecars(db)
+    raw_journal = _db_sidecar(db)
+    captured = None
+    journal_sha = None
+    if os.path.lexists(raw_journal):
+        check(db.exists(), "corrupt_coordinator_seat_state")
+        captured = io.private(root / "journal/pre-recovery") / f"{sdir.name}-journal.bak"
+        journal_sha = _atomic_noclubber_publish(
+            captured, _read_coordinator_file(raw_journal), entry["op_id"]
+        )
+    return dict(
+        seat=sdir.name, raw_db_sha256=_digest_if_present(db),
+        raw_journal_sha256=journal_sha,
+        pre_recovery_bak_path=captured.relative_to(root).as_posix() if captured else None,
+        state="raw_captured",
+    )
+
+
+def _rollback_hot(db):
+    if os.path.lexists(_db_sidecar(db)):
+        with closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            conn.rollback()
+        if os.path.lexists(_db_sidecar(db)):
+            # A non-hot persistent journal is not removed by a read-only rollback.
+            # DELETE mode and a successful exclusive cycle certify it is obsolete.
+            with closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as conn:
+                conn.execute("BEGIN EXCLUSIVE")
+                check(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",))
+                conn.rollback()
+            io.remove(_db_sidecar(db))
+
+
+def _table_preimage(conn):
+    return {
+        name: io.sha(io.canonical(conn.execute(f"SELECT * FROM {name} ORDER BY 1").fetchall()))
+        for name in ("stream_cursors", "consumer_cursors", "cycle_log")
+    }
+
+
+def _writer_image(conn):
+    sql = "SELECT * FROM writer_lease WHERE singleton=1"
+    result = conn.execute(sql)
+    row = result.fetchone()
+    return dict(zip((col[0] for col in result.description), row, strict=True)) if row else None
+
+
+def _raw_log_image(conn):
+    return conn.execute("SELECT * FROM log_state ORDER BY log_role").fetchall()
+
+
+def _check_uninitialized_seat(sdir):
+    check(
+        not any(sdir.glob(f"buswatch-{sdir.name}.log*"))
+        and not any(os.path.lexists(sdir / name) for name in ("emit_intent.json", "unresolved_emits.jsonl")),
+        "corrupt_coordinator_seat_state",
+    )
+
+
+def _freeze_seat(root, entry, sdir, row):
+    db = sdir / "coordinator.sqlite3"
+    epoch = entry["dest_old_epoch"]
+    if not db.exists() or db.stat().st_size == 0:
+        _check_uninitialized_seat(sdir)
+        row.update(state="quarantined", kind="uninitialized_empty", db_post_sha256=_digest_if_present(db))
+        return
+    _rollback_hot(db)
+    with closing(coord.open_coordinator_ro(db)) as conn:
+        if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise ManagedError("restore_coordinator_diverged", Exit.OPERATION)
+        meta = dict(conn.execute("SELECT key,value FROM coordinator_meta"))
+        coord.verify_coordinator_meta(
+            meta, state_root=root, bus_epoch=epoch, seat=sdir.name,
+            bus_db_id=coord.bus_db_identity(root), allow_device_drift=entry["allow_device_drift"],
+        )
+        logs = _effective_logs(conn, sdir, allow_drift=entry["allow_device_drift"])
+        mapping = _cursor_mapping(conn, sdir, logs, allow_drift=entry["allow_device_drift"])
+        coord.read_unresolved_emits_history(sdir, epoch=epoch, seat=sdir.name)
+        coord.read_emit_intent(sdir, epoch=epoch, seat=sdir.name)
+        writer = _writer_image(conn)
+        if writer is None:
+            check(not meta.get("first_arm_committed") and not any(f.file_ino for f in logs.values()),
+                  "corrupt_coordinator_seat_state")
+            _check_uninitialized_seat(sdir)
+            row.update(state="quarantined", kind="uninitialized_empty", db_post_sha256=io.digest(db))
+            return
+        post_meta = dict(meta, epoch_state="quarantined", state_rev=str(int(meta["state_rev"]) + 1))
+        post_writer = dict(
+            writer, writer_gen=writer["writer_gen"] + 1, active_token=None, worker_pid=None,
+            worker_birth=None, lease_state="quarantined",
+        )
+        row.update(
+            state="ready_to_quarantine", kind="db", recovered_db_sha256=io.digest(db),
+            pre_coordinator_meta=meta, pre_writer_lease=writer, expected_meta=post_meta,
+            expected_writer=post_writer, table_digests=_table_preimage(conn),
+            expected_logs=[[role, f.file_dev, f.file_ino, f.committed_size, f.head_len, f.head_sha256]
+                           for role, f in sorted(logs.items())],
+            frozen_cursor_mapping=mapping, data_files=_seat_file_digests(sdir, include_db=False),
+        )
+
+
+def _seat_file_digests(sdir, *, include_db=True):
+    return {
+        file.name: _coordinator_file_digest(file) for file in sorted(sdir.iterdir())
+        if file.name not in (".writer.lock", ".waiter.lock")
+        and (include_db or file.name != "coordinator.sqlite3")
+    }
+
+
+def _commit_quarantine(db, row):
+    with closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany("UPDATE coordinator_meta SET value=? WHERE key=?",
+                         [(row["expected_meta"][key], key) for key in ("epoch_state", "state_rev")])
+        writer = row["expected_writer"]
+        conn.execute(
+            "UPDATE writer_lease SET writer_gen=?,active_token=NULL,worker_pid=NULL,worker_birth=NULL,"
+            "lease_state='quarantined' WHERE singleton=1", (writer["writer_gen"],),
+        )
+        conn.executemany("INSERT OR REPLACE INTO log_state VALUES(?,?,?,?,?,?)", row["expected_logs"])
+        conn.execute(
+            "UPDATE rotation_intent SET state='none',op_id='',src_dev=0,src_ino=0,src_committed_size=0,"
+            "src_head_len=0,src_head_sha256='' WHERE singleton=1"
+        )
+        conn.commit()
+
+
+def _quarantine_seat(sdir, row):
+    db = sdir / "coordinator.sqlite3"
+    coord._refuse_foreign_wal_sidecars(db)
+    if row["state"] == "quarantined":
+        if row["kind"] == "uninitialized_empty":
+            _check_uninitialized_seat(sdir)
+        if _digest_if_present(db) != row["db_post_sha256"]:
+            raise ManagedError("restore_coordinator_diverged", Exit.OPERATION)
+        return
+    _rollback_hot(db)
+    if _seat_file_digests(sdir, include_db=False) != row["data_files"]:
+        raise ManagedError("restore_coordinator_diverged", Exit.OPERATION)
+    if io.digest(db) == row["recovered_db_sha256"]:
+        _commit_quarantine(db, row)
+    with closing(coord.open_coordinator_ro(db)) as conn:
+        if (
+            dict(conn.execute("SELECT key,value FROM coordinator_meta")) != row["expected_meta"]
+            or _writer_image(conn) != row["expected_writer"]
+            or _table_preimage(conn) != row["table_digests"]
+            or [list(record) for record in _raw_log_image(conn)] != row["expected_logs"]
+            or conn.execute("SELECT * FROM rotation_intent").fetchall() != [(1, "none", "", 0, 0, 0, 0, "")]
+        ):
+            raise ManagedError("restore_coordinator_diverged", Exit.OPERATION)
+    row.update(state="quarantined", db_post_sha256=io.digest(db))
+
+
+def _run_quarantine(root, ticket, entry, seats):
+    rows = entry["coordinator_seats"]
+    if rows is None:
+        rows = [_capture_raw(sdir, root, entry) for sdir in seats]
+        journal.save(ticket, entry, coordinator_seats=rows)
+    match([sdir.name for sdir in seats] == [row["seat"] for row in rows])
+    for sdir, row in zip(seats, rows, strict=True):
+        if row["state"] == "raw_captured":
+            _freeze_seat(root, entry, sdir, row)
+            journal.save(ticket, entry)
+    for sdir, row in zip(seats, rows, strict=True):
+        _quarantine_seat(sdir, row)
+        journal.save(ticket, entry)
+    journal.save(ticket, entry, phase="awaiting_disposition")
+
+
+def _source(origin, folder, path, span, digest):
+    return dict(origin=origin, file=path.relative_to(folder).as_posix(), file_sha256=digest, byte_range=span)
+
+
+def _ambiguous_emits(sdir, epoch, waiter_gen, origin, folder):
+    identity = {"epoch": epoch, "seat": sdir.name}
+    history = coord.read_unresolved_emits_history(sdir, **identity)
+    intent = coord.read_emit_intent(sdir, **identity)
+    records = [(row, "unresolved_emits.jsonl") for row in history]
+    if intent and intent["proposed_waiter_gen"] > waiter_gen:
+        iid = coord.compute_intent_id(intent)
+        if not any(row["intent_id"] == iid for row in history):
+            records.append((dict(intent, intent_id=iid), "emit_intent.json"))
+    records.sort(key=lambda item: (item[0]["proposed_waiter_gen"], item[0]["end_offset"], item[0]["intent_id"]))
+    for row, _ in records:
+        path = _log_path(sdir, row["file_role"])
+        yield dict(
+            seat=sdir.name, sources=[_source(origin, folder, path, row["byte_range"], row["file_sha256"])],
+            record_sha256=None, intent_id=row["intent_id"], message_ids=row["message_ids"],
+            reason="possibly_emitted_uncommitted",
+        )
+
+
+def _wake_ids(raw, epoch, seat):
+    try:
+        _, separator, body = raw.partition(b"] worklist: ")
+        check(separator, "corrupt_coordinator_seat_state")
+        value = io.decode(body)
+        ids = value["message_ids"]
+        check(type(value.get("v")) is int and value["v"] == 1 and value.get("bus_epoch") == epoch)
+        check(value.get("agent") == seat and value["delivery"] in ("directed", "broadcast"))
+        check(isinstance(value["inbox"], str) and bool(value["inbox"]))
+        check(value["delivery"] != "directed" or value["inbox"] == seat)
+        check(isinstance(ids, list) and 1 <= len(ids) <= 64 and all(type(n) is int and 0 < n < 2**63 for n in ids))
+        check(ids == sorted(set(ids)))
+        return ids
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise ManagedError("corrupt_coordinator_seat_state", Exit.REFUSED) from exc
+
+
+def _unconsumed_logs(sdir, folder, epoch, origin, logs, cursor):
+    role, offset = cursor
+    roles = ("rotated_1", "current_log") if role in ("sentinel", "rotated_1") else ("current_log",)
+    for name in roles:
+        path = _log_path(sdir, name)
+        end = logs[name].committed_size
+        start = offset if name == role else 0
+        if start == end:
+            continue
+        file_sha = io.digest(path)
+        with io.stream_shared_ro(path) as stream:
+            stream.seek(start)
+            while start < end:
+                line = stream.readline(min(end - start, 16385))
+                check(line.endswith(b"\n") and len(line) <= 16384, "corrupt_coordinator_seat_state")
+                stop = start + len(line)
+                yield dict(
+                    seat=sdir.name, sources=[_source(origin, folder, path, [start, stop], file_sha)],
+                    record_sha256=io.sha(line), intent_id=None, message_ids=_wake_ids(line, epoch, sdir.name),
+                    reason="unconsumed_committed_bytes",
+                )
+                start = stop
+
+
+def _seat_inventory(sdir, root, folder, epoch, origin, state, *, allow_drift):
+    db = sdir / "coordinator.sqlite3"
+    if state:
+        match(_digest_if_present(db) == state["db_post_sha256"])
+        if state["kind"] == "uninitialized_empty":
+            _check_uninitialized_seat(sdir)
+            return []
+        match(_seat_file_digests(sdir, include_db=False) == state["data_files"])
+    if not db.exists() or db.stat().st_size == 0:
+        _check_uninitialized_seat(sdir)
+        return []
+    with closing(coord.open_coordinator_ro(db)) as conn:
+        if origin == "export":
+            meta = dict(conn.execute("SELECT key,value FROM coordinator_meta"))
+            # Export payload identities are attested by manifest hashes after copying.
+            coord.verify_coordinator_meta(
+                meta, state_root=root, bus_epoch=epoch, seat=sdir.name,
+                bus_db_id=meta.get("bus_db_id", ""), allow_device_drift=True,
+            )
+        logs = _effective_logs(conn, sdir, allow_drift=allow_drift)
+        mapping = state["frozen_cursor_mapping"] if state else _cursor_mapping(
+            conn, sdir, logs, allow_drift=allow_drift
+        )
+        cursor = conn.execute("SELECT waiter_gen FROM consumer_cursors WHERE consumer_id=?",
+                              (coord.CONSUMER_ID,)).fetchone()
+    return [
+        *_unconsumed_logs(sdir, folder, epoch, origin, logs, mapping.get(coord.CONSUMER_ID, ["sentinel", 0])),
+        *_ambiguous_emits(sdir, epoch, cursor[0] if cursor else 0, origin, folder),
+    ]
+
+
+def _merge_custody(local, exported, same_epoch):
+    positions = defaultdict(deque)
+    for index, item in enumerate(exported):
+        positions[(item["seat"], item["intent_id"], item["record_sha256"])].append(index)
+    used = set()
+    items = []
+    for item in local:
+        matches = positions[(item["seat"], item["intent_id"], item["record_sha256"])]
+        if matches and same_epoch:
+            index = matches.popleft()
+            used.add(index)
+            items.append(dict(item, source="both", sources=item["sources"] + exported[index]["sources"]))
+        else:
+            items.append(dict(item, source="local"))
+    items.extend(dict(item, source="export") for index, item in enumerate(exported) if index not in used)
+    return items
+
+
+def _atomic_noclubber_publish(dest, data, op_id):
+    io.private(dest.parent)
+    return coord.atomic_noclubber_publish(dest, data, op_id)
+
+
+def _accept_disposition(entry, archive_dir, disposition, unresolved_sha):
+    expected = dict(
+        v=1, archive_id=entry["archive_id"], old_epoch=entry["dest_old_epoch"],
+        source_export_epoch=entry["source_export_epoch"], unresolved_sha256=unresolved_sha,
+        decision="acknowledge_and_re_enumerate_from_zero",
+    )
+    archived = archive_dir / "disposition.json"
+    coord.repair_same_op_alias(archived, entry["op_id"])
+    path = archived if os.path.lexists(archived) else disposition
+    try:
+        value = io.read(path) if path is not None else None
+        note = value.get("operator_note") if isinstance(value, dict) else None
+        check(
+            value == dict(expected, operator_note=note) and type(value["v"]) is int
+            and isinstance(note, str) and bool(note.strip()), "operator_disposition_required",
+        )
+    except (ValueError, OSError, RecursionError) as exc:
+        raise ManagedError("operator_disposition_required", Exit.REFUSED) from exc
+    raw = io.canonical(value)
+    if path == archived and disposition is not None and io.load(disposition) != raw:
+        raise ManagedError("archive_destination_conflict", Exit.OPERATION)
+    return _atomic_noclubber_publish(archived, raw, entry["op_id"])
+
+
+def _coordinator_files(root, folder, seats, export_seats, entry):
+    files = []
+    for origin, base, dirs in (("local", root, seats), ("export", folder, export_seats)):
+        for sdir in dirs:
+            for name, digest in _seat_file_digests(sdir).items():
+                path = sdir / name
+                files.append(dict(
+                    origin=origin, path=path.relative_to(base).as_posix(), sha256=digest,
+                    dest=f"coordinator/{origin}/{sdir.parent.name}/{sdir.name}/{name}", state="pending",
+                ))
+    for row in entry["coordinator_seats"]:
+        if row["pre_recovery_bak_path"]:
+            path = row["pre_recovery_bak_path"]
+            files.append(dict(origin="local", path=path, sha256=row["raw_journal_sha256"],
+                              dest=f"pre-recovery/{row['seat']}-journal.bak", state="pending"))
+    for row in entry["services_archive_entries"] or []:
+        files.append(dict(origin="service", path=row["path"], sha256=row["pre_sha256"],
+                          dest=row["path"], state="pending"))
+    return files
+
+
+def _inventory_disposition(root, folder, ticket, entry, seats, archive_dir, disposition):
+    old, exported_epoch = entry["dest_old_epoch"], entry["source_export_epoch"]
+    export_seats = _seat_dirs(folder / "coordinator" / coord.epoch16(exported_epoch))
+    local = [
+        item for sdir, row in zip(seats, entry["coordinator_seats"], strict=True)
+        for item in _seat_inventory(sdir, root, root, old, "local", row, allow_drift=entry["allow_device_drift"])
+    ]
+    exported = [
+        item for sdir in export_seats
+        for item in _seat_inventory(sdir, root, folder, exported_epoch, "export", None, allow_drift=True)
+    ]
+    items = _merge_custody(local, exported, old == exported_epoch)
+    unresolved_sha = disposition_sha = None
+    if items:
+        inventory = dict(v=1, archive_id=entry["archive_id"], old_epoch=old,
+                         source_export_epoch=exported_epoch, items=items)
+        raw = io.canonical(inventory)
+        digest = io.sha(raw)
+        match(entry.get("unresolved_sha256") in (None, digest))
+        journal.save(ticket, entry, unresolved_sha256=digest)
+        _atomic_noclubber_publish(root / "journal/unresolved-wakes.json", raw, entry["op_id"])
+        unresolved_sha = _atomic_noclubber_publish(archive_dir / "unresolved-wakes.json", raw, entry["op_id"])
+        disposition_sha = _accept_disposition(entry, archive_dir, disposition, digest)
+    files = _coordinator_files(root, folder, seats, export_seats, entry)
+    journal.save(ticket, entry, phase="archiving_coordinator", coordinator_files=files,
+                 unresolved_sha256=unresolved_sha, disposition_sha256=disposition_sha)
+
+
+def _archive_coordinator(root, folder, ticket, entry, archive_dir):
+    files = entry["coordinator_files"]
+    for row in files:
+        src = io.relative(folder if row["origin"] == "export" else root, row["path"])
+        dest = io.relative(archive_dir, row["dest"])
+        if row["state"] == "pending":
+            raw = _read_coordinator_file(src)
+            match(io.sha(raw) == row["sha256"])
+            _atomic_noclubber_publish(dest, raw, entry["op_id"])
+            row["state"] = "copied"
+            journal.save(ticket, entry)
+        coord.repair_same_op_alias(dest, entry["op_id"])
+        match(io.digest(dest) == row["sha256"])
+        io.sync_directory(dest.parent)
+        if row["state"] == "copied":
+            row["state"] = "verified"
+            journal.save(ticket, entry)
+    if files or entry["unresolved_sha256"]:
+        manifest = {
+            key: [{k: v for k, v in row.items() if k != "state"} for row in files if row["origin"] == origin]
+            for key, origin in (("local_files", "local"), ("export_files", "export"), ("services_files", "service"))
+        }
+        manifest.update(v=1, old_epoch=entry["dest_old_epoch"], source_export_epoch=entry["source_export_epoch"],
+                        unresolved_sha256=entry["unresolved_sha256"], disposition_sha256=entry["disposition_sha256"])
+        _atomic_noclubber_publish(archive_dir / "coordinator-manifest.json", io.canonical(manifest), entry["op_id"])
+    for row in files:
+        if row["origin"] == "export" or row["state"] == "retired":
+            continue
+        src = io.relative(root, row["path"])
+        if os.path.lexists(src):
+            match(_coordinator_file_digest(src) == row["sha256"])
+            _retire(io.remove, src)
+        row["state"] = "retired"
+        journal.save(ticket, entry)
+
+
+def _retire(operation, *args):
+    try:
+        if os.name == "nt":
+            io.windows_retry(operation, *args)
+        else:
+            operation(*args)
+    except OSError as exc:
+        raise ManagedError("coordinator_archive_retry_required", Exit.OPERATION) from exc
+
+
+def _restore_coordinator(root, folder, ticket, entry, disposition):
+    old = entry["dest_old_epoch"]
+    epoch_dir = coord.coordinator_root(root) / coord.epoch16(old) if old else None
+    archive_dir = io.relative(root, f"archives/{entry['archive_id']}")
+    with ExitStack() as locks:
+        seats = _lock_old_coordinator(locks, root, epoch_dir)
+        if entry["phase"] == "quarantining_coordinator":
+            _run_quarantine(root, ticket, entry, seats)
+        if entry["phase"] == "awaiting_disposition":
+            _inventory_disposition(root, folder, ticket, entry, seats, archive_dir, disposition)
+        _archive_coordinator(root, folder, ticket, entry, archive_dir)
+    for sdir in seats:
+        for name in (".writer.lock", ".waiter.lock"):
+            path = sdir / name
+            if os.path.lexists(path):
+                _retire(io.remove, path)
+        _retire(sdir.rmdir)
+    if epoch_dir is not None and epoch_dir.exists():
+        _retire(epoch_dir.rmdir)
+    unresolved = root / "journal/unresolved-wakes.json"
+    if entry["unresolved_sha256"] and os.path.lexists(unresolved):
+        match(io.digest(unresolved) == entry["unresolved_sha256"])
+        _retire(io.remove, unresolved)
+    plan_archive(root, ticket, entry, old)
+
+
+def _handoff_profile(root, profile, current, entry):
+    if not entry:
+        return current if current else profile
+    live = root / "profile.json"
+    if live.exists():
+        digest = io.digest(live)
+        match(digest in (entry["old_sha256"], entry["new_sha256"]))
+        return io.read(live)
+    match(entry["old_sha256"] is None)
+    return profile
+
+
+def restore(root, manifest, reconcile, inventory, *, apply=False, disposition=None):
     """Inventory is the offline operator's independent export-id to digest map."""
     schema.preflight(root / "bus.db")
     first, _ = _verify(root, manifest, inventory)
@@ -354,6 +1062,7 @@ def restore(root, manifest, reconcile, inventory, *, apply=False):
     ticket = root / "journal/maintenance.json"
     receipt = root / "journal" / ("restored-" + pair[-1] + ".json")
     entry = journal.pending(ticket, {"restore"}, pair=pair)
+    current = None
     if not entry:
         current = _destination(root, profile, reconcile.parent)
         if receipt.exists():
@@ -366,24 +1075,34 @@ def restore(root, manifest, reconcile, inventory, *, apply=False):
     io.reserve(root, io.inspect_parent(Path(profile["audit_checkpoint_dir"])))
     if not apply:
         return dict(changed=False, planned=True)
-    with io.lease(root / ".maintenance.lock"), io.lease(root / ".generation.lock"):
+    with (
+        io.lease(root / ".maintenance.lock"),
+        io.lease(root / ".generation.lock"),
+        io.lease(root / ".service.lock"),
+        io.lease(root / ".service_runtime.lock"),
+    ):
         match(journal.pending(ticket, {"restore"}, pair=pair) == entry)
+        service_files = _service_handoff_check(
+            root, _handoff_profile(root, profile, current, entry), entry
+        )
         if not entry:
             match(_destination(root, profile, reconcile.parent) == current)
             for key in paths.DIRECTORIES:
                 io.private(root / key)
             io.private(Path(profile["audit_checkpoint_dir"]))
+            old = current["bus_epoch"] if current else None
             profile["bus_epoch"] = secrets.token_hex(16)
             entry = journal.intent(
-                "restore",
-                "archiving_prior_epoch",
-                profile=profile,
-                pair=pair,
+                "restore", "quarantining_coordinator", profile=profile, pair=pair,
                 old_sha256=io.digest(root / "profile.json") if current else None,
-                new_sha256=io.sha(io.canonical(profile)),
-                changes=_changes(root, final),
+                new_sha256=io.sha(io.canonical(profile)), changes=_changes(root, final),
+                archive_id=_archive_id(old), dest_old_epoch=old, source_export_epoch=final["bus_epoch"],
+                allow_device_drift=bool(final.get("coordinator_device_drift", False)),
+                coordinator_seats=None, services_archive_entries=service_files,
             )
-            plan_archive(root, ticket, entry, current["bus_epoch"] if current else None)
+            journal.save(ticket, entry)
+        if entry["phase"] in journal.RESTORE_COORDINATOR_PHASES:
+            _restore_coordinator(root, reconcile.parent, ticket, entry, Path(disposition) if disposition else None)
         match(entry["new_sha256"] == io.sha(io.canonical(entry["profile"])))
         match(entry["profile"] == dict(profile, bus_epoch=entry["profile"]["bus_epoch"]))
         if entry["phase"] == "archiving_prior_epoch":

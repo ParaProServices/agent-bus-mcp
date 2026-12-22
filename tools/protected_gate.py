@@ -20,9 +20,32 @@ import run_matrix as matrix
 from _archive import inspect_archive_file
 from check_contract import canonical, digest, read, require
 
-DELTA = "tests/contracts/v030-delta.json"
+DELTA = "tests/contracts/v031-delta.json"
 ROOT = Path(__file__).resolve().parents[1]
-SELECT = "T02,T03::test_actual_old_wheel,T03::test_schema_equality_v022"
+SELECT_COMMON = (
+    *matrix.select("T02,T03::test_actual_old_wheel,T03::test_schema_equality_v022"),
+    "tests/test_v031_coordinator.py::test_coordinator_identity_lock_errors_and_multiseat_barrier",
+    "tests/test_v031_restore.py::test_backup_non_destructive_byte_identical",
+    "tests/test_v031_restore.py::test_restore_crash_resumable_disposition_and_service_lock",
+    "tests/test_v031_watch.py::test_watch_cli_once_stale_takeover_and_standby",
+    "tests/test_v031_delivery.py::test_identity_rotation_two_phase_and_whole_effect_waiter",
+    "tests/test_v031_transport.py::test_prd_1575_transport_abort_and_negative_controls",
+    "tests/test_v031_delivery.py::test_g1_g2_ack_status_and_legacy_controls",
+    "tests/test_v031_doctor.py::test_doctor_candidate_cadence_and_service_matrix",
+)
+SELECT_SERVICE = (
+    "tests/test_v031_service.py::test_supervise_lifecycle_stop_latch_and_conflict",
+    "tests/test_v031_service.py::test_service_readiness_rollback_restore_handoff_and_xml",
+)
+SELECT_WINDOWS = (
+    *SELECT_COMMON, *SELECT_SERVICE,
+    "tests/test_v031_tether.py::test_win_atomic_job_overlapped_ack_and_blocked_stdout",
+)
+SELECT_LINUX = (
+    *SELECT_COMMON, *SELECT_SERVICE,
+    "tests/test_v031_tether.py::test_linux_sole_reaper_retained_zombie_killpg",
+)
+SELECT_BY_MODE = {"sealed": SELECT_WINDOWS, "paired": SELECT_LINUX}
 BUILD = "main-build.json"
 SCAN = "denylist-scan.json"
 SCHEMA_ROWS = "t03-schema-rows.json"
@@ -36,11 +59,29 @@ MAX_JUNIT = 1 << 20
 RELAY_FILES = (
     "tools/check_contract.py",
     "tools/receipts.py",
+    "tools/protected_gate.py",
+    "tools/run_matrix.py",
+    "tools/quality.py",
+    "tools/_archive.py",
     "tools/requirements-uv0580.lock",
     "tests/conftest.py",
     "tests/_v030_fixtures.py",
     "tests/test_v030_schema.py",
     "tests/test_v030_contract.py",
+    "tests/test_v030_client.py",
+    "tests/test_v030_distribution.py",
+    "tests/test_v030_generation.py",
+    "tests/test_v030_restore.py",
+    "tests/test_v031_coordinator.py",
+    "tests/test_v031_delivery.py",
+    "tests/test_v031_doctor.py",
+    "tests/test_v031_restore.py",
+    "tests/test_v031_service.py",
+    "tests/test_v031_tether.py",
+    "tests/test_v031_transport.py",
+    "tests/test_v031_watch.py",
+    "tests/contracts/coverage.json",
+    "tests/contracts/v030-delta.json",
 )
 
 
@@ -271,7 +312,8 @@ def scan(folder, custody, relay):
         [*files.items(), *entries, (wheel.name, wheel.read_bytes()), (BUILD, canonical(doc)), *commits],
     )
     bind_wheel(entries, files, wheel.name)
-    relay.mkdir()
+    relay.mkdir(exist_ok=True)
+    require(not any(relay.iterdir()), "relay directory is not empty")
     bundle = relay / "P6"
     bundle.mkdir()
     delta = json.loads(files[DELTA])
@@ -300,9 +342,9 @@ def scan(folder, custody, relay):
     (relay / "identity.json").write_bytes(canonical(expected))
     (relay / SCAN).write_bytes(canonical(receipts.scan_receipt(expected, len(forbidden), scanned, control)))
     for name in RELAY_FILES:
-        (relay / name).parent.mkdir(exist_ok=True)
+        (relay / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, relay / name)
-    (relay / "tests/contracts").mkdir()
+    (relay / "tests/contracts").mkdir(parents=True, exist_ok=True)
     (relay / DELTA).write_bytes(files[DELTA])
     Path(os.environ["GITHUB_OUTPUT"]).open("a").write("identity=" + seal(relay) + "\n")
 
@@ -316,11 +358,13 @@ def junit(path):
     return ElementTree.fromstring(raw)
 
 
-def tests(raw):
+def tests(raw, mode):
+    selected = SELECT_BY_MODE[mode]
     rows = junit(raw / "tests.xml").findall(".//testcase")
-    require(len(rows) == 8 and not any(len(row) for row in rows), "incomplete qualification")
+    require(len(rows) == len(selected) and not any(len(row) for row in rows), "incomplete qualification")
     require(
-        {r.attrib["name"] for r in rows} == {n.split("::")[-1] for n in matrix.select(SELECT)},
+        {(r.attrib["classname"], r.attrib["name"]) for r in rows}
+        == {tuple(n.replace(".py::", "::").replace("/", ".").split("::")) for n in selected},
         "wrong tests",
     )
     # A test name is a claim. The schema verdict is recomputed here from the uploaded rows.
@@ -429,7 +473,7 @@ def evidence(relay, raw, out):
         folder = raw / mode
         require(read(folder / "binding.json") == dict(approval, mode=mode), "stale evidence")
         contract.review(folder, delta)
-        tests(folder)
+        tests(folder, mode)
         matrix.record(writer, mode, "pass", {file.name: digest(file) for file in folder.iterdir()})
     writer.finish(exit_status=0, signature=matrix.sign(writer, os.environ["RECEIPT_SIGNING_KEY"]))
     require(not receipts.verify_receipt_file(path, profile="protected"), "signature")

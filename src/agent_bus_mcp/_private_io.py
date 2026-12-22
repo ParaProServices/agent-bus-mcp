@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """File operations inside a private, owner-controlled directory."""
 
+import errno
 import hashlib
 import json
 import os
+import random
 import secrets
 import shutil
 import stat
@@ -164,7 +166,7 @@ def identity(path):
     return info
 
 
-def stream(path, mode="rb"):
+def stream(path, mode="rb", *, deadline=None):
     safe(path)
     write = mode != "rb"
     create = mode == "xb"
@@ -172,7 +174,7 @@ def stream(path, mode="rb"):
         if not create:
             identity(path)
         if os.name == "nt":
-            fd = win.descriptor(path, write, create, host=path == _host.get())
+            fd = win.descriptor(path, write, create, host=path == _host.get(), deadline=deadline)
         else:
             flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
             if create:
@@ -260,18 +262,7 @@ def move(src, dst, *, overwrite=False):
         elif os.name == "nt":
             # Windows readers open handles without FILE_SHARE_DELETE, so os.replace can
             # hit a brief sharing violation (WinError 5/32) during concurrent reads.
-            for attempt in range(10):
-                try:
-                    os.replace(src, dst)
-                    break
-                except PermissionError as exc:
-                    if (
-                        not overwrite
-                        or getattr(exc, "winerror", None) not in (5, 32)
-                        or attempt == 9
-                    ):
-                        raise
-                    time.sleep(0.01 * (attempt + 1))
+            windows_retry(os.replace, src, dst)
         else:
             os.replace(src.name, dst.name, src_dir_fd=a, dst_dir_fd=b)
             os.fsync(b)
@@ -305,13 +296,30 @@ def persist(path, obj):
     replace(path, canonical(obj))
 
 
+def windows_retry(operation, *args, deadline=None, **kwargs):
+    delays = (0.025, 0.05, 0.1, 0.2, 0.4)
+    for delay in (*delays, None):
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            sharing = winerror in (5, 32, 33) or winerror is None and exc.errno == errno.EACCES
+            if not sharing or delay is None:
+                raise
+            if deadline is not None:
+                remaining = deadline - time.perf_counter()
+                if remaining <= delay:
+                    raise
+            time.sleep(delay)
+
+
 def busy(path):
     if not path.exists():
         return False
     try:
         _lock(path).close()
     except ManagedError as exc:
-        if isinstance(exc.__cause__, (BlockingIOError, PermissionError)):
+        if exc.exit_code == Exit.CONFLICT:
             return True
         raise
     return False
@@ -325,8 +333,43 @@ def lease(path):
     return _lock(path)
 
 
-def _lock(path):
-    f = stream(path, "r+b")
+def lease_retry(path, *, deadline, create_file=True, step_min_s=0.005, step_max_s=0.020):
+    """Acquire an advisory OS lock with jittered bounded retry up to perf_counter deadline."""
+    if create_file and not path.exists():
+        try:
+            create(path)
+        except FileExistsError:
+            pass
+    while True:
+        try:
+            return _lock(path, deadline=deadline)
+        except ManagedError as exc:
+            if exc.exit_code != Exit.CONFLICT:
+                raise
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                raise
+            time.sleep(min(rem, random.uniform(step_min_s, step_max_s)))
+
+
+def _is_lock_contention(exc):
+    if isinstance(exc, BlockingIOError):
+        return True
+    if os.name == "nt":
+        winerr = getattr(exc, "winerror", None)
+        return winerr in (32, 33) or winerr is None and exc.errno in (errno.EACCES, errno.EAGAIN)
+    return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+
+
+def _lock(path, *, deadline=None):
+    try:
+        f = stream(path, "r+b") if deadline is None else stream(path, "r+b", deadline=deadline)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) in (32, 33):
+            raise ManagedError(Evidence.CONFLICT, Exit.CONFLICT) from exc
+        raise ManagedError("lock_io_error", Exit.OPERATION) from exc
     try:
         if os.name == "nt":
             win.lock(f.fileno())
@@ -337,7 +380,27 @@ def _lock(path):
         return f
     except OSError as exc:
         f.close()
-        raise ManagedError(Evidence.CONFLICT, Exit.CONFLICT) from exc
+        if _is_lock_contention(exc):
+            raise ManagedError(Evidence.CONFLICT, Exit.CONFLICT) from exc
+        raise ManagedError("lock_io_error", Exit.OPERATION) from exc
+
+
+def stream_shared_ro(path, *, sqlite_journal=False):
+    """Open regular single-link owner-private file read-only allowing concurrent replace on Windows."""
+    safe(path)
+    check(not sqlite_journal or path.name == "coordinator.sqlite3-journal")
+    with pinned(path.parent) as parent:
+        identity(path)
+        if os.name == "nt":
+            fd = win.descriptor_shared_ro(path, sqlite_journal=sqlite_journal)
+        else:
+            fd = os.open(path.name, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, dir_fd=parent)
+        try:
+            check(os.path.samestat(os.fstat(fd), identity(path)), "unstable handle")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
 
 
 def reserve(*paths):
