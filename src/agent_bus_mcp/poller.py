@@ -634,6 +634,26 @@ def _unacked_or_doubtful(
     return emit
 
 
+def _read_directed_page(
+    client: IdOnlyBusClient, agent: str, since_id: int, *, deadline: float
+) -> list[int]:
+    reply = client.read_inbox_ids(
+        agent, since_id=since_id, limit=_PAGE_LIMIT, deadline=deadline
+    )
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
+    if reply.get("agent") != agent:
+        raise ValueError("read_inbox_ids answered for a different inbox")
+    page_ids = reply.get("ids")
+    if (
+        not isinstance(page_ids, list)
+        or len(page_ids) > _PAGE_LIMIT
+        or not all(type(i) is int and i > 0 for i in page_ids)
+    ):
+        raise ValueError("read_inbox_ids returned malformed ids")
+    return page_ids
+
+
 def poll_once(
     *,
     client: IdOnlyBusClient,
@@ -683,20 +703,7 @@ def poll_once(
         for _ in range(_MAX_PAGES):
             if _stopped():
                 break
-            reply = client.read_inbox_ids(
-                agent, since_id=cursor, limit=_PAGE_LIMIT, deadline=directed_deadline
-            )
-            if not isinstance(reply, dict) or reply.get("ok") is not True:
-                raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
-            if reply.get("agent") != agent:
-                raise ValueError("read_inbox_ids answered for a different inbox")
-            page_ids = reply.get("ids")
-            if (
-                not isinstance(page_ids, list)
-                or len(page_ids) > _PAGE_LIMIT
-                or not all(type(i) is int and i > 0 for i in page_ids)
-            ):
-                raise ValueError("read_inbox_ids returned malformed ids")
+            page_ids = _read_directed_page(client, agent, cursor, deadline=directed_deadline)
             if not page_ids:
                 break
             page = sorted(set(page_ids))
@@ -932,16 +939,33 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    exit_wake._utf8_streams()
-    try:
-        args = _parse_args(argv)
-    except SystemExit as exc:
-        return EXIT_OK if exc.code == 0 else EXIT_USAGE
+def _distinct_poller_paths(log_path: Path, lock_path: Path, state_path: Path) -> bool:
+    # Each file is replaced or appended to on its own schedule: a checkpoint saved over the
+    # log would erase the wake line it was written after, so no two may be the same file.
+    # Rotation replaces <log>.1, so that path is reserved too.
+    seen_paths: dict[str, str] = {}
+    for flag, p in (
+        ("--log", log_path),
+        ("the rotated log", Path(str(log_path) + ".1")),
+        ("--lock", lock_path),
+        ("--state", state_path),
+        ("the instance lock", Path(str(lock_path) + ".instance")),
+    ):
+        key = os.path.normcase(os.path.realpath(p))
+        if key in seen_paths:
+            print(
+                f"[buspoller] {seen_paths[key]} and {flag} name the same file: {p}",
+                file=sys.stderr,
+            )
+            return False
+        seen_paths[key] = flag
+    return True
 
+
+def _valid_options(args: argparse.Namespace) -> bool:
     if not _valid_agent_name(args.agent):
         print(f"[buspoller] invalid agent name: {args.agent!r}", file=sys.stderr)
-        return EXIT_USAGE
+        return False
     # isfinite first: nan fails every comparison, so it passed both bounds, and an infinite
     # timeout gives no finite socket budget.
     if not (
@@ -955,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
             f"number from {MIN_TIMEOUT_S:g} to {MAX_TIMEOUT_S:g}",
             file=sys.stderr,
         )
-        return EXIT_USAGE
+        return False
     # 0 is the documented "off" for rotation and the alert; a negative value only ever
     # meant "off" by accident, and --max-polls 0 still ran a cycle (review N3).
     if (
@@ -967,6 +991,17 @@ def main(argv: list[str] | None = None) -> int:
             "[buspoller] --max-log-bytes and --fail-threshold must be >= 0 and --max-polls >= 1",
             file=sys.stderr,
         )
+        return False
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    exit_wake._utf8_streams()
+    try:
+        args = _parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_OK if exc.code == 0 else EXIT_USAGE
+    if not _valid_options(args):
         return EXIT_USAGE
 
     try:
@@ -985,32 +1020,15 @@ def main(argv: list[str] | None = None) -> int:
     log_path = Path(args.log) if args.log else (bus_dir / f"buswatch-{args.agent}-tethered.log")
     lock_path = Path(args.lock) if args.lock else (bus_dir / f"buswatch-{args.agent}.lock")
     state_path = Path(args.state) if args.state else (bus_dir / f"buswatch-{args.agent}.state.json")
-    # Each file is replaced or appended to on its own schedule: a checkpoint saved over the
-    # log would erase the wake line it was written after, so no two may be the same file.
-    # Rotation replaces <log>.1, so that path is reserved too.
-    seen_paths: dict[str, str] = {}
-    for flag, p in (
-        ("--log", log_path),
-        ("the rotated log", Path(str(log_path) + ".1")),
-        ("--lock", lock_path),
-        ("--state", state_path),
-        ("the instance lock", Path(str(lock_path) + ".instance")),
-    ):
-        key = os.path.normcase(os.path.realpath(p))
-        if key in seen_paths:
-            print(
-                f"[buspoller] {seen_paths[key]} and {flag} name the same file: {p}",
-                file=sys.stderr,
-            )
-            return EXIT_USAGE
-        seen_paths[key] = flag
+    if not _distinct_poller_paths(log_path, lock_path, state_path):
+        return EXIT_USAGE
 
     broadcast_list: list[str] = list(args.broadcast_inbox or [])
     if args.include_broadcast:
         default_machine = os.environ.get("AGENT_BUS_MACHINE_INBOX", "fleet-primary").strip()
         if default_machine and default_machine not in broadcast_list:
             broadcast_list.append(default_machine)
-    broadcast_inboxes = tuple(dict.fromkeys(b.strip() for b in broadcast_list if b.strip()))
+    broadcast_inboxes = tuple(dict.fromkeys(filter(None, (b.strip() for b in broadcast_list))))
     for b_inbox in broadcast_inboxes:
         if not _valid_agent_name(b_inbox):
             print(f"[buspoller] invalid broadcast inbox name: {b_inbox!r}", file=sys.stderr)

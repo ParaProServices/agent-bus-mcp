@@ -522,18 +522,18 @@ def read_extent(path, identity, offset, epoch, seat, machine):
         stream.seek(offset)
         raw = stream.read(min(262144, identity.committed_size - offset))
     lines = raw.split(b"\n")
+    tail = lines.pop()
     if (
-        raw
-        and lines[-1]
+        tail
         and (
             offset + len(raw) == identity.committed_size
-            or not lines[:-1]
-            or len(lines[-1]) >= MAX_RAW_WAKE_LINE_BYTES
+            or not lines
+            or len(tail) >= MAX_RAW_WAKE_LINE_BYTES
         )
     ):
         raise _corrupt()
     extent = []
-    for line in lines[:-1]:
+    for line in lines:
         offset += len(line) + 1
         extent.append((offset, parse_line(line + b"\n", epoch, seat, machine)))
     return extent

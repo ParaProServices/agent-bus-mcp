@@ -30,15 +30,7 @@ DEFAULT_MAX_C901 = 35
 POLICY_NAMES = ("privacy-allowlist.toml", "privacy-rules.toml", "quality.py", "vulture_whitelist.py")
 POLICY_LEDGER = "vulture-ledger.json"
 VULTURE_SCOPES = ("src/", "plugins/")
-BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {
-    ("src/agent_bus_mcp/auth_admin.py", "_validate_and_mint"): 36,
-    ("src/agent_bus_mcp/auth_server.py", "AuthKeyStore._parse_entries"): 51,
-    ("src/agent_bus_mcp/auth_server.py", "AuthenticatedBusInstance._build_mcp"): 325,
-    ("src/agent_bus_mcp/auth_server.py", "AuthenticatedBusInstance._build_mcp.send_message"): 39,
-    ("src/agent_bus_mcp/auth_server.py", "AuthenticatedBusInstance._build_mcp.read_inbox"): 55,
-    ("src/agent_bus_mcp/poller.py", "poll_once"): 37,
-    ("src/agent_bus_mcp/poller.py", "main"): 36,
-}
+BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {}
 
 FindingKey = tuple[str, str, str, int, str]
 

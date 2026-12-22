@@ -969,6 +969,20 @@ def _confirm_unread(
         pause = min(pause * 2, CONFIRM_RETRY_MAX_S)
 
 
+def _waiter_args(exe: str, cfg: Config, wait_s: float) -> list[str]:
+    argv = [exe, "--seat", cfg.seat, "--bus-url", cfg.bus_url]
+    if cfg.bus_dir:
+        # One token: a separate value that starts with "-" would parse as an option.
+        argv += [f"--bus-dir={cfg.bus_dir}"]
+    # The hook confirms unread IDs itself. The waiter's default checks call the bus
+    # and the broadcast filter also fetches subjects.
+    argv += [
+        "--owner-pid", str(os.getpid()), "--max-wait", f"{wait_s:.0f}",
+        "--no-exit-summary", "--no-ack-filter", "--no-broadcast-filter",
+    ]
+    return argv
+
+
 def wake(
     raw: bytes,
     env: Mapping[str, str],
@@ -1052,15 +1066,7 @@ def wake(
                     return wake_session(ids, truncated)
             priming = not primed
             wait_s = min(left, ARM_PRIME_S) if priming else left
-            argv = [exe, "--seat", cfg.seat, "--bus-url", cfg.bus_url]
-            if cfg.bus_dir:
-                # One token: a separate value that starts with "-" would parse as an option.
-                argv += [f"--bus-dir={cfg.bus_dir}"]
-            argv += ["--owner-pid", str(os.getpid()), "--max-wait", f"{wait_s:.0f}"]
-            # No bus call from the waiter: its exit summary, ack filter and broadcast filter
-            # each read the bus, and the broadcast filter reads subjects. The hook's own
-            # read_inbox_ids check below decides every wake.
-            argv += ["--no-exit-summary", "--no-ack-filter", "--no-broadcast-filter"]
+            argv = _waiter_args(exe, cfg, wait_s)
             rc = run_waiter(argv, wait_s + WAKE_MARGIN_S / 2)
             if priming:
                 # Done only once the waiter has saved a cursor: a waiter that could not
