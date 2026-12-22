@@ -319,6 +319,8 @@ class _Supervisor:
             str(self.opts.get("interval", 5)),
             "--max-log-bytes",
             str(self.opts.get("max_log_bytes", 262144)),
+            "--executable",
+            self.meta.get("executable") or "",
             "--version",
             self.meta.get("version") or "",
             "--installed-sha256",

@@ -1039,6 +1039,18 @@ def _restore_coordinator(root, folder, ticket, entry, disposition):
     plan_archive(root, ticket, entry, old)
 
 
+def _handoff_profile(root, profile, current, entry):
+    if not entry:
+        return current if current else profile
+    live = root / "profile.json"
+    if live.exists():
+        digest = io.digest(live)
+        match(digest in (entry["old_sha256"], entry["new_sha256"]))
+        return io.read(live)
+    match(entry["old_sha256"] is None)
+    return profile
+
+
 def restore(root, manifest, reconcile, inventory, *, apply=False, disposition=None):
     """Inventory is the offline operator's independent export-id to digest map."""
     schema.preflight(root / "bus.db")
@@ -1050,6 +1062,7 @@ def restore(root, manifest, reconcile, inventory, *, apply=False, disposition=No
     ticket = root / "journal/maintenance.json"
     receipt = root / "journal" / ("restored-" + pair[-1] + ".json")
     entry = journal.pending(ticket, {"restore"}, pair=pair)
+    current = None
     if not entry:
         current = _destination(root, profile, reconcile.parent)
         if receipt.exists():
@@ -1069,7 +1082,9 @@ def restore(root, manifest, reconcile, inventory, *, apply=False, disposition=No
         io.lease(root / ".service_runtime.lock"),
     ):
         match(journal.pending(ticket, {"restore"}, pair=pair) == entry)
-        service_files = _service_handoff_check(root, current if not entry and current else profile, entry)
+        service_files = _service_handoff_check(
+            root, _handoff_profile(root, profile, current, entry), entry
+        )
         if not entry:
             match(_destination(root, profile, reconcile.parent) == current)
             for key in paths.DIRECTORIES:
