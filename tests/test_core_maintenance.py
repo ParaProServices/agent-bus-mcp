@@ -250,8 +250,16 @@ def test_4_facade_task_reply_requires_assigned_task(
                     5,
                 )
                 assert ok_rep["ok"] is True
+                with inst._conn() as c:
+                    assigned_row = c.execute(
+                        "SELECT last_seen FROM presence WHERE agent=?", ("seat-assigned",)
+                    ).fetchone()
+                    other_before = c.execute(
+                        "SELECT last_seen FROM presence WHERE agent=?", ("seat-other",)
+                    ).fetchone()
+                assert assigned_row is not None and assigned_row[0] is not None
 
-                # Unassigned seat is still refused.
+                # Unassigned seat is still refused and its presence does not move.
                 bad_rep = await _rpc_call(
                     client,
                     tok_other,
@@ -266,6 +274,11 @@ def test_4_facade_task_reply_requires_assigned_task(
                     6,
                 )
                 assert bad_rep == {"ok": False, "error": "forbidden_facade_reply"}
+                with inst._conn() as c:
+                    other_after = c.execute(
+                        "SELECT last_seen FROM presence WHERE agent=?", ("seat-other",)
+                    ).fetchone()
+                assert other_after == other_before
 
     try:
         asyncio.run(_run())
@@ -472,6 +485,111 @@ def test_8_auth_admin_audit_rows_without_secrets(tmp_path: Path) -> None:
     records = auth_server.AuthKeyStore.read_records(reg)
     for secret in [tok1, tok2, *[r["secret_sha256"] for r in records]]:
         assert secret not in raw_audit
+
+
+def test_8b_auth_admin_unusable_audit_log_fails_before_mutation_and_write_error_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Unusable audit log (directory at audit_log_path) prevents mint, rotate, and revoke
+    #    from mutating registry bytes or creating credential folders.
+    reg_dir = tmp_path / "blocked"
+    out_parent = tmp_path / "creds"
+    auth_admin._ensure_private_directory(reg_dir)
+    auth_admin._ensure_private_directory(out_parent)
+    reg = reg_dir / "auth_keys.json"
+    audit_path = auth_admin.audit_log_path(reg)
+
+    # Mint one valid key first so rotate and revoke have a target record.
+    out_init = out_parent / "out_init"
+    assert (
+        auth_admin.main(
+            [
+                "--registry",
+                str(reg),
+                "mint",
+                "--seat",
+                "seat-x",
+                "--expires-in",
+                "30d",
+                "--output-dir",
+                str(out_init),
+            ]
+        )
+        == 0
+    )
+    kid_init = auth_server.AuthKeyStore.read_records(reg)[0]["key_id"]
+    audit_path.unlink()
+    audit_path.mkdir()  # Unusable audit log path (directory, not a regular file)
+
+    before_bytes = reg.read_bytes()
+    out_mint = out_parent / "out_mint_blocked"
+    rc_mint = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "seat-y",
+            "--expires-in",
+            "30d",
+            "--output-dir",
+            str(out_mint),
+        ]
+    )
+    assert rc_mint != 0
+    assert reg.read_bytes() == before_bytes
+    assert not out_mint.exists()
+
+    out_rot = out_parent / "out_rot_blocked"
+    rc_rot = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "rotate",
+            "--seat",
+            "seat-x",
+            "--expires-in",
+            "30d",
+            "--output-dir",
+            str(out_rot),
+        ]
+    )
+    assert rc_rot != 0
+    assert reg.read_bytes() == before_bytes
+    assert not out_rot.exists()
+
+    rc_rev = auth_admin.main(["--registry", str(reg), "revoke", "--key-id", kid_init])
+    assert rc_rev != 0
+    assert reg.read_bytes() == before_bytes
+    capsys.readouterr()
+
+    # 2. If writing the audit row fails AFTER registry update, stderr emits a distinct message.
+    audit_path.rmdir()
+    real_write = auth_admin.os.write
+
+    def _fail_audit_write(fd: int, data: bytes) -> int:
+        if b'"event":"key_mint"' in data:
+            raise OSError("simulated disk full")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(auth_admin.os, "write", _fail_audit_write)
+    out_fail = out_parent / "out_write_fail"
+    rc_fail = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "seat-z",
+            "--expires-in",
+            "30d",
+            "--output-dir",
+            str(out_fail),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert rc_fail == 1
+    assert "Registry updated, but writing the admin audit log failed" in err
 
 
 # 9. Non-ASCII sender names (e.g. Cyrillic homoglyphs of reserved names) are rejected.

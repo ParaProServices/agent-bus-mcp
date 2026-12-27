@@ -506,6 +506,10 @@ def _validate_and_mint(
     return record["key_id"], all_records
 
 
+class AuthAdminAuditWriteError(OSError):
+    """Raised when the registry changed but writing the admin audit row failed."""
+
+
 def audit_log_path(registry: Path) -> Path:
     """Return the private JSONL audit log path stored alongside a key registry."""
     return registry.parent / "auth-admin-audit.jsonl"
@@ -520,19 +524,40 @@ def _current_actor() -> str:
     return cleaned or "unknown"
 
 
-def _append_admin_audit(
-    registry: Path,
+@contextlib.contextmanager
+def _open_admin_audit_handle(registry: Path) -> Iterator[tuple[Path, int]]:
+    """Open and verify the private JSONL audit log BEFORE mutating the registry."""
+    log_path = audit_log_path(registry)
+    _ensure_private_directory(log_path.parent)
+    if log_path.is_symlink():
+        raise OSError(f"refusing symlink audit log path: {log_path}")
+    flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(log_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"audit log path is not a regular file: {log_path}")
+        if os.name == "nt":
+            auth_client.protect_windows_path(log_path, is_dir=False)
+        else:
+            os.chmod(log_path, 0o600)
+        yield log_path, fd
+    finally:
+        os.close(fd)
+
+
+def _write_admin_audit_row(
+    fd: int,
+    log_path: Path,
     *,
     event: str,
     record: dict[str, Any],
     now: float,
     previous_key_id: str | None = None,
 ) -> Path:
-    """Append one secret-free JSONL audit row for a key lifecycle mutation."""
-    log_path = audit_log_path(registry)
-    _ensure_private_directory(log_path.parent)
-    if log_path.is_symlink():
-        raise OSError(f"refusing symlink audit log path: {log_path}")
+    """Write and fsync one secret-free JSONL audit row to an already-open handle."""
     row = {
         "ts": now,
         "ts_utc": _format_ts(now),
@@ -548,22 +573,11 @@ def _append_admin_audit(
         "actor": _current_actor(),
     }
     payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-    flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(str(log_path), flags, 0o600)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"audit log path is not a regular file: {log_path}")
         os.write(fd, payload)
         os.fsync(fd)
-    finally:
-        os.close(fd)
-    if os.name == "nt":
-        auth_client.protect_windows_path(log_path, is_dir=False)
-    else:
-        os.chmod(log_path, 0o600)
+    except OSError as exc:
+        raise AuthAdminAuditWriteError(f"failed writing admin audit log: {log_path}") from exc
     return log_path
 
 
@@ -576,23 +590,26 @@ def _mint_service(
         now=now,
         required=True,
     )
-    key_id, all_records = _validate_and_mint(
-        registry=args.registry,
-        records=records,
-        seat=args.seat,
-        scope="service",
-        client_class="service",
-        machine=server._default_machine_from_env(),
-        roles=[],
-        allowed_tools=list(args.allow_tool),
-        allowed_threads=None,
-        allowed_channels=[],
-        allowed_recipients=[],
-        expires_at=expires_at,
-        output_dir=args.output_dir,
-        now=now,
-    )
-    _append_admin_audit(args.registry, event="key_mint_service", record=all_records[-1], now=now)
+    with _open_admin_audit_handle(args.registry) as (log_path, audit_fd):
+        key_id, all_records = _validate_and_mint(
+            registry=args.registry,
+            records=records,
+            seat=args.seat,
+            scope="service",
+            client_class="service",
+            machine=server._default_machine_from_env(),
+            roles=[],
+            allowed_tools=list(args.allow_tool),
+            allowed_threads=None,
+            allowed_channels=[],
+            allowed_recipients=[],
+            expires_at=expires_at,
+            output_dir=args.output_dir,
+            now=now,
+        )
+        _write_admin_audit_row(
+            audit_fd, log_path, event="key_mint_service", record=all_records[-1], now=now
+        )
     return key_id
 
 
@@ -605,23 +622,26 @@ def _mint_general(
         now=now,
         required=(args.scope == "service"),
     )
-    key_id, all_records = _validate_and_mint(
-        registry=args.registry,
-        records=records,
-        seat=args.seat,
-        scope=args.scope,
-        client_class=args.client_class,
-        machine=args.machine,
-        roles=list(args.role or ()),
-        allowed_tools=list(args.allow_tool) if args.allow_tool else None,
-        allowed_threads=list(args.allow_thread) if args.allow_thread else None,
-        allowed_channels=list(args.allow_channel or ()),
-        allowed_recipients=list(args.allow_recipient or ()),
-        expires_at=expires_at,
-        output_dir=args.output_dir,
-        now=now,
-    )
-    _append_admin_audit(args.registry, event="key_mint", record=all_records[-1], now=now)
+    with _open_admin_audit_handle(args.registry) as (log_path, audit_fd):
+        key_id, all_records = _validate_and_mint(
+            registry=args.registry,
+            records=records,
+            seat=args.seat,
+            scope=args.scope,
+            client_class=args.client_class,
+            machine=args.machine,
+            roles=list(args.role or ()),
+            allowed_tools=list(args.allow_tool) if args.allow_tool else None,
+            allowed_threads=list(args.allow_thread) if args.allow_thread else None,
+            allowed_channels=list(args.allow_channel or ()),
+            allowed_recipients=list(args.allow_recipient or ()),
+            expires_at=expires_at,
+            output_dir=args.output_dir,
+            now=now,
+        )
+        _write_admin_audit_row(
+            audit_fd, log_path, event="key_mint", record=all_records[-1], now=now
+        )
     return key_id
 
 
@@ -674,34 +694,36 @@ def _rotate(
             and not server.FACADE_SEAT_RE.fullmatch(rec)
         ]
 
-    key_id, all_records = _validate_and_mint(
-        registry=args.registry,
-        records=updated_records,
-        seat=args.seat,
-        scope=scope,
-        client_class=template.get("client_class"),
-        machine=template.get("machine"),
-        roles=list(template.get("roles") or ()),
-        allowed_tools=list(template.get("allowed_tools") or ()),
-        allowed_threads=(
-            list(template["allowed_threads"])
-            if template.get("allowed_threads") is not None
-            else None
-        ),
-        allowed_channels=list(template.get("allowed_channels") or ()),
-        allowed_recipients=rotated_recipients,
-        expires_at=expires_at,
-        output_dir=args.output_dir,
-        now=now,
-        allow_rotation_cap=True,
-    )
-    _append_admin_audit(
-        args.registry,
-        event="key_rotate",
-        record=all_records[-1],
-        now=now,
-        previous_key_id=previous_key_id,
-    )
+    with _open_admin_audit_handle(args.registry) as (log_path, audit_fd):
+        key_id, all_records = _validate_and_mint(
+            registry=args.registry,
+            records=updated_records,
+            seat=args.seat,
+            scope=scope,
+            client_class=template.get("client_class"),
+            machine=template.get("machine"),
+            roles=list(template.get("roles") or ()),
+            allowed_tools=list(template.get("allowed_tools") or ()),
+            allowed_threads=(
+                list(template["allowed_threads"])
+                if template.get("allowed_threads") is not None
+                else None
+            ),
+            allowed_channels=list(template.get("allowed_channels") or ()),
+            allowed_recipients=rotated_recipients,
+            expires_at=expires_at,
+            output_dir=args.output_dir,
+            now=now,
+            allow_rotation_cap=True,
+        )
+        _write_admin_audit_row(
+            audit_fd,
+            log_path,
+            event="key_rotate",
+            record=all_records[-1],
+            now=now,
+            previous_key_id=previous_key_id,
+        )
     return key_id
 
 
@@ -713,13 +735,14 @@ def _revoke(
     record = next((record for record in records if record["key_id"] == key_id), None)
     if record is None:
         raise ValueError("key ID is absent from the registry")
-    revoked_at = record.get("revoked_at")
-    if revoked_at is None or float(revoked_at) > now:
-        record["revoked_at"] = now
-        server.write_auth_keys_file(registry, records)
-    else:
-        server.sync_auth_directory(registry.parent)
-    _append_admin_audit(registry, event="key_revoke", record=record, now=now)
+    with _open_admin_audit_handle(registry) as (log_path, audit_fd):
+        revoked_at = record.get("revoked_at")
+        if revoked_at is None or float(revoked_at) > now:
+            record["revoked_at"] = now
+            server.write_auth_keys_file(registry, records)
+        else:
+            server.sync_auth_directory(registry.parent)
+        _write_admin_audit_row(audit_fd, log_path, event="key_revoke", record=record, now=now)
 
 
 def _format_ts(ts: float | None) -> str | None:
@@ -891,6 +914,12 @@ def main(argv: list[str] | None = None) -> int:
     except server.AuthRegistrySyncError:
         print(
             "Registry replaced, but directory sync failed. Check the registry before retrying.",
+            file=sys.stderr,
+        )
+        return 1
+    except AuthAdminAuditWriteError:
+        print(
+            "Registry updated, but writing the admin audit log failed. Check the registry before retrying.",
             file=sys.stderr,
         )
         return 1

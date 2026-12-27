@@ -112,6 +112,15 @@ def _verify_facade_reply_in_tx(
     return _refuse_facade_reply(inst, ctx, eff_from)
 
 
+def _touch_after_facade_reply(
+    inst: AuthenticatedBusInstance,
+    facade_reply: bool,
+    eff_from: str,
+) -> None:
+    if facade_reply:
+        inst._touch(eff_from or None)
+
+
 def _check_channel_target(
     inst: AuthenticatedBusInstance,
     ctx: Any,
@@ -420,6 +429,7 @@ def register_send_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
 
         if send_audit_row is not None:
             inst.emit_audit_log(send_audit_row, ctx=ctx, alarm=False, swallow_errors=True)
+        _touch_after_facade_reply(inst, facade_reply, eff_from)
 
         result: dict[str, Any] = {
             "ok": True,
