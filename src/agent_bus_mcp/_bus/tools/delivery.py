@@ -118,7 +118,7 @@ def _touch_after_facade_reply(
     eff_from: str,
 ) -> None:
     if facade_reply:
-        inst._touch(eff_from or None)
+        inst._touch(eff_from or None, swallow_errors=True)
 
 
 def _check_channel_target(
