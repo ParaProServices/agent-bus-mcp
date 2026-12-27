@@ -601,10 +601,15 @@ def resolve_server_config(
     has_non_loopback_allowed = any(
         not _is_syntactic_loopback_host(entry) for entry in validated_hosts
     )
+    has_non_loopback_origin = any(
+        not _is_syntactic_loopback_host(urlsplit(entry).hostname or "")
+        for entry in validated_origins
+    )
     is_exposed = (
         (not is_loopback)
         or (eff_public is not None)
         or has_non_loopback_allowed
+        or has_non_loopback_origin
         or (eff_tunnel is not None)
     )
 

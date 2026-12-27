@@ -598,8 +598,6 @@ class BusAuthMiddleware:
             return
 
         if principal is not None:
-            if self.instance.admission is not None:
-                self.instance.admission.mark_authenticated(scope["client"])
             if not self.instance.per_key_limiter.allow(principal.key_id):
                 await self._send_json(
                     send,
@@ -608,6 +606,17 @@ class BusAuthMiddleware:
                     extra_headers=[(b"retry-after", b"1")],
                 )
                 return
+            if self.instance.admission is not None:
+                if not self.instance.admission.admit_authenticated(
+                    scope["client"], principal.key_id
+                ):
+                    await self._send_json(
+                        send,
+                        429,
+                        {"ok": False, "error": "connection_limit_exceeded"},
+                        extra_headers=[(b"retry-after", b"1"), (b"connection", b"close")],
+                    )
+                    return
 
             if principal.scope == "service" and (
                 self.instance.is_exposed_instance

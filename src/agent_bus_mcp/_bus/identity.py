@@ -53,9 +53,12 @@ def canonicalize_sender_name(raw: str) -> tuple[str, bool]:
     leading/trailing whitespace, and casefolds.
     """
     nfkc_raw = unicodedata.normalize("NFKC", raw)
-    has_disallowed = any(
-        unicodedata.category(ch) in _DISALLOWED_NAME_CATEGORIES for ch in raw
-    ) or any(unicodedata.category(ch) in _DISALLOWED_NAME_CATEGORIES for ch in nfkc_raw)
+    has_disallowed = (
+        (not raw.isascii())
+        or (not nfkc_raw.isascii())
+        or any(unicodedata.category(ch) in _DISALLOWED_NAME_CATEGORIES for ch in raw)
+        or any(unicodedata.category(ch) in _DISALLOWED_NAME_CATEGORIES for ch in nfkc_raw)
+    )
     cleaned = "".join(
         ch for ch in nfkc_raw if unicodedata.category(ch) not in _DISALLOWED_NAME_CATEGORIES
     )

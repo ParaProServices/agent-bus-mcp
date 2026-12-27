@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import getpass
 import json
 import math
 import os
@@ -505,6 +506,67 @@ def _validate_and_mint(
     return record["key_id"], all_records
 
 
+def audit_log_path(registry: Path) -> Path:
+    """Return the private JSONL audit log path stored alongside a key registry."""
+    return registry.parent / "auth-admin-audit.jsonl"
+
+
+def _current_actor() -> str:
+    try:
+        raw = getpass.getuser()
+    except Exception:
+        raw = ""
+    cleaned = "".join(ch for ch in (raw or "") if 0x20 <= ord(ch) < 0x7F)[:64]
+    return cleaned or "unknown"
+
+
+def _append_admin_audit(
+    registry: Path,
+    *,
+    event: str,
+    record: dict[str, Any],
+    now: float,
+    previous_key_id: str | None = None,
+) -> Path:
+    """Append one secret-free JSONL audit row for a key lifecycle mutation."""
+    log_path = audit_log_path(registry)
+    _ensure_private_directory(log_path.parent)
+    if log_path.is_symlink():
+        raise OSError(f"refusing symlink audit log path: {log_path}")
+    row = {
+        "ts": now,
+        "ts_utc": _format_ts(now),
+        "event": event,
+        "key_id": record.get("key_id"),
+        "previous_key_id": previous_key_id,
+        "seat": record.get("seat"),
+        "scope": _record_scope(record),
+        "principal_id": record.get("principal_id"),
+        "principal_kind": record.get("principal_kind"),
+        "expires_at": _format_ts(record.get("expires_at")),
+        "revoked_at": _format_ts(record.get("revoked_at")),
+        "actor": _current_actor(),
+    }
+    payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(log_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"audit log path is not a regular file: {log_path}")
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.name == "nt":
+        auth_client.protect_windows_path(log_path, is_dir=False)
+    else:
+        os.chmod(log_path, 0o600)
+    return log_path
+
+
 def _mint_service(
     args: argparse.Namespace, records: list[dict[str, Any]], now: float
 ) -> str:
@@ -514,7 +576,7 @@ def _mint_service(
         now=now,
         required=True,
     )
-    key_id, _ = _validate_and_mint(
+    key_id, all_records = _validate_and_mint(
         registry=args.registry,
         records=records,
         seat=args.seat,
@@ -530,6 +592,7 @@ def _mint_service(
         output_dir=args.output_dir,
         now=now,
     )
+    _append_admin_audit(args.registry, event="key_mint_service", record=all_records[-1], now=now)
     return key_id
 
 
@@ -542,7 +605,7 @@ def _mint_general(
         now=now,
         required=(args.scope == "service"),
     )
-    key_id, _ = _validate_and_mint(
+    key_id, all_records = _validate_and_mint(
         registry=args.registry,
         records=records,
         seat=args.seat,
@@ -558,6 +621,7 @@ def _mint_general(
         output_dir=args.output_dir,
         now=now,
     )
+    _append_admin_audit(args.registry, event="key_mint", record=all_records[-1], now=now)
     return key_id
 
 
@@ -589,8 +653,10 @@ def _rotate(
         required=(scope == "service"),
     )
     updated_records = [dict(r) for r in records]
+    previous_key_id: str | None = None
     if active:
         old_kid = active[0]["key_id"]
+        previous_key_id = old_kid
         for rec in updated_records:
             if rec["key_id"] == old_kid:
                 cap_ts = now + overlap_cap_s
@@ -608,7 +674,7 @@ def _rotate(
             and not server.FACADE_SEAT_RE.fullmatch(rec)
         ]
 
-    key_id, _ = _validate_and_mint(
+    key_id, all_records = _validate_and_mint(
         registry=args.registry,
         records=updated_records,
         seat=args.seat,
@@ -629,6 +695,13 @@ def _rotate(
         now=now,
         allow_rotation_cap=True,
     )
+    _append_admin_audit(
+        args.registry,
+        event="key_rotate",
+        record=all_records[-1],
+        now=now,
+        previous_key_id=previous_key_id,
+    )
     return key_id
 
 
@@ -646,6 +719,7 @@ def _revoke(
         server.write_auth_keys_file(registry, records)
     else:
         server.sync_auth_directory(registry.parent)
+    _append_admin_audit(registry, event="key_revoke", record=record, now=now)
 
 
 def _format_ts(ts: float | None) -> str | None:

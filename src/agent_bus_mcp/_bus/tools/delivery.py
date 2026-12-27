@@ -15,7 +15,7 @@ from pydantic import StrictBool, StrictInt
 
 from agent_bus_mcp import _write_admission
 from agent_bus_mcp._bus import provider
-from agent_bus_mcp._bus.identity import CHANNEL_NAME_RE
+from agent_bus_mcp._bus.identity import CHANNEL_NAME_RE, FACADE_SEAT_RE
 from agent_bus_mcp._bus.presence import DARK_READER_SENDER
 from agent_bus_mcp._bus.storage import _SQLITE_INT_MAX
 from agent_bus_mcp._bus.tools.inbox import _BROADCAST_REFUSAL_DETAIL
@@ -25,6 +25,136 @@ _IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,128}")
 
 
 _IDEMPOTENCY_KEY_ERROR = "idempotency_key must be 1-128 visible ASCII characters"
+
+
+def _is_facade_reply_target(to_agent: str, thread: str | None) -> bool:
+    raw_thread = thread or ""
+    return raw_thread.strip().lower().startswith("facade-task:") or to_agent.strip().lower().startswith("ext-")
+
+
+def _facade_reply_syntax_valid(to_agent: str, thread: str | None) -> bool:
+    return bool(FACADE_SEAT_RE.fullmatch(to_agent)) and (thread or "") == f"facade-task:{to_agent}"
+
+
+def _facade_task_exists(
+    c: Any,
+    *,
+    to_agent: str,
+    eff_from: str,
+    raw_thread: str,
+    authenticated: bool,
+) -> bool:
+    if authenticated:
+        row = c.execute(
+            "SELECT 1 FROM messages "
+            "WHERE from_agent = ? AND to_agent = ? AND thread = ? "
+            "AND authenticated_from_principal = ? LIMIT 1",
+            (to_agent, eff_from, raw_thread, f"facade:{to_agent}"),
+        ).fetchone()
+    else:
+        row = c.execute(
+            "SELECT 1 FROM messages "
+            "WHERE from_agent = ? AND to_agent = ? AND thread = ? LIMIT 1",
+            (to_agent, eff_from, raw_thread),
+        ).fetchone()
+    return row is not None
+
+
+def _refuse_facade_reply(inst: AuthenticatedBusInstance, ctx: Any, eff_from: str) -> dict[str, Any]:
+    inst.record_audit(
+        ctx=ctx,
+        tool="send_message",
+        claimed_agent=eff_from,
+        target_message_id=None,
+        auth_result="forbidden_facade_reply",
+        alarm=True,
+    )
+    return {"ok": False, "error": "forbidden_facade_reply"}
+
+
+def _precheck_facade_reply(
+    inst: AuthenticatedBusInstance,
+    ctx: Any,
+    eff_from: str,
+    to_agent: str,
+    thread: str | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    if not _is_facade_reply_target(to_agent, thread):
+        inst._touch(eff_from or None)
+        return False, None
+    if not _facade_reply_syntax_valid(to_agent, thread):
+        return True, _refuse_facade_reply(inst, ctx, eff_from)
+    return True, None
+
+
+def _verify_facade_reply_in_tx(
+    inst: AuthenticatedBusInstance,
+    c: Any,
+    *,
+    ctx: Any,
+    eff_from: str,
+    to_agent: str,
+    thread: str | None,
+    principal: Any,
+    facade_reply: bool,
+) -> dict[str, Any] | None:
+    if not facade_reply:
+        return None
+    if _facade_task_exists(
+        c,
+        to_agent=to_agent,
+        eff_from=eff_from,
+        raw_thread=thread or "",
+        authenticated=(principal is not None),
+    ):
+        return None
+    c.execute("ROLLBACK")
+    return _refuse_facade_reply(inst, ctx, eff_from)
+
+
+def _check_channel_target(
+    inst: AuthenticatedBusInstance,
+    ctx: Any,
+    p: Any,
+    eff_from: str,
+    to_agent: str,
+) -> dict[str, Any] | None:
+    if not to_agent.startswith("channel:"):
+        return None
+    ch_name = to_agent[len("channel:") :]
+    if p is not None and "send_message" not in p.allowed_tools:
+        inst.record_audit(
+            ctx=ctx,
+            tool="send_message",
+            claimed_agent=eff_from,
+            target_message_id=None,
+            auth_result="forbidden_tool",
+            alarm=True,
+        )
+        return {"ok": False, "error": "forbidden_tool"}
+    if p is None or p.scope != "bus":
+        inst.record_audit(
+            ctx=ctx,
+            tool="send_message",
+            claimed_agent=eff_from,
+            target_message_id=None,
+            auth_result="forbidden_channel",
+            alarm=True,
+        )
+        return {"ok": False, "error": "forbidden_channel"}
+    if not CHANNEL_NAME_RE.fullmatch(ch_name):
+        return {"ok": False, "error": "invalid_channel"}
+    if ch_name not in p.allowed_channels:
+        inst.record_audit(
+            ctx=ctx,
+            tool="send_message",
+            claimed_agent=eff_from,
+            target_message_id=None,
+            auth_result="forbidden_channel",
+            alarm=True,
+        )
+        return {"ok": False, "error": "forbidden_channel"}
+    return None
 
 
 def register_send_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
@@ -68,40 +198,9 @@ def register_send_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
             return eff_reserved_err
 
         p = ctx.principal
-        if to_agent.startswith("channel:"):
-            ch_name = to_agent[len("channel:") :]
-            if p is not None and "send_message" not in p.allowed_tools:
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="send_message",
-                    claimed_agent=eff_from,
-                    target_message_id=None,
-                    auth_result="forbidden_tool",
-                    alarm=True,
-                )
-                return {"ok": False, "error": "forbidden_tool"}
-            if p is None or p.scope != "bus":
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="send_message",
-                    claimed_agent=eff_from,
-                    target_message_id=None,
-                    auth_result="forbidden_channel",
-                    alarm=True,
-                )
-                return {"ok": False, "error": "forbidden_channel"}
-            if not CHANNEL_NAME_RE.fullmatch(ch_name):
-                return {"ok": False, "error": "invalid_channel"}
-            if ch_name not in p.allowed_channels:
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="send_message",
-                    claimed_agent=eff_from,
-                    target_message_id=None,
-                    auth_result="forbidden_channel",
-                    alarm=True,
-                )
-                return {"ok": False, "error": "forbidden_channel"}
+        channel_err = _check_channel_target(inst, ctx, p, eff_from, to_agent)
+        if channel_err is not None:
+            return channel_err
 
         if idempotency_key:
             if not isinstance(idempotency_key, str) or not _IDEMPOTENCY_KEY.fullmatch(
@@ -168,7 +267,10 @@ def register_send_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
         )
         corr_id = ctx.correlation_id
 
-        inst._touch(eff_from or None)
+        facade_reply, facade_err = _precheck_facade_reply(inst, ctx, eff_from, to_agent, thread)
+        if facade_err is not None:
+            return facade_err
+
         now = provider.auth_server().time.time()
         subj_val = subject or ""
         body_val = body or ""
@@ -181,6 +283,18 @@ def register_send_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
         stored_hop = hop_val
         with inst._conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            tx_facade_err = _verify_facade_reply_in_tx(
+                inst,
+                c,
+                ctx=ctx,
+                eff_from=eff_from,
+                to_agent=to_agent,
+                thread=thread,
+                principal=p,
+                facade_reply=facade_reply,
+            )
+            if tx_facade_err is not None:
+                return tx_facade_err
             recipient = c.execute(
                 "SELECT last_seen, last_read_ts, status, status_until FROM presence WHERE agent=?",
                 (to_agent,),

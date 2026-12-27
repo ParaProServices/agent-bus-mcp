@@ -25,6 +25,7 @@ import base64
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -350,15 +351,26 @@ def _deadline_connection_class(deadline: float) -> type[http.client.HTTPConnecti
             arm(self)
             return super().send(*args, **kwargs)
 
+    def _is_loopback(addr: str) -> bool:
+        try:
+            return ipaddress.ip_address(addr.split("%", 1)[0]).is_loopback
+        except ValueError:
+            return False
+
     def connect_by_deadline(address, timeout=None, source_address=None, *args, **kwargs):
         # socket.create_connection gives every resolved address the full timeout, so a
         # dual-stack localhost could take twice the time left. Each attempt here gets only
         # what remains, and none starts past the deadline.
         host, port = address
+        infos = [
+            info
+            for info in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            if _is_loopback(str(info[4][0]))
+        ]
+        if not infos:
+            raise OSError(f"{host!r} resolved to no loopback address; refusing to connect")
         err: Optional[OSError] = None
-        for family, type_, proto, _canon, sockaddr in socket.getaddrinfo(
-            host, port, 0, socket.SOCK_STREAM
-        ):
+        for family, type_, proto, _canon, sockaddr in infos:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("bus call deadline passed")
