@@ -574,7 +574,13 @@ def _write_admin_audit_row(
     }
     payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     try:
-        os.write(fd, payload)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            chunk = os.write(fd, view[written:])
+            if chunk <= 0:
+                raise OSError("short write to admin audit log")
+            written += chunk
         os.fsync(fd)
     except OSError as exc:
         raise AuthAdminAuditWriteError(f"failed writing admin audit log: {log_path}") from exc

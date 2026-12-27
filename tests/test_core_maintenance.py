@@ -567,8 +567,8 @@ def test_8b_auth_admin_unusable_audit_log_fails_before_mutation_and_write_error_
     audit_path.rmdir()
     real_write = auth_admin.os.write
 
-    def _fail_audit_write(fd: int, data: bytes) -> int:
-        if b'"event":"key_mint"' in data:
+    def _fail_audit_write(fd: int, data: bytes | memoryview) -> int:
+        if b'"event":"key_mint"' in bytes(data):
             raise OSError("simulated disk full")
         return real_write(fd, data)
 
@@ -590,6 +590,63 @@ def test_8b_auth_admin_unusable_audit_log_fails_before_mutation_and_write_error_
     err = capsys.readouterr().err
     assert rc_fail == 1
     assert "Registry updated, but writing the admin audit log failed" in err
+
+    # 3. Partial os.write() loops until the full row is written; 0-byte short write raises AuthAdminAuditWriteError.
+    monkeypatch.undo()
+    audit_path.write_text("", encoding="utf-8")
+    real_write_2 = auth_admin.os.write
+    chunks_seen: list[int] = []
+
+    def _chunked_write(fd: int, data: bytes | memoryview) -> int:
+        raw = bytes(data)
+        if b'"event":"key_mint"' in raw or chunks_seen:
+            step = min(17, len(raw))
+            chunks_seen.append(step)
+            return real_write_2(fd, raw[:step])
+        return real_write_2(fd, data)
+
+    monkeypatch.setattr(auth_admin.os, "write", _chunked_write)
+    out_chunked = out_parent / "out_chunked"
+    rc_chunked = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "seat-chunk",
+            "--expires-in",
+            "30d",
+            "--output-dir",
+            str(out_chunked),
+        ]
+    )
+    assert rc_chunked == 0
+    assert len(chunks_seen) > 1
+    parsed_rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line]
+    assert parsed_rows[-1]["seat"] == "seat-chunk"
+
+    monkeypatch.setattr(
+        auth_admin.os,
+        "write",
+        lambda fd, data: 0 if b'"event":"key_mint"' in bytes(data) else real_write_2(fd, data),
+    )
+    out_zero = out_parent / "out_zero"
+    rc_zero = auth_admin.main(
+        [
+            "--registry",
+            str(reg),
+            "mint",
+            "--seat",
+            "seat-zero",
+            "--expires-in",
+            "30d",
+            "--output-dir",
+            str(out_zero),
+        ]
+    )
+    err_zero = capsys.readouterr().err
+    assert rc_zero == 1
+    assert "Registry updated, but writing the admin audit log failed" in err_zero
 
 
 # 9. Non-ASCII sender names (e.g. Cyrillic homoglyphs of reserved names) are rejected.
