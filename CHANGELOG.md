@@ -113,7 +113,7 @@ since 0.3.0.
 
 ### For contributors
 
-- CI checks types on Linux, macOS and Windows for Python 3.11 to 3.14, applies more Ruff rules, and requires
+- CI checks types on Linux, macOS and Windows for Python 3.11 to 3.15, applies more Ruff rules, and requires
   77% test coverage ([#105](https://github.com/ParaProServices/agent-bus-mcp/pull/105)).
 - A test for the default and the minimum size of a page of messages, contributed by @faizmd26
   ([#96](https://github.com/ParaProServices/agent-bus-mcp/pull/96)).
