@@ -1955,6 +1955,10 @@ def test_control_platform_default_loop_under_the_same_reset_storm(server_factory
     plain = server_factory(
         adapter=False, loop_kind="proactor" if sys.platform == "win32" else "auto"
     )
+    if sys.platform == "win32":
+        # A reset can interrupt Proactor cleanup before the transport detaches.
+        # Bound wait_closed() in this control only. Teardown still verifies the thread stops.
+        plain.config.timeout_graceful_shutdown = 2
     outcome = _reset_storm(plain, 2000)
     record("outcome", outcome)
     listener_lost = not outcome["alive_after"]
