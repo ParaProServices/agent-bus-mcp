@@ -20,9 +20,10 @@ from verify_distribution import wheel_record_projection_sha256
 REPO = "ParaProServices/agent-bus-mcp"
 PROJECT = "agent-bus-server"
 NAME = "io.github.ParaProServices/agent-bus-server"
-VERSION = tomllib.loads(
+METADATA = tomllib.loads(
     (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-)["project"]["version"]
+)["project"]
+VERSION = METADATA["version"]
 TAG = "v" + VERSION
 WORKFLOW = REPO + "/.github/workflows/publish.yml"
 CODEQL_WORKFLOW = REPO + "/.github/workflows/codeql.yml"
@@ -75,8 +76,7 @@ def server(doc):
     )
     require(
         doc["repository"] == dict(url="https://github.com/" + REPO, source="github")
-        and doc["description"]
-        == "Authenticated local agent coordination over a configured SQLite message bus.",
+        and doc["description"] == METADATA["description"],
         "Registry metadata",
     )
 

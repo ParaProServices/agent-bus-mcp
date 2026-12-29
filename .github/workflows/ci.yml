@@ -119,6 +119,23 @@ jobs:
           python tools/protected_gate.py build
           python tools/release_verify.py --create --phase stage --manifest manifest.json --dir dist
           python tools/privacy_guard.py payload --manifest manifest.json --dir dist
+      - name: Rehearse the release bundle
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          mkdir -p bundle/payload
+          cp dist/*.whl dist/*.tar.gz bundle/payload/
+          cp server.json bundle/payload/
+          python tools/release_verify.py --create --phase prepare --manifest bundle/manifest.json --dir bundle/payload
+          python tools/release_verify.py --check-payload --phase prepare --manifest bundle/manifest.json --dir bundle/payload
+          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
+          # Start the built package before anything is uploaded. Its dependencies are the locked ones.
+          python -m venv --system-site-packages "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install --no-index --no-deps bundle/payload/*.whl
+          test "$("$RUNNER_TEMP/smoke/bin/agent-bus-server" --version)" = "$VERSION"
+          "$RUNNER_TEMP/smoke/bin/agent-bus-server" --help > /dev/null
+          "$RUNNER_TEMP/smoke/bin/agent-bus-mcp" --help > /dev/null
       - name: Exercise pipx, uv tool and uvx with the candidate wheel
         run: |
           python -m pip install --require-hashes -r tools/requirements-pipx.lock

@@ -194,6 +194,21 @@ def test_endurance_reports_control_samples_and_windows_build(tmp_path, monkeypat
         assert endurance.mount_readback(tmp_path)["win_build"] == sys.getwindowsversion().build
 
 
+def test_timing_control_records_the_primary_when_the_failsafe_was_first():
+    """macOS can end a wait 0.07 s late, so the failsafe may fire before the primary, 0.035 s earlier."""
+    controls = endurance.TimingControls()
+    try:
+        with controls.phase_cond:
+            controls._primary_at = controls._failsafe_at = endurance.perf_counter()
+            controls._phase_state = "EXPIRED_FAILSAFE"
+            controls.phase_cond.notify_all()
+        with controls.done:
+            assert controls.done.wait_for(lambda: "primary" in controls.samples, timeout=5)
+        assert controls.samples["primary"]["lateness_ms"] >= 0
+    finally:
+        controls.stop_threads()
+
+
 def test_r09_wheel_vs_installed_record_projection_matches_exactly(tmp_path):
     candidate = os.environ.get("MATRIX_CANDIDATE_WHEEL")
     wheel = Path(candidate) if candidate else _find_candidate_wheel(tmp_path)

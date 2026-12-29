@@ -532,6 +532,29 @@ def test_build_job_sets_what_the_manifest_step_reads():
     assert "      SOURCE_SHA: ${{ github.sha }}\n" in block
 
 
+def test_registry_document_of_this_version_is_accepted():
+    """The release build checks `server.json`; a wrong field must fail here, before any tag exists."""
+    root = Path(release.__file__).resolve().parents[1]
+    if not (root / "server.json").is_file():
+        pytest.skip("workflows are checked from the source tree")
+    document = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    release.server(document)
+    for field, value in (("description", "Another text"), ("repository", {}), ("version", "99.0.0")):
+        with pytest.raises(ValueError):
+            release.server({**document, field: value})
+
+
+def test_ci_rehearses_the_release_bundle():
+    """CI runs the same bundle commands as the release, so they cannot fail there for the first time."""
+    have_workflows()
+    publish = jobs("publish.yml")["validate-and-build"]
+    start = publish.index("          cp server.json bundle/payload/\n")
+    last = '          "$RUNNER_TEMP/smoke/bin/agent-bus-mcp" --help > /dev/null\n'
+    commands = publish[start : publish.index(last) + len(last)]
+    assert "--create --phase prepare" in commands and "--check-payload --phase prepare" in commands
+    assert commands in jobs("ci.yml")["build"]
+
+
 def test_pypi_upload_refuses_a_rerun_and_registry_can_repeat():
     """M-12: a PyPI upload runs once. Registry publication accepts an identical version instead."""
     have_workflows()
