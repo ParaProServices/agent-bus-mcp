@@ -1395,7 +1395,7 @@
       },
       "after": {
         "present": true,
-        "value": "a4840b4c468b8a0e6e6c3c998a05e377c380e8ff97a9f0f6ba36d635d1c62e38"
+        "value": "2a7230f8c1e3e2304aa5559aec9208595eea65b64a2f8030bd6926a8ecd8bfaf"
       },
       "reason": "Candidate implementation",
       "requirement": "R09",
