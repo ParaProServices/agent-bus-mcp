@@ -423,6 +423,7 @@ def _verify(root, path, inventory):
         and schema.is_managed_version(m["user_version"])
         and m["export_id"] == folder.name
     )
+    check(schema.preflight(folder / "bus.db") == m["user_version"], "user_version mismatch")
     rows = m["files"]
     keys = [r["path"] for r in rows]
     check(keys == sorted(set(keys)))
@@ -489,6 +490,9 @@ def _effects(old, new):
 def _lineage(first, last):
     with schema.inspect(first / "bus.db") as a, schema.inspect(last / "bus.db") as b:
         check(schema.epoch_of(a) == schema.epoch_of(b))
+        ver_a = a.execute("PRAGMA user_version").fetchone()[0]
+        ver_b = b.execute("PRAGMA user_version").fetchone()[0]
+        check(ver_a <= ver_b, "schema downgrade")
         _effects(a, b)
         for table in ("messages", "auth_audit"):
             old = a.execute(f"SELECT * FROM {table} ORDER BY id")

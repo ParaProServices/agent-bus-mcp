@@ -27,6 +27,8 @@ from test_v030_restore import export
 from agent_bus_mcp import _operations, _private_io, _restore, _schema, auth_client, auth_server, cli
 from agent_bus_mcp._errors import ManagedError
 
+_HAS_FTS5 = _schema.fts5_available()
+
 
 def _private_dir(base: Path, name: str) -> Path:
     d = base / name
@@ -130,6 +132,8 @@ def test_search_cross_seat_broadcast_channel_thread_and_facade_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fts5_enabled: bool
 ) -> None:
     """Prove a seat cannot discover any message it is not allowed to read (both FTS5 and LIKE)."""
+    if fts5_enabled and not _HAS_FTS5:
+        pytest.skip("SQLite build lacks FTS5")
     if not fts5_enabled:
         monkeypatch.setattr(_schema, "fts5_available", lambda: False)
 
@@ -415,6 +419,8 @@ def test_search_fts5_injection_syntax_safety_and_like_escaping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fts5_enabled: bool
 ) -> None:
     """Adversarial FTS5/SQL/LIKE syntax never crashes, injects, or leaks cross-seat rows."""
+    if fts5_enabled and not _HAS_FTS5:
+        pytest.skip("SQLite build lacks FTS5")
     if not fts5_enabled:
         monkeypatch.setattr(_schema, "fts5_available", lambda: False)
 
@@ -507,6 +513,7 @@ def test_search_fts5_injection_syntax_safety_and_like_escaping(
         inst.close()
 
 
+@pytest.mark.skipif(not _HAS_FTS5, reason="SQLite build lacks FTS5")
 def test_search_runtime_fts5_operational_error_falls_back_to_like(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,7 +605,7 @@ def test_schema_v2_migration_preserves_messages_and_backup_restore(spec: Any) ->
         )
         c.commit()
 
-    # 1. Direct v0 -> v2 migration preserves all rows and backfills messages_fts
+    # 1. Direct v0 -> v2 migration preserves all rows and deterministically reaches v2
     epoch = secrets.token_hex(16)
     _schema.migrate(db, epoch, enable_fts5=True)
     assert _schema.preflight(db) == 2
@@ -606,16 +613,20 @@ def test_schema_v2_migration_preserves_messages_and_backup_restore(spec: Any) ->
         assert _schema.epoch_of(conn) == epoch
         _schema.validate(conn, True)
         _schema.integrity(conn)
-        assert _schema.has_fts5_schema(conn) is True
+        meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
+        assert meta["schema_version"] == "2"
+        assert meta["fts5_enabled"] == ("1" if _HAS_FTS5 else "0")
+        assert _schema.has_fts5_schema(conn) is _HAS_FTS5
         stored = conn.execute("SELECT id, subject, body FROM messages ORDER BY id").fetchall()
         assert stored == [
             (1, "legacy subject", "preexisting searchable body"),
             (2, "private legacy", "secret other body"),
         ]
-        fts_hits = conn.execute(
-            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH '\"preexisting\"'"
-        ).fetchall()
-        assert fts_hits == [(1,)]
+        if _HAS_FTS5:
+            fts_hits = conn.execute(
+                "SELECT rowid FROM messages_fts WHERE messages_fts MATCH '\"preexisting\"'"
+            ).fetchall()
+            assert fts_hits == [(1,)]
 
     # 2. Version > 2 is rejected as schema_too_new
     with closing(sqlite3.connect(db)) as c:
@@ -661,15 +672,17 @@ def _managed_search(
 
 def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> None:
     """A managed v1 store upgrades cleanly on live search, passes doctor, and survives backup/restore."""
+    expected_backend = "fts5" if _HAS_FTS5 else "like"
+    expected_version = 2 if _HAS_FTS5 else 1
     initialized(spec)
     with serve(spec) as bus:
         sent1 = managed_call(
             bus, "send_message", to_agent="seat-a", subject="before search", body="alpha needle one"
         )
         assert sent1["ok"] is True
-        # First search upgrades managed v1 -> v2 and backfills pre-existing message
+        # First search upgrades managed v1 -> v2 (when FTS5 is available) and backfills messages
         found1 = _managed_search(bus, query="needle", agent="seat-a")
-        assert found1["ok"] is True and found1["search_backend"] == "fts5"
+        assert found1["ok"] is True and found1["search_backend"] == expected_backend
         assert [m["id"] for m in found1["messages"]] == [sent1["message_id"]]
 
         # Subsequent send is indexed automatically by trigger
@@ -678,12 +691,12 @@ def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> N
         )
         assert sent2["ok"] is True
         found2 = _managed_search(bus, query="beta needle", agent="seat-a")
-        assert found2["ok"] is True and found2["search_backend"] == "fts5"
+        assert found2["ok"] is True and found2["search_backend"] == expected_backend
         assert [m["id"] for m in found2["messages"]] == [sent2["message_id"]]
 
-    assert _schema.preflight(spec.root / "bus.db") == 2
+    assert _schema.preflight(spec.root / "bus.db") == expected_version
     first = export(spec, "v2-one")
-    assert _private_io.read(first)["user_version"] == 2
+    assert _private_io.read(first)["user_version"] == expected_version
     with serve(spec) as bus:
         sent3 = managed_call(
             bus, "send_message", to_agent="seat-a", subject="third", body="gamma needle three"
@@ -693,12 +706,12 @@ def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> N
     inventory = {p.parent.name: _private_io.digest(p) for p in (first, last)}
     res = _restore.restore(spec.root, first, last, inventory, apply=True)
     assert res["changed"] is True
-    assert _schema.preflight(spec.root / "bus.db") == 2
+    assert _schema.preflight(spec.root / "bus.db") == expected_version
 
-    # Restored store retains all 3 messages and FTS5 search works immediately
+    # Restored store retains all 3 messages and search works immediately
     with serve(spec) as bus:
         found_all = _managed_search(bus, query="needle", agent="seat-a")
-        assert found_all["ok"] is True and found_all["search_backend"] == "fts5"
+        assert found_all["ok"] is True and found_all["search_backend"] == expected_backend
         assert {m["id"] for m in found_all["messages"]} == {
             sent1["message_id"],
             sent2["message_id"],
@@ -888,7 +901,7 @@ def test_cli_search_parser_and_live_managed_end_to_end(
         assert rc == 0 and err == ""
         res_alpha = json.loads(out)
         assert res_alpha["v"] == 1 and res_alpha["ok"] is True
-        assert res_alpha["search_backend"] == "fts5"
+        assert res_alpha["search_backend"] == ("fts5" if _HAS_FTS5 else "like")
         assert [m["id"] for m in res_alpha["messages"]] == [ab_id]
         assert "body" not in res_alpha["messages"][0]
 
@@ -908,13 +921,13 @@ def test_cli_search_parser_and_live_managed_end_to_end(
         res_gamma = json.loads(out)
         assert [m["id"] for m in res_gamma["messages"]] == [bg_id]
 
-        # Doctor passes cleanly on upgraded schema_v2 store
+        # Doctor passes cleanly on upgraded store
         monkeypatch.setenv("AGENT_BUS_SEAT", "alpha")
         rc, out, err = _run_cli(["doctor", "--state-root", str(root), "--seat", "alpha", "--json"])
         assert rc in (0, 4) and err == ""
         checks = {c["id"]: c for c in json.loads(out)["checks"]}
         assert checks["schema"]["status"] == "pass"
-        assert checks["schema"]["evidence"] == "schema_v2"
+        assert checks["schema"]["evidence"] == ("schema_v2" if _HAS_FTS5 else "schema_v1")
         assert checks["db"]["status"] == "pass"
     finally:
         if "server" in server_box:
@@ -926,3 +939,195 @@ def test_cli_search_parser_and_live_managed_end_to_end(
             logger.handlers[:] = handlers
             logger.propagate = propagate
     assert not errors and rc_box == [0]
+
+
+def test_search_shadow_and_off_mode_hardening_and_edge_cases(tmp_path: Path) -> None:
+    """Verify poller/service unconditional refusal, broadcast/channel grants, surrogates, and stubs."""
+    inst = auth_server.AuthenticatedBusInstance(
+        db_path=tmp_path / "bus.db",
+        mode="off",
+        broadcast_inboxes=["fleet-primary", "fleet-secondary"],
+        read_byte_budget=1000,
+    )
+    try:
+        _seed_isolated_messages(inst)
+
+        # 1. Poller, wake-controller, and ungranted service principals refused even in off/shadow.
+        for principal in (
+            auth_server.Principal(
+                principal_id="bus:seat-a",
+                seat="seat-a",
+                principal_kind="seat",
+                client_class="poller",
+                machine="fleet-primary",
+                key_id="kpoll001",
+                scope="bus",
+                allowed_tools=auth_server.POLLER_ALLOWED_TOOLS,
+            ),
+            auth_server.Principal(
+                principal_id="bus:seat-a",
+                seat="seat-a",
+                principal_kind="seat",
+                client_class="wake-controller",
+                machine="fleet-primary",
+                key_id="kwake001",
+                scope="bus",
+                allowed_tools=auth_server.POLLER_ALLOWED_TOOLS,
+            ),
+            auth_server.Principal(
+                principal_id="service:svc-ro",
+                seat="svc-ro",
+                principal_kind="service",
+                client_class="service",
+                machine="fleet-primary",
+                key_id="ksvc0001",
+                scope="service",
+                allowed_tools=frozenset({"whoami"}),
+            ),
+        ):
+            ctx = auth_server.AuthContext("c1", "shadow", "ok", principal, None, None, "POST", "/mcp")
+            tok = auth_server._AUTH_CTX.set(ctx)
+            try:
+                res = inst.tools["search_messages"](query="unicorn")
+                assert res["ok"] is False and res["error"] == "forbidden_tool"
+            finally:
+                auth_server._AUTH_CTX.reset(tok)
+
+        # 2. Foreign broadcast search returns zero rows even in shadow mode.
+        seat_a_p = auth_server.Principal(
+            principal_id="bus:seat-a",
+            seat="seat-a",
+            principal_kind="seat",
+            client_class="interactive",
+            machine="fleet-primary",
+            key_id="kseata01",
+            scope="bus",
+            allowed_tools=auth_server.ALL_SEAT_TOOLS,
+        )
+        ctx = auth_server.AuthContext("c2", "shadow", "ok", seat_a_p, None, None, "POST", "/mcp")
+        tok = auth_server._AUTH_CTX.set(ctx)
+        try:
+            foreign = inst.tools["search_messages"](query="unicorn", agent="fleet-secondary")
+            assert foreign["ok"] is True and foreign["messages"] == []
+        finally:
+            auth_server._AUTH_CTX.reset(tok)
+
+        # 3. Bus principal with allowed_channels but without search_messages grant sees no channels.
+        no_search_bridge = auth_server.Principal(
+            principal_id="bus:seat-bridge",
+            seat="seat-bridge",
+            principal_kind="seat",
+            client_class="interactive",
+            machine="fleet-primary",
+            key_id="kbridg01",
+            scope="bus",
+            allowed_tools=frozenset({"whoami", "read_inbox"}),
+            allowed_channels=frozenset({"pub"}),
+        )
+        ctx = auth_server.AuthContext("c3", "shadow", "ok", no_search_bridge, None, None, "POST", "/mcp")
+        tok = auth_server._AUTH_CTX.set(ctx)
+        try:
+            res = inst.tools["search_messages"](query="unicorn")
+            assert res["ok"] is True
+            assert all(not m["to_agent"].startswith("channel:") for m in res["messages"])
+        finally:
+            auth_server._AUTH_CTX.reset(tok)
+
+        # 4. Lone surrogate in agent returns clean error (no UnicodeEncodeError).
+        bad_agent = inst.tools["search_messages"](query="unicorn", agent="seat-\ud800")
+        assert bad_agent["ok"] is False and bad_agent["error"] == "invalid_agent"
+
+        # 5. Quote-only 512-char query respects minimum 1,000-byte budget.
+        quote_flood = inst.tools["search_messages"](query='"' * 512, agent="seat-a")
+        assert len(auth_server._mcp_json_bytes(quote_flood)) <= inst.read_byte_budget
+        assert quote_flood["ok"] is False and quote_flood["error"] == "read_byte_budget_exceeded"
+
+        # 6. Oversized headers_only hit never introduces body and preserves real body_chars.
+        inst.tools["send_message"](
+            "seat-a",
+            "hdrneedle " + ("S" * 1500),
+            "B" * 4321,
+            from_agent="seat-b",
+        )
+        hdr = inst.tools["search_messages"](
+            query="hdrneedle", agent="seat-a", headers_only=True, limit=5
+        )
+        assert hdr["ok"] is True and hdr["truncated"] is True and hdr["count"] == 1
+        item = hdr["messages"][0]
+        assert "body" not in item and "body_truncated" not in item
+        assert item["body_chars"] == 4321
+        assert len(auth_server._mcp_json_bytes(hdr)) <= inst.read_byte_budget
+
+        # 7. CLI output redaction strips credential-shaped text from legacy returned messages.
+        fake_gh = "ghp_" + "A" * 36
+        redacted = _operations._redact_search_payload(
+            {
+                "ok": True,
+                "messages": [
+                    {"id": 1, "subject": f"leak {fake_gh}", "body": "clean", "result": None},
+                ],
+            }
+        )
+        assert fake_gh not in json.dumps(redacted)
+        assert redacted["messages"][0]["subject"] == "[redacted:github_token]"
+        assert redacted["messages"][0]["redacted_fields"] == ["subject"]
+    finally:
+        inst.close()
+
+
+def test_schema_v2_without_fts5_and_restore_version_lineage_guards(
+    spec: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify deterministic v2 without FTS5, FTS5-backed validation without FTS5, and restore guards."""
+    scratch = _private_io.private(spec.root.parent / "standalone_v2")
+    db = scratch / "bus.db"
+    _schema.stage_fresh_v0_db(db)
+    with closing(sqlite3.connect(db)) as c:
+        c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body) "
+            "VALUES(10.0,'seat-a','seat-b','no-fts','still preserved')"
+        )
+        c.commit()
+
+    # Deterministic v0 -> v2 when SQLite lacks FTS5 (records fts5_enabled='0')
+    epoch = secrets.token_hex(16)
+    with monkeypatch.context() as mp:
+        mp.setattr(_schema, "fts5_available", lambda: False)
+        _schema.migrate(db, epoch, enable_fts5=True)
+        assert _schema.preflight(db) == 2
+        with _schema.inspect(db) as conn:
+            assert _schema.epoch_of(conn) == epoch
+            _schema.validate(conn, True)
+            meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
+            assert meta["schema_version"] == "2" and meta["fts5_enabled"] == "0"
+            assert _schema.has_fts5_schema(conn) is False
+
+    # Existing FTS5-backed v2 DB still validates when opened on an FTS5-less SQLite build
+    if _HAS_FTS5:
+        db_fts = scratch / "bus_fts.db"
+        _schema.stage_fresh_v0_db(db_fts)
+        _schema.migrate(db_fts, epoch, enable_fts5=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(_schema, "fts5_available", lambda: False)
+            with _schema.inspect(db_fts) as conn:
+                assert _schema.epoch_of(conn) == epoch
+                _schema.validate(conn, True)
+
+    # Restore _verify rejects manifest user_version mismatch & _lineage rejects v2 -> v1 downgrade
+    initialized(spec)
+    first = export(spec, "v1-snap")
+    with serve(spec) as bus:
+        assert managed_call(bus, "send_message", to_agent="seat-a", subject="s", body="needle")["ok"]
+        assert _managed_search(bus, query="needle", agent="seat-a")["ok"]
+    if _HAS_FTS5:
+        second = export(spec, "v2-snap")
+        # v2 -> v1 downgrade in _lineage must fail
+        with pytest.raises(ValueError, match="schema downgrade"):
+            _restore._lineage(second.parent, first.parent)
+        # Manifest claiming user_version=1 for a v2 DB must fail _verify
+        tampered = _private_io.read(second)
+        tampered["user_version"] = 1
+        _private_io.persist(second, tampered)
+        inv = {second.parent.name: _private_io.digest(second)}
+        with pytest.raises(ValueError, match="user_version mismatch"):
+            _restore._verify(spec.root, second, inv)

@@ -14,6 +14,7 @@ from agent_bus_mcp._bus.identity import CHANNEL_NAME_RE, Principal, _is_valid_ut
 from agent_bus_mcp._bus.tools.inbox import (
     UNTRUSTED_CONTENT_TRUST_LABEL,
     _fit_first_inbox_item,
+    _fit_str_prefix,
     _indented_item_len,
     _mcp_json_len,
 )
@@ -87,6 +88,8 @@ def _search_visibility_where(
             None,
         )
     if eff in inst.broadcast_inboxes:
+        if eff != p.machine:
+            return "1 = 0", [], None
         return "substr(m.to_agent, 1, 8) != 'channel:' AND m.to_agent=?", [eff], None
 
     non_chan_clauses = ["m.to_agent=?", "m.from_agent=?"]
@@ -103,7 +106,7 @@ def _search_visibility_where(
     non_chan_sql = f"(substr(m.to_agent, 1, 8) != 'channel:' AND ({' OR '.join(non_chan_clauses)}))"
     channel_targets = (
         [f"channel:{ch}" for ch in sorted(p.allowed_channels) if CHANNEL_NAME_RE.fullmatch(ch)]
-        if p.scope == "bus"
+        if p.scope == "bus" and "search_messages" in p.allowed_tools
         else []
     )
     if channel_targets:
@@ -113,19 +116,136 @@ def _search_visibility_where(
     return non_chan_sql, params, allowed_threads_filter
 
 
+def _fit_first_header_item(
+    item: dict[str, Any],
+    trunc_env_sample: dict[str, Any],
+    *,
+    total: int,
+    budget: int,
+    item_bytes: int,
+    include_trust_label: bool,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Fit a single oversized headers-only search row without adding a body field."""
+    trunc_env_sample["count"] = 1
+    trunc_env_sample["omitted"] = total - 1
+    trunc_env_sample["omitted_count"] = total - 1
+    trunc_env_bytes = _mcp_json_len(trunc_env_sample)
+    item_budget = max(0, budget - trunc_env_bytes - 4)
+    body_chars = int(item.get("body_chars") or 0)
+    orig_subj = item.get("subject")
+    subj_str = orig_subj if isinstance(orig_subj, str) else ""
+    orig_thread = item.get("thread")
+    orig_from = str(item["from_agent"])
+    orig_to = str(item["to_agent"])
+    hop_keep: dict[str, Any] = {"hop": item["hop"]} if "hop" in item else {}
+    stub: dict[str, Any] = {
+        "id": item["id"],
+        "ts": item["ts"],
+        "from_agent": orig_from,
+        "to_agent": orig_to,
+        "subject": "",
+        "thread": None if orig_thread is None else "",
+        "acked": item["acked"],
+        "done": item["done"],
+        "body_chars": body_chars,
+        "oversized": True,
+        "full_bytes": item_bytes,
+        "note": "use get_message for full content",
+        **hop_keep,
+    }
+    if _indented_item_len(stub) > item_budget:
+        stub["from_agent"] = ""
+        stub["from_agent_truncated"] = True
+        stub["from_agent"] = _fit_str_prefix(
+            orig_from,
+            lambda s, st=stub: _indented_item_len({**st, "from_agent": s}),
+            max(0, item_budget - 40),
+        )
+    if _indented_item_len(stub) > item_budget:
+        stub["to_agent"] = ""
+        stub["to_agent_truncated"] = True
+        stub["to_agent"] = _fit_str_prefix(
+            orig_to,
+            lambda s, st=stub: _indented_item_len({**st, "to_agent": s}),
+            item_budget,
+        )
+    if _indented_item_len(stub) <= item_budget:
+        if isinstance(orig_thread, str):
+            thread_budget = max(0, item_budget - (36 if subj_str else 0))
+            if _indented_item_len({**stub, "thread": orig_thread}) <= thread_budget:
+                stub["thread"] = orig_thread
+            elif (
+                _indented_item_len({**stub, "thread_truncated": True, "thread": ""})
+                <= thread_budget
+            ):
+                stub["thread_truncated"] = True
+                stub["thread"] = _fit_str_prefix(
+                    orig_thread,
+                    lambda s, st=stub: _indented_item_len({**st, "thread": s}),
+                    thread_budget,
+                )
+        if subj_str:
+            if _indented_item_len({**stub, "subject": subj_str}) <= item_budget:
+                stub["subject"] = subj_str
+            elif (
+                _indented_item_len({**stub, "subject_truncated": True, "subject": ""})
+                <= item_budget
+            ):
+                stub["subject_truncated"] = True
+                stub["subject"] = _fit_str_prefix(
+                    subj_str,
+                    lambda s, st=stub: _indented_item_len({**st, "subject": s}),
+                    item_budget,
+                )
+    if _indented_item_len(stub) <= item_budget:
+        return stub, include_trust_label
+
+    minimal_note: dict[str, Any] = {
+        "id": item["id"],
+        "body_chars": body_chars,
+        "oversized": True,
+        "full_bytes": item_bytes,
+        "note": "use get_message for full content",
+        **hop_keep,
+    }
+    minimal_bare: dict[str, Any] = {
+        "id": item["id"],
+        "body_chars": body_chars,
+        "oversized": True,
+        "full_bytes": item_bytes,
+        **hop_keep,
+    }
+    for cand in (minimal_note, minimal_bare):
+        if _indented_item_len(cand) <= item_budget:
+            return cand, include_trust_label
+    if include_trust_label:
+        trunc_env_sample.pop("content_trust", None)
+        include_trust_label = False
+        item_budget = max(0, budget - _mcp_json_len(trunc_env_sample) - 4)
+        for cand in (minimal_note, minimal_bare):
+            if _indented_item_len(cand) <= item_budget:
+                return cand, include_trust_label
+    return None, include_trust_label
+
+
 def _fit_search_page(
     all_msgs: list[dict[str, Any]],
     *,
     base_envelope: dict[str, Any],
     budget: int,
+    headers_only: bool = False,
 ) -> tuple[list[dict[str, Any]] | None, bool, bool]:
     """Fit search result items into *budget* bytes using exact FastMCP JSON sizing."""
     plain_bare = {**base_envelope, "count": len(all_msgs), "messages": []}
-    plain_with_trust = {**plain_bare, "content_trust": UNTRUSTED_CONTENT_TRUST_LABEL}
+    plain_with_trust = (
+        plain_bare
+        if headers_only
+        else {**plain_bare, "content_trust": UNTRUSTED_CONTENT_TRUST_LABEL}
+    )
     running_bare = _mcp_json_len(plain_bare)
     running_with_trust = _mcp_json_len(plain_with_trust)
     fits_bare = running_bare <= budget
-    fits_with_trust = running_with_trust <= budget
+    fits_with_trust = (not headers_only) and (running_with_trust <= budget)
     cached_item_bytes: list[int] = []
     if fits_bare:
         for idx, item in enumerate(all_msgs):
@@ -145,7 +265,6 @@ def _fit_search_page(
 
     trunc_env: dict[str, Any] = {
         **base_envelope,
-        "content_trust": UNTRUSTED_CONTENT_TRUST_LABEL,
         "count": len(all_msgs),
         "messages": [],
         "truncated": True,
@@ -153,9 +272,11 @@ def _fit_search_page(
         "omitted": len(all_msgs),
         "omitted_count": len(all_msgs),
     }
+    if not headers_only:
+        trunc_env["content_trust"] = UNTRUSTED_CONTENT_TRUST_LABEL
     trunc_env_bytes = _mcp_json_len(trunc_env)
-    include_trust = trunc_env_bytes <= budget
-    if not include_trust:
+    include_trust = (not headers_only) and (trunc_env_bytes <= budget)
+    if not headers_only and not include_trust:
         trunc_env.pop("content_trust", None)
         trunc_env_bytes = _mcp_json_len(trunc_env)
     if trunc_env_bytes > budget:
@@ -173,15 +294,25 @@ def _fit_search_page(
             used_total += delta
             continue
         if not msgs:
-            fitted, include_trust = _fit_first_inbox_item(
-                item,
-                trunc_env,
-                total=len(all_msgs),
-                since_id=0,
-                budget=budget,
-                item_bytes=item_bytes,
-                include_trust_label=include_trust,
-            )
+            if headers_only:
+                fitted, include_trust = _fit_first_header_item(
+                    item,
+                    trunc_env,
+                    total=len(all_msgs),
+                    budget=budget,
+                    item_bytes=item_bytes,
+                    include_trust_label=include_trust,
+                )
+            else:
+                fitted, include_trust = _fit_first_inbox_item(
+                    item,
+                    trunc_env,
+                    total=len(all_msgs),
+                    since_id=0,
+                    budget=budget,
+                    item_bytes=item_bytes,
+                    include_trust_label=include_trust,
+                )
             if fitted is None:
                 return None, True, include_trust
             msgs.append(fitted)
@@ -351,8 +482,14 @@ def register_search_messages(inst: AuthenticatedBusInstance, mcp: FastMCP):
         """
         ctx = inst._current_ctx()
         p = ctx.principal
-        # Defense-in-depth: restricted facade keys may never call bus-scope search.
-        if p is not None and p.scope == "facade":
+        # Unconditional defense-in-depth refusal across off/shadow/enforce:
+        # facade keys, ID-only poller/wake-controller keys, and service keys
+        # without an explicit search_messages grant may never search bodies.
+        if p is not None and (
+            p.scope == "facade"
+            or p.client_class in ("poller", "wake-controller")
+            or (p.scope == "service" and "search_messages" not in p.allowed_tools)
+        ):
             inst.record_audit(
                 ctx=ctx,
                 tool="search_messages",
@@ -362,6 +499,9 @@ def register_search_messages(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 alarm=True,
             )
             return {"ok": False, "error": "forbidden_tool", "messages": []}
+
+        if not isinstance(agent, str) or not _is_valid_utf8_str(agent) or "\x00" in agent:
+            return {"ok": False, "error": "invalid_agent", "messages": []}
 
         reserved_err = inst._check_reserved_sender(ctx, agent, tool="search_messages")
         if reserved_err is not None:
@@ -405,54 +545,48 @@ def register_search_messages(inst: AuthenticatedBusInstance, mcp: FastMCP):
 
         if not terms:
             backend = "fts5" if _schema.fts5_available() else "like"
-            return {
-                "ok": True,
-                "agent": eff,
-                "query": cleaned_query,
-                "search_backend": backend,
-                "count": 0,
-                "messages": [],
-            }
+            all_msgs: list[dict[str, Any]] = []
+        else:
+            limit_val = max(1, min(int(limit), 200))
+            vis_sql, vis_params, allowed_threads_filter = _search_visibility_where(inst, p, eff)
+            filter_clauses: list[str] = []
+            filter_params: list[Any] = []
+            if unread_only:
+                filter_clauses.append("m.acked=0")
+            if thread:
+                filter_clauses.append("m.thread=?")
+                filter_params.append(thread)
+            if from_agent:
+                filter_clauses.append("m.from_agent=?")
+                filter_params.append(from_agent)
+            if to_agent:
+                filter_clauses.append("m.to_agent=?")
+                filter_params.append(to_agent)
+            filters_sql = (" AND " + " AND ".join(filter_clauses)) if filter_clauses else ""
 
-        limit_val = max(1, min(int(limit), 200))
-        vis_sql, vis_params, allowed_threads_filter = _search_visibility_where(inst, p, eff)
-        filter_clauses: list[str] = []
-        filter_params: list[Any] = []
-        if unread_only:
-            filter_clauses.append("m.acked=0")
-        if thread:
-            filter_clauses.append("m.thread=?")
-            filter_params.append(thread)
-        if from_agent:
-            filter_clauses.append("m.from_agent=?")
-            filter_params.append(from_agent)
-        if to_agent:
-            filter_clauses.append("m.to_agent=?")
-            filter_params.append(to_agent)
-        filters_sql = (" AND " + " AND ".join(filter_clauses)) if filter_clauses else ""
-
-        cols = (
-            "m.id,m.ts,m.from_agent,m.to_agent,m.subject,m.thread,m.acked,m.acked_ts,"
-            "m.done,m.done_ts,m.done_by,m.result,m.authenticated_from_principal,"
-            "m.client_class,m.hop"
-        )
-        cols += ",LENGTH(m.body) AS body_chars" if headers_only else ",m.body"
-
-        with inst._conn() as c:
-            rows, backend = _execute_search_query(
-                inst,
-                c,
-                cols=cols,
-                vis_sql=vis_sql,
-                vis_params=vis_params,
-                allowed_threads_filter=allowed_threads_filter,
-                filters_sql=filters_sql,
-                filters_params=filter_params,
-                terms=terms,
-                limit=limit_val,
+            cols = (
+                "m.id,m.ts,m.from_agent,m.to_agent,m.subject,m.thread,m.acked,m.acked_ts,"
+                "m.done,m.done_ts,m.done_by,m.result,m.authenticated_from_principal,"
+                "m.client_class,m.hop"
             )
+            cols += ",LENGTH(m.body) AS body_chars" if headers_only else ",m.body"
 
-        all_msgs = _normalize_search_rows(rows)
+            with inst._conn() as c:
+                rows, backend = _execute_search_query(
+                    inst,
+                    c,
+                    cols=cols,
+                    vis_sql=vis_sql,
+                    vis_params=vis_params,
+                    allowed_threads_filter=allowed_threads_filter,
+                    filters_sql=filters_sql,
+                    filters_params=filter_params,
+                    terms=terms,
+                    limit=limit_val,
+                )
+
+            all_msgs = _normalize_search_rows(rows)
+
         base_envelope: dict[str, Any] = {
             "ok": True,
             "agent": eff,
@@ -460,7 +594,10 @@ def register_search_messages(inst: AuthenticatedBusInstance, mcp: FastMCP):
             "search_backend": backend,
         }
         msgs, truncated, include_trust_label = _fit_search_page(
-            all_msgs, base_envelope=base_envelope, budget=inst.read_byte_budget
+            all_msgs,
+            base_envelope=base_envelope,
+            budget=inst.read_byte_budget,
+            headers_only=bool(headers_only),
         )
         if msgs is None:
             return {

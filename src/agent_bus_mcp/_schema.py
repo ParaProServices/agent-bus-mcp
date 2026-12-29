@@ -42,6 +42,67 @@ _FTS5_TRIGGERS = (
     ),
 )
 _FTS5_REBUILD = "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')"
+# Exact sqlite_schema rows produced by _FTS5_TABLE + _FTS5_TRIGGERS so v2
+# FTS5-backed stores still pass schema validation on SQLite builds without FTS5.
+_FTS5_EXPECTED_OBJECTS = (
+    (
+        "table",
+        "messages_fts",
+        "messages_fts",
+        "CREATE VIRTUAL TABLE messages_fts USING fts5("
+        "subject, body, content='messages', content_rowid='id', tokenize='unicode61')",
+    ),
+    (
+        "table",
+        "messages_fts_config",
+        "messages_fts_config",
+        "CREATE TABLE 'messages_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID",
+    ),
+    (
+        "table",
+        "messages_fts_data",
+        "messages_fts_data",
+        "CREATE TABLE 'messages_fts_data'(id INTEGER PRIMARY KEY, block BLOB)",
+    ),
+    (
+        "table",
+        "messages_fts_docsize",
+        "messages_fts_docsize",
+        "CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
+    ),
+    (
+        "table",
+        "messages_fts_idx",
+        "messages_fts_idx",
+        "CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+    ),
+    (
+        "trigger",
+        "messages_fts_ad",
+        "messages",
+        "CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN "
+        "INSERT INTO messages_fts(messages_fts, rowid, subject, body) "
+        "VALUES('delete', old.id, old.subject, old.body); END",
+    ),
+    (
+        "trigger",
+        "messages_fts_ai",
+        "messages",
+        "CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN "
+        "INSERT INTO messages_fts(rowid, subject, body) "
+        "VALUES (new.id, new.subject, new.body); END",
+    ),
+    (
+        "trigger",
+        "messages_fts_au",
+        "messages",
+        "CREATE TRIGGER messages_fts_au AFTER UPDATE OF subject, body ON messages BEGIN "
+        "INSERT INTO messages_fts(messages_fts, rowid, subject, body) "
+        "VALUES('delete', old.id, old.subject, old.body); "
+        "INSERT INTO messages_fts(rowid, subject, body) "
+        "VALUES (new.id, new.subject, new.body); END",
+    ),
+)
 
 
 def is_managed_version(version):
@@ -79,7 +140,7 @@ def apply_fts5_schema(conn, *, rebuild=True):
 
 
 def ensure_fts5_index(conn):
-    """Ensure ``messages_fts`` exists on *conn*, upgrading managed v1 stores to v2.
+    """Ensure ``messages_fts`` exists on *conn*, upgrading managed v1/v2 stores cleanly.
 
     Returns True if FTS5 is ready on *conn*, or False if FTS5 is unavailable or
     *conn* is read-only. Uses a savepoint so failed DDL never poisons an outer
@@ -96,9 +157,10 @@ def ensure_fts5_index(conn):
             conn.execute("RELEASE fts5_init")
             return False
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 1:
+        if version in (1, 2):
             conn.execute("UPDATE bus_meta SET value='2' WHERE key='schema_version'")
             conn.execute("UPDATE bus_meta SET value=? WHERE key='last_migrated_by'", (BUILD,))
+            conn.execute("INSERT OR REPLACE INTO bus_meta VALUES('fts5_enabled','1')")
             conn.execute("PRAGMA user_version=2")
         conn.execute("RELEASE fts5_init")
         return True
@@ -265,13 +327,16 @@ def build_patch(value):
 assert build_patch(BUILD) is not None
 
 
-def metadata(epoch, *, schema_version="1"):
-    return dict(
+def metadata(epoch, *, schema_version="1", fts5_enabled=None):
+    meta = dict(
         bus_epoch=epoch,
         schema_version=str(schema_version),
         created_by=BUILD,
         last_migrated_by=BUILD,
     )
+    if str(schema_version) == "2":
+        meta["fts5_enabled"] = "1" if fts5_enabled else "0"
+    return meta
 
 
 def epoch_of(conn):
@@ -281,9 +346,13 @@ def epoch_of(conn):
     epoch = meta.get("bus_epoch", "")
     created = build_patch(meta.get("created_by"))
     migrated = build_patch(meta.get("last_migrated_by"))
+    expected_keys = {"bus_epoch", "schema_version", "created_by", "last_migrated_by"}
+    if version == 2:
+        expected_keys.add("fts5_enabled")
     check(
-        set(meta) == {"bus_epoch", "schema_version", "created_by", "last_migrated_by"}
+        set(meta) == expected_keys
         and meta.get("schema_version") == str(version)
+        and (version != 2 or meta.get("fts5_enabled") in ("0", "1"))
         and re.fullmatch("[0-9a-f]{32}", epoch)
         and created is not None
         and migrated is not None
@@ -355,23 +424,28 @@ def _migrate_stage(db, epoch, restore, enable_fts5):
         check(version in (0, *MANAGED_VERSIONS), Evidence.SCHEMA_TOO_NEW)
         validate(conn, is_managed_version(version))
         if not version:
-            use_fts = bool(enable_fts5 and fts5_available()) or has_fts5_schema(conn)
-            target = 2 if use_fts else 1
+            prior_fts = has_fts5_schema(conn)
+            target = 2 if (enable_fts5 or prior_fts) else 1
+            fts_applied = prior_fts
+            if target == 2 and not prior_fts:
+                fts_applied = apply_fts5_schema(conn, rebuild=True)
             conn.execute(_META)
             conn.executemany(
                 "INSERT INTO bus_meta VALUES(?,?)",
-                metadata(epoch, schema_version=str(target)).items(),
+                metadata(epoch, schema_version=str(target), fts5_enabled=fts_applied).items(),
             )
-            if use_fts:
-                check(apply_fts5_schema(conn, rebuild=True), "fts5 unavailable")
             conn.execute(f"PRAGMA user_version={target}")
         else:
             if restore and epoch_of(conn) != epoch:
                 conn.execute("UPDATE bus_meta SET value=? WHERE key='bus_epoch'", (epoch,))
-            if version == 1 and enable_fts5 and fts5_available():
-                check(apply_fts5_schema(conn, rebuild=True), "fts5 unavailable")
+            if version == 1 and enable_fts5:
+                fts_applied = apply_fts5_schema(conn, rebuild=True)
                 conn.execute("UPDATE bus_meta SET value='2' WHERE key='schema_version'")
                 conn.execute("UPDATE bus_meta SET value=? WHERE key='last_migrated_by'", (BUILD,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO bus_meta VALUES('fts5_enabled',?)",
+                    ("1" if fts_applied else "0",),
+                )
                 conn.execute("PRAGMA user_version=2")
         check(epoch_of(conn) == epoch, "epoch conflict")
         validate(conn, True)
@@ -531,18 +605,28 @@ def objects(conn):
 
 def validate(conn, managed):
     # Check schema SQL independently of data-dependent allocation of root pages.
+    # Schema v2 covers message FTS5 indexing (recorded via bus_meta.fts5_enabled);
+    # future schema additions (such as ADR-gated file_leases) extend MANAGED_VERSIONS.
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if managed:
         check(is_managed_version(version), "unsupported schema")
     fts = has_fts5_schema(conn)
     if managed and version == 1:
         check(not fts, "unsupported schema")
-    if managed and version == 2 and fts5_available():
-        check(fts, "unsupported schema")
+    if managed and version == 2:
+        meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
+        fts_flag = meta.get("fts5_enabled")
+        check(fts_flag in ("0", "1"), "unsupported schema")
+        check(fts == (fts_flag == "1"), "unsupported schema")
     with closing(sqlite3.connect(":memory:")) as reference:
         stage_fresh_v0_db_on(reference)
         if managed:
             reference.execute(_META)
-        if fts:
+        if fts and fts5_available():
             check(apply_fts5_schema(reference, rebuild=False), "unsupported schema")
-        check(objects(reference) == objects(conn), "unsupported schema")
+            expected = objects(reference)
+        elif fts:
+            expected = sorted([*objects(reference), *_FTS5_EXPECTED_OBJECTS])
+        else:
+            expected = objects(reference)
+        check(expected == objects(conn), "unsupported schema")

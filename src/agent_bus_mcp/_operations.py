@@ -294,6 +294,31 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     raise ManagedError("unknown_command", 2)
 
 
+def _redact_search_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact credential-shaped text in returned CLI search results."""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return payload
+    sanitized: list[Any] = []
+    for item in msgs:
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+        copy = dict(item)
+        redacted: list[str] = []
+        for field in ("subject", "body", "result", "thread"):
+            val = copy.get(field)
+            if isinstance(val, str) and val:
+                kind = _credentials.credential_shape(val)
+                if kind is not None:
+                    copy[field] = f"[redacted:{kind}]"
+                    redacted.append(field)
+        if redacted:
+            copy["redacted_fields"] = redacted
+        sanitized.append(copy)
+    return {**payload, "messages": sanitized}
+
+
 def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str) -> tuple[int, dict[str, Any]]:
     env_seat = os.environ.get("AGENT_BUS_SEAT")
     seat = str(opts.get("seat") or env_seat or "")
@@ -306,6 +331,8 @@ def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str) -> t
     payload = _unwrap(raw)
     payload["v"] = 1
     if payload.get("ok") is True:
+        if cmd == "search":
+            payload = _redact_search_payload(payload)
         return 0, payload
     err = str(payload.get("error", ""))
     return (2 if err in _REFUSALS or "invalid" in err or "unauthorized" in err else 1), payload
