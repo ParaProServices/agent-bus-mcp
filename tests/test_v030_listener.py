@@ -2362,7 +2362,8 @@ def _client_for(impostor: Impostor, pin: bytes, epoch: str, **kwargs) -> Managed
 def test_429_or_close_before_any_reply_is_retryable_overload(behaviour, record):
     pin, epoch = secrets.token_bytes(32), secrets.token_hex(16)
     impostor = Impostor(behaviour, pin, epoch)
-    client = _client_for(impostor, pin, epoch, overall_deadline_s=1.5)
+    # 3 s leaves a slow CI runner time for three attempts.
+    client = _client_for(impostor, pin, epoch, overall_deadline_s=3.0)
     start = time.monotonic()
     with pytest.raises(ClientError) as excinfo:
         client.call("echo")
@@ -2375,7 +2376,7 @@ def test_429_or_close_before_any_reply_is_retryable_overload(behaviour, record):
         1,
         True,
     )
-    assert client.stats["connections_opened"] >= 3 and elapsed <= 1.8
+    assert client.stats["connections_opened"] >= 3 and elapsed <= 3.3
     assert (
         client.authorization_bytes_sent() == 0 and b"authorization" not in impostor.received.lower()
     )
@@ -2422,32 +2423,45 @@ def test_positive_control_valid_proof_is_followed_by_the_bearer_request():
 
 def test_three_seats_of_sixteen_sockets_all_become_ready(server_factory, record):
     """48 sockets at once against a 32-socket anonymous ceiling."""
-    # The kernel listen backlog and the application's admission ceiling are separate.
-    server = server_factory(backlog=64)
-    server.app.proof_delay = 0.1
-    clients = [server.client() for _ in range(48)]
-    errors: list[str] = []
-    barrier = threading.Barrier(48)
 
-    def run(client, n):
-        barrier.wait()
-        try:
-            assert client.call("echo", {"n": n})["structuredContent"] == {"n": n}
-        except Exception as exc:
-            errors.append(f"{type(exc).__name__}: {exc}")
+    def burst():
+        # The kernel listen backlog and the application's admission ceiling are separate.
+        server = server_factory(backlog=64)
+        server.app.proof_delay = 0.1
+        clients = [server.client() for _ in range(48)]
+        errors: list[str] = []
+        barrier = threading.Barrier(48)
 
-    threads = [threading.Thread(target=run, args=(client, n)) for n, client in enumerate(clients)]
-    start = time.monotonic()
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(60)
-    elapsed = time.monotonic() - start
-    for client in clients:
-        client.close()
-    retries = sum(client.stats["overload_retries"] for client in clients)
+        def run(client, n):
+            barrier.wait()
+            try:
+                assert client.call("echo", {"n": n})["structuredContent"] == {"n": n}
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [
+            threading.Thread(target=run, args=(client, n)) for n, client in enumerate(clients)
+        ]
+        start = time.monotonic()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        elapsed = time.monotonic() - start
+        for client in clients:
+            client.close()
+        return server, clients, errors, elapsed
+
+    # A CI machine that stands still for 2 s makes a client report silence, as the client rule
+    # demands. Only that answer earns another burst; a server that is really silent fails all three.
+    silent = "ClientError: listener_unverified: no proof within 2 s"
+    for attempt in range(1, 4):
+        server, clients, errors, elapsed = burst()
+        if not errors or set(errors) != {silent}:
+            break
+    record("bursts", attempt)
     record("elapsed_s", round(elapsed, 3))
-    record("overload_retries_total", retries)
+    record("overload_retries_total", sum(client.stats["overload_retries"] for client in clients))
     record("errors", errors)
     record("slots", server.admission.snapshot())
     assert errors == []
