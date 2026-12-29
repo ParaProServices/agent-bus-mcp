@@ -105,6 +105,10 @@ def test_parser_streams(tmp_path: Path, monkeypatch: Any) -> None:
         ["read", "--limit", "201"],
         ["read", "--limit", "notanint"],
         ["setup", "--seat", "alpha", "--role", "superadmin"],
+        ["claim", "--reason", "x"],
+        ["claim", "--id", "1", "--lease-seconds", "29"],
+        ["renew-claim", "--id", "1"],
+        ["release-claim", "--claim-epoch", "1"],
         ["setup", "--seat", "alpha", "--tools", "whoami,whoami"],
         ["admin", "unknown-sub"],
         ["admin", "retire-listener-key", "--retire", "1"],
@@ -440,6 +444,31 @@ def test_task_lifecycle(tmp_path: Path, monkeypatch: Any) -> None:
         race = _run_concurrent_complete(root, msg_id)
         assert any(r[0] == 0 and json.loads(r[1])["ok"] is True for r in race)
         assert all(r[2] == "" for r in race)
+
+        def task(command: str, *options: str, expected: int = 0) -> dict[str, Any]:
+            rc, out, err = _run_cli(
+                [command, "--state-root", str(root), *options, "--json"], stdin=_FakeTTY("done")
+            )
+            assert rc == expected and err == "", (command, out, err)
+            return json.loads(out)
+
+        sent = task("send", "--to", "beta", "--subject", "task", "--body-stdin")
+        ident = ("--id", str(sent["message_id"]))
+        claim = task("claim", *ident, "--lease-seconds", "60", "--reason", "mine")
+        assert task("claim", *ident, expected=1)["error"] == "already_claimed"
+        proof = (*ident, "--claim-epoch", str(claim["claim_epoch"]))
+        assert task("renew-claim", *proof, expected=2)["error"] == "claim_token_missing"
+        monkeypatch.setenv("AGENT_BUS_CLAIM_TOKEN", claim["claim_token"])
+        assert task("renew-claim", *proof, "--lease-seconds", "90")["claimed_until"] > claim["claimed_until"]
+        assert task("release-claim", *proof)["released"] is True
+        assert task("release-claim", *proof, expected=1)["error"] == "claim_not_held"
+        claim = task("claim", *ident)
+        monkeypatch.setenv("AGENT_BUS_CLAIM_TOKEN", claim["claim_token"])
+        proof = (*ident, "--result-stdin", "--claim-epoch", str(claim["claim_epoch"]), "--evidence")
+        assert task("complete", *proof, "[1]", expected=2)["error"] == "invalid_evidence"
+        assert task("complete", *proof, '{"commit":"abc"}')["completed"] is True
+        read = task("read", *ident)
+        assert read["message"]["result"] == 'done\nevidence: {"commit":"abc"}'
 
         rc, out, err = _run_cli(["agents", "--state-root", str(root), "--json"])
         assert rc == 0 and json.loads(out)["ok"] is True
