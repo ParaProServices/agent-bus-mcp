@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in fixtures for managed state only."""
 
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -24,6 +25,18 @@ def pytest_configure(config):
         inspect_parent(Path(tempfile.gettempdir()))
     except ManagedError:
         config.option.basetemp = str(Path(local) / f"abm-pytest-{os.getpid()}")
+
+
+@pytest.fixture(autouse=True)
+def _logging_as_before():
+    """A server started inside the test process turns off log propagation; undo that for the next test."""
+    prefixes = ("mcp", "uvicorn", "starlette", "anyio", "httpx", "httpcore", "bus_auth_server")
+    known = {name for name in logging.root.manager.loggerDict if name.split(".")[0] in prefixes}
+    before = {name: logging.getLogger(name).propagate for name in known | set(prefixes)}
+    yield
+    for name in list(logging.root.manager.loggerDict):
+        if name.split(".")[0] in prefixes:
+            logging.getLogger(name).propagate = before.get(name, True)
 
 
 @pytest.fixture
