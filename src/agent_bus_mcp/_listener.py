@@ -31,7 +31,9 @@ import re
 import secrets
 import socket
 import sys
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
 
 import uvicorn
 
@@ -303,7 +305,7 @@ def serve_managed(
     backlog: int = 32,
     on_lifespan_shutdown: Callable[[], Any] | None = None,
     allow_uncertified_fixture: bool = False,
-    stop_binding: tuple | None = None,
+    stop_binding: tuple[Path, dict[str, Any]] | None = None,
     **uvicorn_options: Any,
 ) -> int:
     """Serve ``app`` on ``sock`` until stopped and return the exit status: 0 after a

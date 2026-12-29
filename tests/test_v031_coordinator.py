@@ -31,18 +31,18 @@ def open_seat(spec):
         io.lease(coord.barrier_lock_path(root)),
         io.lease(sdir / ".writer.lock"),
         io.lease(sdir / ".waiter.lock"),
+        closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as c,
     ):
-        with closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as c:
-            c.execute("BEGIN IMMEDIATE")
-            coord.init_coordinator_schema(
-                c,
-                state_root=root,
-                bus_epoch=epoch,
-                seat=SEAT,
-                bus_db_id=coord.bus_db_identity(root),
-            )
-            coord.ensure_first_arm_rows(c, now=time.time())
-            c.commit()
+        c.execute("BEGIN IMMEDIATE")
+        coord.init_coordinator_schema(
+            c,
+            state_root=root,
+            bus_epoch=epoch,
+            seat=SEAT,
+            bus_db_id=coord.bus_db_identity(root),
+        )
+        coord.ensure_first_arm_rows(c, now=time.time())
+        c.commit()
     return epoch, sdir, db
 
 
@@ -71,9 +71,11 @@ def test_coordinator_identity_lock_errors_and_multiseat_barrier(spec):
     root = spec.root
     epoch = io.read(root / "profile.json")["bus_epoch"]
     started = time.perf_counter()
-    with io.lease(root / ".generation.lock"):
-        with pytest.raises(ManagedError, match="epoch_barrier_busy") as caught:
-            coord.ensure_coordinator_first_admission(root, epoch, lock_deadline=started + 0.15)
+    with (
+        io.lease(root / ".generation.lock"),
+        pytest.raises(ManagedError, match="epoch_barrier_busy") as caught,
+    ):
+        coord.ensure_coordinator_first_admission(root, epoch, lock_deadline=started + 0.15)
     assert caught.value.exit_code == Exit.CONFLICT
     assert not coord.coordinator_root(root).exists()
     epoch, _, db = open_seat(spec)

@@ -13,7 +13,7 @@ from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
 from . import _proof, _schema
-from ._errors import Exit, ManagedError, check, match
+from ._errors import Exit, ManagedError, check, match, require_present
 from ._proof import derive_pin
 
 __all__ = [
@@ -104,8 +104,8 @@ def _registry(root, row):
     registry = io.decode(io.load(root / "auth/auth_keys.json", limit=4 * 1024**2))
     check(registry["version"] == 1)
     AuthKeyStore.validate_records(registry["keys"])
-    record = next((k for k in registry["keys"] if k["key_id"] == row["key_id"]), None)
-    check(record and record["seat"] == row["seat"])
+    record = require_present(next((k for k in registry["keys"] if k["key_id"] == row["key_id"]), None))
+    check(record["seat"] == row["seat"])
     now = time.time()
     check(all(record.get(k) is None or record[k] > now for k in ("revoked_at", "expires_at")))
     return record

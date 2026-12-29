@@ -25,9 +25,10 @@ PHASES = RESTORE_COORDINATOR_PHASES | {
     "repairing",
     "complete",
 }
-BASE = set(
-    "v op_id kind phase seat role key_id old_sha256 new_sha256 owned_paths created_dir".split()
-)
+BASE = {
+    "v", "op_id", "kind", "phase", "seat", "role", "key_id", "old_sha256", "new_sha256",
+    "owned_paths", "created_dir",
+}
 
 
 def intent(kind, phase, **values):
@@ -49,7 +50,7 @@ def intent(kind, phase, **values):
 
 
 def validate(path, entry):
-    match(BASE <= entry.keys() and entry["phase"] in PHASES)
+    match(entry.keys() >= BASE and entry["phase"] in PHASES)
     if entry["phase"] in RESTORE_COORDINATOR_PHASES:
         match(entry["kind"] == "restore")
     match(

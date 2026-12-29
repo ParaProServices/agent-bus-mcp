@@ -218,9 +218,8 @@ def test_restore_service_handoff_and_runtime_lock(spec, monkeypatch):
     initialized(spec)
     root = spec.root
     args = _export_pair(spec)
-    with io.lease(root / ".service_runtime.lock"):
-        with pytest.raises(ManagedError) as caught:
-            restore.restore(root, *args, apply=True)
+    with io.lease(root / ".service_runtime.lock"), pytest.raises(ManagedError) as caught:
+        restore.restore(root, *args, apply=True)
     assert caught.value.exit_code == Exit.CONFLICT
     services = io.private(root / "services")
     managed = services / "managed.json"

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     # ctypes reads the Win32 fields through native pointers.
     # The restore callback is exercised by the Wave 1 service handoff test.
     def _native_and_service_references() -> None:
-        (
+        _ = (
             _restore.register_service_handoff_hook,
             _identity.installed_record_witness,
             _tether._PROCESSENTRY32W.dwSize,
@@ -44,13 +44,13 @@ BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
     ("src/agent_bus_mcp/auth_client.py", "method", "ReloadableAuthSession.ensure_ready", 60, "ae2e6ba77de3fcc323c5c90793d188ac78af985e6e9ce02dac6f73e8d4b52a20"),
     ("src/agent_bus_mcp/_bus/identity.py", "variable", "AuthContext.http_path", 60, "654e9843fa5069d86ec5d763dd5dc95a918a69d08a5595e4538921fce00dc748"),
     ("src/agent_bus_mcp/_bus/limits.py", "property", "_AnonymousRejectionTracker.total_recorded", 60, "a717055860f8b1ee0be8473a1ff5f8282a2ee3044d04f477369fb0e2bfcb045f"),
-    ("src/agent_bus_mcp/_bus/storage.py", "attribute", "BusStorage._conn.row_factory", 60, "7f036f39fce11d269be379436e906e1c7787e3fac347fc7e3aaf1a5dcd93c59e"),
+    ("src/agent_bus_mcp/_bus/storage.py", "attribute", "BusStorage._conn.row_factory", 60, "afc710189fd97474d2198b93d4048379d26b3c7a09b8b1cd89b8a62a9e23dc83"),
     ("src/agent_bus_mcp/_bus/transport.py", "attribute", "BusAuthMiddleware.__init__.inner_call_count", 60, "89dd5fb42f18fffbe4b9258bbbfcfc39aa8d999401e976d071acd22215c54f70"),
-    ("src/agent_bus_mcp/_bus/transport.py", "attribute", "BusAuthMiddleware.__call__.inner_call_count", 60, "f460590079f8aa0e289ff58505e20fe03c1465db8203944df27f8213d43e515b"),
+    ("src/agent_bus_mcp/_bus/transport.py", "attribute", "BusAuthMiddleware.__call__.inner_call_count", 60, "b2620b769d20bb01302cccadb474625e55be489c422ad715e0949e7975b82cfe"),
     ("src/agent_bus_mcp/exit_wake.py", "function", "wake_status", 60, "4e20cb4fa9fae9bf8b90948082b2cafa50150e73a21f5709e1bbb202a7043425"),
     ("src/agent_bus_mcp/exit_wake.py", "method", "_local_opener._NoRedirect.redirect_request", 60, "094ffe323bf27cdb2272c6981f5d714d9e7f1a05b72c8e8fdefed32c1c313660"),
     ("src/agent_bus_mcp/exit_wake.py", "variable", "_local_opener._NoRedirect.redirect_request.newurl", 100, "094ffe323bf27cdb2272c6981f5d714d9e7f1a05b72c8e8fdefed32c1c313660"),
-    ("src/agent_bus_mcp/exit_wake.py", "attribute", "_local_opener._DeadlineConnection.connect._create_connection", 60, "19593a202774f4f7dd5d3761ebc1049add2b290d62d7bca3d8cd5cfebbb68e52"),
+    ("src/agent_bus_mcp/exit_wake.py", "attribute", "_local_opener._DeadlineConnection.connect._create_connection", 60, "50f4cc899e5c850236a8164a07cb5b570c37da4b6be6d8735b13b1587b9cd3ae"),
     ("src/agent_bus_mcp/exit_wake.py", "method", "_local_opener._DeadlineHandler.http_open", 60, "da9c4c8fa8713c9efc73d52ef3ded65dc36b4dd40d407528ba4061c8aef135d3"),
     ("src/agent_bus_mcp/server.py", "function", "_probe_has_active_keys", 60, "c79f7777e66ff137793df8c7a72a713151697843aa716d0831eecfc1800e7932"),
     ("src/agent_bus_mcp/server.py", "function", "__getattr__", 60, "1e0d5cf1cd9a094fdaa2420769262ab2f50944d65375b530cd4adf334a54821d"),
@@ -123,7 +123,7 @@ DISPOSITIONS: tuple[dict[str, str | int], ...] = (
         "kind": "attribute",
         "qualname": "_win_create_suspended.cb",
         "confidence": 60,
-        "source_fragment_sha256": "ec2d1c84533f12872b3fdc5f2602630fb449c54880a1773197c8c90b0ac4d3bb",
+        "source_fragment_sha256": "9db3b726510d9fdcbc4249f1766dcb37d7d0a051952c8641b16aa6a850edcec9",
         "owner": "maintainers",
         "reason": "The OS consumes this ctypes structure field through its address.",
         "dynamic_consumer": "Win32 CreateProcessW",
@@ -135,7 +135,7 @@ DISPOSITIONS: tuple[dict[str, str | int], ...] = (
         "kind": "attribute",
         "qualname": "_win_create_suspended.lpAttributeList",
         "confidence": 60,
-        "source_fragment_sha256": "ec2d1c84533f12872b3fdc5f2602630fb449c54880a1773197c8c90b0ac4d3bb",
+        "source_fragment_sha256": "9db3b726510d9fdcbc4249f1766dcb37d7d0a051952c8641b16aa6a850edcec9",
         "owner": "maintainers",
         "reason": "The OS consumes this ctypes structure field through its address.",
         "dynamic_consumer": "Win32 CreateProcessW",
@@ -243,7 +243,7 @@ DISPOSITIONS: tuple[dict[str, str | int], ...] = (
         "kind": "attribute",
         "qualname": "child_stop_monitor.monitor.should_exit",
         "confidence": 60,
-        "source_fragment_sha256": "e96450b28c138b1bf14b0e6336662f5ab5f3bd26d1ba29b5db4ed3df0ab28edc",
+        "source_fragment_sha256": "dc8e595861e3a09b4749b23a25392f8cb42a248b4b672f409e34c4049cda6763",
         "owner": "maintainers",
         "reason": "The server reads this attribute to enter its lifespan shutdown.",
         "dynamic_consumer": "Uvicorn server shutdown loop",

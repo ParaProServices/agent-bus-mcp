@@ -37,7 +37,7 @@ def _private_dir(tmp_path: Path, name: str) -> Path:
 
 def _iso_utc(offset_seconds: float) -> str:
     dt = datetime.datetime.fromtimestamp(
-        time.time() + offset_seconds, tz=datetime.timezone.utc
+        time.time() + offset_seconds, tz=datetime.UTC
     )
     return dt.isoformat().replace("+00:00", "Z")
 
@@ -1075,7 +1075,7 @@ def test_build_server_instance_empty_mode_does_not_reread_env_off(
     reg, _tok, _rec = _write_active_registry(tmp_path, "no_reread_reg")
     logs = _private_dir(tmp_path, "no_reread_logs")
     future_iso = datetime.datetime.fromtimestamp(
-        time.time() + 3600, tz=datetime.timezone.utc
+        time.time() + 3600, tz=datetime.UTC
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setenv("AGENT_BUS_AUTH_MODE", "off")
     monkeypatch.setenv("AGENT_BUS_INSECURE_OVERRIDE_UNTIL", future_iso)

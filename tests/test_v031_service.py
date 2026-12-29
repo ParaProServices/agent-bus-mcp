@@ -5,6 +5,7 @@ import io as streams
 import json
 import os
 import shutil
+import signal
 import site
 import socket
 import stat
@@ -272,9 +273,8 @@ def test_posix_venv_pins_are_independent_of_python_alias(tmp_path, monkeypatch):
     python.write_bytes(b"interpreter")
     python3 = bin_dir / "python3"
     python3.write_bytes(b"alias")
-    fake_sys = SimpleNamespace(executable=str(python3), prefix=str(prefix), base_prefix=str(tmp_path))
+    fake_sys = SimpleNamespace(platform="linux", executable=str(python3), prefix=str(prefix), base_prefix=str(tmp_path))
     monkeypatch.setattr(service, "sys", fake_sys)
-    monkeypatch.setattr(service, "os", SimpleNamespace(name="posix"))
     monkeypatch.setattr(service, "_is_ephemeral", lambda _: False)
     monkeypatch.setattr(service, "_trusted_executable_path", lambda _: None)
     meta = dict(executable=str(python), version="0.3.1", record_projection_sha256="0" * 64)
@@ -292,14 +292,41 @@ def test_windows_venv_without_pythonw_is_refused(tmp_path, monkeypatch):
     (prefix / "pyvenv.cfg").touch()
     python = prefix / "Scripts/python.exe"
     python.touch()
-    monkeypatch.setattr(service, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(service, "sys", SimpleNamespace(
-        executable=str(python), prefix=str(prefix), base_prefix=str(tmp_path),
+        platform="win32", executable=str(python), prefix=str(prefix), base_prefix=str(tmp_path),
     ))
     monkeypatch.setattr(service, "_is_ephemeral", lambda _: False)
     with pytest.raises(ManagedError, match="interpreter_unverified") as caught:
         service._pins(tmp_path, {}, None, {"executable": str(python)})
     assert caught.value.exit_code == Exit.REFUSED
+
+
+@pytest.mark.parametrize("auth_failure", [True, False])
+def test_serve_preserves_startup_error_type(spec, monkeypatch, auth_failure):
+    from agent_bus_mcp.auth_client import BusAuthConfigError
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        bound = f"127.0.0.1:{probe.getsockname()[1]}"
+    setup_state(spec, monkeypatch, bus=bound)
+    failure = BusAuthConfigError("invalid", "synthetic detail") if auth_failure else OSError("store")
+
+    def fail_build(_config):
+        raise failure
+
+    monkeypatch.setattr(_operations, "scrub_serve_env", lambda: None)
+    monkeypatch.setattr(_operations, "_configure_serve_logging", lambda: None)
+    monkeypatch.setattr(server, "_build_instance_from_config", fail_build)
+    if auth_failure:
+        with pytest.raises(ManagedError, match="^auth_config_invalid$") as caught:
+            _operations.run_serve(spec.root)
+        assert caught.value.exit_code == Exit.REFUSED
+        assert caught.value.__cause__ is failure
+    else:
+        with pytest.raises(OSError) as caught:
+            _operations.run_serve(spec.root)
+        assert caught.value is failure
+    assert not (spec.root / "health/serve.json").exists()
 
 
 def test_serve_cleans_up_bus_and_receipt_after_startup_failure(spec, monkeypatch):
@@ -373,6 +400,33 @@ def test_resumed_install_stops_restarted_service_before_reconciliation(store, mo
     assert operations == ["stop", "reconcile"]
 
 
+def test_stop_cli_requires_watchdog_generation(tmp_path, monkeypatch):
+    stopped = []
+    watchdog = SimpleNamespace(
+        arm_phase=lambda deadline: ("ACCEPTED", None),
+        stop_threads=lambda: stopped.append(True),
+    )
+    monkeypatch.setattr(_tether, "HardDeadlineWatchdog", lambda: watchdog)
+    out = streams.StringIO()
+    assert service.stop_cli(tmp_path, {}, time.perf_counter(), out, raw=False) == 1
+    assert stopped == [True]
+    assert out.getvalue() == ""
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="platform=POSIX stop signals")
+def test_stop_signal_pipe_wakes_once_and_restores_handlers():
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    with ExitStack() as stack:
+        signals = process.StopSignals(stack, "a" * 32)
+        assert not signals.wait(0)
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        assert signals.wait(0)
+        assert os.read(signals.read_fd, 1) == b"\x01"
+        assert not signals.wait(0)
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous
+
+
 def test_stop_cli_reports_uninstalled_and_honors_json(store, monkeypatch):
     root, profile = store
     _test_manager(root, profile, monkeypatch)
@@ -392,8 +446,17 @@ def test_stop_cli_reports_uninstalled_and_honors_json(store, monkeypatch):
                 assert out.getvalue() == "" and err.getvalue() == "service_busy\n"
 
 
-def test_service_readiness_rollback_restore_handoff_and_xml(spec, monkeypatch):
-    setup_state(spec, monkeypatch)
+@pytest.fixture
+def unavailable_bus():
+    # Reserve a loopback port without listening. A service on 8080 would turn a
+    # connection failure into a response from an unrelated process.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        yield f"127.0.0.1:{probe.getsockname()[1]}"
+
+
+def test_service_readiness_rollback_restore_handoff_and_xml(spec, monkeypatch, unavailable_bus):
+    setup_state(spec, monkeypatch, bus=unavailable_bus)
     root = spec.root
     profile = io.read(root / "profile.json")
     mgr = _test_manager(root, profile, monkeypatch)

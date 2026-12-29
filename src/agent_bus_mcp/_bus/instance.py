@@ -8,14 +8,14 @@ import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from agent_bus_mcp import _write_admission
 from agent_bus_mcp._bus import provider
-from agent_bus_mcp._bus.audit import BusAudit, _SanitizedAuditLogger
+from agent_bus_mcp._bus.audit import _SanitizedAuditLogger
 from agent_bus_mcp._bus.identity import FACADE_SEAT_RE, AuthContext
 from agent_bus_mcp._bus.keys import AuthKeyStore
 from agent_bus_mcp._bus.limits import _AnonymousRejectionTracker, _PerKeyRateLimiter, _TokenBucket
@@ -34,8 +34,11 @@ from agent_bus_mcp._bus.policy import (
 from agent_bus_mcp._bus.presence import BusPresence
 from agent_bus_mcp._bus.registry import register_tools
 from agent_bus_mcp._bus.schema import BusSchema
-from agent_bus_mcp._bus.storage import _SQLITE_INT_MAX, _SQLITE_INT_MIN, BusStorage
+from agent_bus_mcp._bus.storage import _SQLITE_INT_MAX, _SQLITE_INT_MIN
 from agent_bus_mcp._bus.transport import BusAuthMiddleware, _ScopeFilteredFastMCP
+
+if TYPE_CHECKING:
+    from agent_bus_mcp._h11_admission import Admission
 
 _DEFAULT_INSTANCE_BROADCAST_INBOXES = frozenset({"fleet-primary", "fleet-secondary"})
 
@@ -66,8 +69,10 @@ def build_scratch_authenticated_app(
     )
 
 
-class AuthenticatedBusInstance(BusStorage, BusSchema, BusAudit, BusPolicy, BusPresence):
+class AuthenticatedBusInstance(BusSchema, BusPolicy, BusPresence):
     """Unified authenticated agent-bus instance (used by CLI server and tests)."""
+
+    admission: Admission | None
 
     def __init__(
         self,
@@ -318,18 +323,16 @@ class AuthenticatedBusInstance(BusStorage, BusSchema, BusAudit, BusPolicy, BusPr
             anchor = self._wal_anchor_conn
             self._wal_anchor_conn = None
             if anchor is not None:
-                try:
+                # best-effort shutdown cleanup
+                with contextlib.suppress(Exception):
                     anchor.close()
-                except Exception:  # best-effort shutdown cleanup
-                    pass
 
     def __del__(self) -> None:
         anchor = getattr(self, "_wal_anchor_conn", None)
         if anchor is not None:
-            try:
+            # best-effort GC cleanup
+            with contextlib.suppress(Exception):
                 anchor.close()
-            except Exception:  # best-effort GC cleanup
-                pass
 
     def _current_ctx(self) -> AuthContext:
         ctx = provider.auth_server()._AUTH_CTX.get()

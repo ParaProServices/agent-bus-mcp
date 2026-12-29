@@ -160,148 +160,146 @@ def test_facade_publish_and_send_task_share_message_count_quota(
     )
 
     async def _run() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                r1 = await _call_tool(
-                    client,
-                    tok_a,
-                    "publish",
-                    {"channel": "partner-updates", "body": "msg-1"},
-                    1,
-                )
-                r2 = await _call_tool(
-                    client,
-                    tok_a,
-                    "publish",
-                    {"channel": "partner-updates", "body": "msg-2"},
-                    2,
-                )
-                r3 = await _call_tool(
-                    client,
-                    tok_a,
-                    "send_task",
-                    {"to_agent": "seat-bridge", "task": "task-3"},
-                    3,
-                )
-                assert r1["ok"] is True and r2["ok"] is True and r3["ok"] is True
-                assert _db_principal_usage(db_path, "facade:ext-alpha") == (3, 16)
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            r1 = await _call_tool(
+                client,
+                tok_a,
+                "publish",
+                {"channel": "partner-updates", "body": "msg-1"},
+                1,
+            )
+            r2 = await _call_tool(
+                client,
+                tok_a,
+                "publish",
+                {"channel": "partner-updates", "body": "msg-2"},
+                2,
+            )
+            r3 = await _call_tool(
+                client,
+                tok_a,
+                "send_task",
+                {"to_agent": "seat-bridge", "task": "task-3"},
+                3,
+            )
+            assert r1["ok"] is True and r2["ok"] is True and r3["ok"] is True
+            assert _db_principal_usage(db_path, "facade:ext-alpha") == (3, 16)
 
-                refused_pub = await _call_tool(
+            refused_pub = await _call_tool(
+                client,
+                tok_a,
+                "publish",
+                {"channel": "partner-updates", "body": "over-4"},
+                4,
+            )
+            refused_task = await _call_tool(
+                client,
+                tok_a,
+                "send_task",
+                {"to_agent": "seat-bridge", "task": "over-5"},
+                5,
+            )
+            for refused in (refused_pub, refused_task):
+                assert refused["ok"] is False
+                assert refused["error"] == "quota_exceeded"
+                assert refused["max_messages"] == 3
+                assert refused["max_bytes"] == 1_000_000
+                assert "stored_messages" not in refused
+                assert "stored_bytes" not in refused
+
+            # Hammering past quota must not grow stored rows or bytes.
+            for i in range(5):
+                r_extra = await _call_tool(
                     client,
                     tok_a,
                     "publish",
-                    {"channel": "partner-updates", "body": "over-4"},
-                    4,
+                    {"channel": "partner-updates", "body": f"spam-{i}" * 100},
+                    10 + i,
                 )
-                refused_task = await _call_tool(
-                    client,
-                    tok_a,
-                    "send_task",
-                    {"to_agent": "seat-bridge", "task": "over-5"},
-                    5,
-                )
-                for refused in (refused_pub, refused_task):
-                    assert refused["ok"] is False
-                    assert refused["error"] == "quota_exceeded"
-                    assert refused["max_messages"] == 3
-                    assert refused["max_bytes"] == 1_000_000
-                    assert "stored_messages" not in refused
-                    assert "stored_bytes" not in refused
+                assert r_extra["ok"] is False and r_extra["error"] == "quota_exceeded"
 
-                # Hammering past quota must not grow stored rows or bytes.
-                for i in range(5):
-                    r_extra = await _call_tool(
-                        client,
-                        tok_a,
-                        "publish",
-                        {"channel": "partner-updates", "body": f"spam-{i}" * 100},
-                        10 + i,
-                    )
-                    assert r_extra["ok"] is False and r_extra["error"] == "quota_exceeded"
+            assert _db_principal_usage(db_path, "facade:ext-alpha") == (3, 16)
+            with contextlib.closing(sqlite3.connect(str(db_path))) as c:
+                total_messages = c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                audit_rows = c.execute(
+                    "SELECT tool, auth_result, authenticated_principal, target_message_id "
+                    "FROM auth_audit WHERE auth_result='quota_exceeded' ORDER BY id ASC"
+                ).fetchall()
+                alert_rows = c.execute(
+                    "SELECT recipient, subject, auth_result, authenticated_principal "
+                    "FROM auth_alerts WHERE auth_result='quota_exceeded' ORDER BY id ASC"
+                ).fetchall()
+            assert total_messages == 3
+            assert len(audit_rows) == 7
+            assert audit_rows[0] == (
+                "publish",
+                "quota_exceeded",
+                "facade:ext-alpha",
+                None,
+            )
+            assert audit_rows[1] == (
+                "send_task",
+                "quota_exceeded",
+                "facade:ext-alpha",
+                None,
+            )
+            assert len(alert_rows) >= 2
+            assert {r[0] for r in alert_rows} == {"orchestrator"}
+            assert {r[1] for r in alert_rows} == {"[security-alert] quota_exceeded"}
+            assert {r[3] for r in alert_rows} == {"facade:ext-alpha"}
 
-                assert _db_principal_usage(db_path, "facade:ext-alpha") == (3, 16)
-                with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-                    total_messages = c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                    audit_rows = c.execute(
-                        "SELECT tool, auth_result, authenticated_principal, target_message_id "
-                        "FROM auth_audit WHERE auth_result='quota_exceeded' ORDER BY id ASC"
-                    ).fetchall()
-                    alert_rows = c.execute(
-                        "SELECT recipient, subject, auth_result, authenticated_principal "
-                        "FROM auth_alerts WHERE auth_result='quota_exceeded' ORDER BY id ASC"
-                    ).fetchall()
-                assert total_messages == 3
-                assert len(audit_rows) == 7
-                assert audit_rows[0] == (
-                    "publish",
-                    "quota_exceeded",
-                    "facade:ext-alpha",
-                    None,
-                )
-                assert audit_rows[1] == (
-                    "send_task",
-                    "quota_exceeded",
-                    "facade:ext-alpha",
-                    None,
-                )
-                assert len(alert_rows) >= 2
-                assert {r[0] for r in alert_rows} == {"orchestrator"}
-                assert {r[1] for r in alert_rows} == {"[security-alert] quota_exceeded"}
-                assert {r[3] for r in alert_rows} == {"facade:ext-alpha"}
+            alarms = [
+                ev for ev in _alarm_events(log_dir) if ev.get("auth_result") == "quota_exceeded"
+            ]
+            assert len(alarms) >= 2
+            assert {ev["tool"] for ev in alarms} == {"publish", "send_task"}
 
-                alarms = [
-                    ev for ev in _alarm_events(log_dir) if ev.get("auth_result") == "quota_exceeded"
-                ]
-                assert len(alarms) >= 2
-                assert {ev["tool"] for ev in alarms} == {"publish", "send_task"}
+            # Separate facade principal and internal bus seat are unaffected.
+            r_b = await _call_tool(
+                client,
+                tok_b,
+                "publish",
+                {"channel": "partner-updates", "body": "from-beta"},
+                20,
+            )
+            assert r_b["ok"] is True
+            r_bus = await _call_tool(
+                client,
+                tok_bridge,
+                "send_message",
+                {
+                    "to_agent": "channel:partner-updates",
+                    "from_agent": "seat-bridge",
+                    "subject": "s",
+                    "body": "internal-ok",
+                },
+                21,
+            )
+            assert r_bus["ok"] is True
 
-                # Separate facade principal and internal bus seat are unaffected.
-                r_b = await _call_tool(
-                    client,
-                    tok_b,
-                    "publish",
-                    {"channel": "partner-updates", "body": "from-beta"},
-                    20,
-                )
-                assert r_b["ok"] is True
-                r_bus = await _call_tool(
-                    client,
-                    tok_bridge,
-                    "send_message",
-                    {
-                        "to_agent": "channel:partner-updates",
-                        "from_agent": "seat-bridge",
-                        "subject": "s",
-                        "body": "internal-ok",
-                    },
-                    21,
-                )
-                assert r_bus["ok"] is True
-
-                # Operator pruning frees quota immediately without restarting.
-                with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-                    with c:
-                        c.execute("DELETE FROM messages WHERE id=?", (r1["message_id"],))
-                assert _db_principal_usage(db_path, "facade:ext-alpha") == (2, 11)
-                r_recovered = await _call_tool(
-                    client,
-                    tok_a,
-                    "publish",
-                    {"channel": "partner-updates", "body": "after-prune"},
-                    22,
-                )
-                assert r_recovered["ok"] is True
-                r_full_again = await _call_tool(
-                    client,
-                    tok_a,
-                    "publish",
-                    {"channel": "partner-updates", "body": "full-again"},
-                    23,
-                )
-                assert r_full_again["ok"] is False and r_full_again["error"] == "quota_exceeded"
+            # Operator pruning frees quota immediately without restarting.
+            with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+                c.execute("DELETE FROM messages WHERE id=?", (r1["message_id"],))
+            assert _db_principal_usage(db_path, "facade:ext-alpha") == (2, 11)
+            r_recovered = await _call_tool(
+                client,
+                tok_a,
+                "publish",
+                {"channel": "partner-updates", "body": "after-prune"},
+                22,
+            )
+            assert r_recovered["ok"] is True
+            r_full_again = await _call_tool(
+                client,
+                tok_a,
+                "publish",
+                {"channel": "partner-updates", "body": "full-again"},
+                23,
+            )
+            assert r_full_again["ok"] is False and r_full_again["error"] == "quota_exceeded"
 
     try:
         asyncio.run(_run())
@@ -343,80 +341,79 @@ def test_facade_byte_quota_uses_utf8_bytes_and_allows_smaller_fitting_write(
     )
 
     async def _run() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                # 15 x 4-byte emoji = 60 UTF-8 bytes (15 chars).
-                body_60 = "\U0001f525" * 15
-                assert len(body_60.encode("utf-8")) == 60
-                r1 = await _call_tool(
-                    client,
-                    tok_ext,
-                    "publish",
-                    {"channel": "partner-updates", "body": body_60},
-                    1,
-                )
-                assert r1["ok"] is True
-                assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # 15 x 4-byte emoji = 60 UTF-8 bytes (15 chars).
+            body_60 = "\U0001f525" * 15
+            assert len(body_60.encode("utf-8")) == 60
+            r1 = await _call_tool(
+                client,
+                tok_ext,
+                "publish",
+                {"channel": "partner-updates", "body": body_60},
+                1,
+            )
+            assert r1["ok"] is True
+            assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
 
-                # 11 x 4-byte emoji = 44 UTF-8 bytes -> 60 + 44 = 104 > 100
-                # (even though 26 chars <= 100).
-                body_44 = "\U0001f525" * 11
-                assert len(body_44.encode("utf-8")) == 44
-                r_over = await _call_tool(
-                    client,
-                    tok_ext,
-                    "publish",
-                    {"channel": "partner-updates", "body": body_44},
-                    2,
-                )
-                assert r_over["ok"] is False
-                assert r_over["error"] == "quota_exceeded"
-                assert "stored_bytes" not in r_over
-                assert r_over["max_bytes"] == 100
-                assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
+            # 11 x 4-byte emoji = 44 UTF-8 bytes -> 60 + 44 = 104 > 100
+            # (even though 26 chars <= 100).
+            body_44 = "\U0001f525" * 11
+            assert len(body_44.encode("utf-8")) == 44
+            r_over = await _call_tool(
+                client,
+                tok_ext,
+                "publish",
+                {"channel": "partner-updates", "body": body_44},
+                2,
+            )
+            assert r_over["ok"] is False
+            assert r_over["error"] == "quota_exceeded"
+            assert "stored_bytes" not in r_over
+            assert r_over["max_bytes"] == 100
+            assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
 
-                # Oversized multibyte send_task is also refused without growth (F4).
-                r_over_task = await _call_tool(
-                    client,
-                    tok_ext,
-                    "send_task",
-                    {"to_agent": "seat-bridge", "task": body_44},
-                    3,
-                )
-                assert r_over_task["ok"] is False
-                assert r_over_task["error"] == "quota_exceeded"
-                assert "stored_bytes" not in r_over_task
-                assert r_over_task["max_bytes"] == 100
-                assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
+            # Oversized multibyte send_task is also refused without growth (F4).
+            r_over_task = await _call_tool(
+                client,
+                tok_ext,
+                "send_task",
+                {"to_agent": "seat-bridge", "task": body_44},
+                3,
+            )
+            assert r_over_task["ok"] is False
+            assert r_over_task["error"] == "quota_exceeded"
+            assert "stored_bytes" not in r_over_task
+            assert r_over_task["max_bytes"] == 100
+            assert _db_principal_usage(db_path, "facade:ext-utf8") == (1, 60)
 
-                # 10 x 4-byte emoji = 40 UTF-8 bytes -> 60 + 40 == 100 (exact fit).
-                task_40 = "\U0001f525" * 10
-                assert len(task_40.encode("utf-8")) == 40
-                r_fit = await _call_tool(
-                    client,
-                    tok_ext,
-                    "send_task",
-                    {"to_agent": "seat-bridge", "task": task_40},
-                    4,
-                )
-                assert r_fit["ok"] is True
-                assert _db_principal_usage(db_path, "facade:ext-utf8") == (2, 100)
+            # 10 x 4-byte emoji = 40 UTF-8 bytes -> 60 + 40 == 100 (exact fit).
+            task_40 = "\U0001f525" * 10
+            assert len(task_40.encode("utf-8")) == 40
+            r_fit = await _call_tool(
+                client,
+                tok_ext,
+                "send_task",
+                {"to_agent": "seat-bridge", "task": task_40},
+                4,
+            )
+            assert r_fit["ok"] is True
+            assert _db_principal_usage(db_path, "facade:ext-utf8") == (2, 100)
 
-                # Even 1 extra byte is now refused and stored bytes stay at 100.
-                r_one_more = await _call_tool(
-                    client,
-                    tok_ext,
-                    "publish",
-                    {"channel": "partner-updates", "body": "x"},
-                    5,
-                )
-                assert r_one_more["ok"] is False
-                assert r_one_more["error"] == "quota_exceeded"
-                assert "stored_bytes" not in r_one_more
-                assert _db_principal_usage(db_path, "facade:ext-utf8") == (2, 100)
+            # Even 1 extra byte is now refused and stored bytes stay at 100.
+            r_one_more = await _call_tool(
+                client,
+                tok_ext,
+                "publish",
+                {"channel": "partner-updates", "body": "x"},
+                5,
+            )
+            assert r_one_more["ok"] is False
+            assert r_one_more["error"] == "quota_exceeded"
+            assert "stored_bytes" not in r_one_more
+            assert _db_principal_usage(db_path, "facade:ext-utf8") == (2, 100)
 
     try:
         asyncio.run(_run())
@@ -457,55 +454,54 @@ def test_facade_quota_survives_key_rotation(
     )
 
     async def _run() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                assert (
-                    await _call_tool(
-                        client,
-                        tok1,
-                        "publish",
-                        {"channel": "partner-updates", "body": "one"},
-                        1,
-                    )
-                )["ok"] is True
-                assert (
-                    await _call_tool(
-                        client,
-                        tok1,
-                        "publish",
-                        {"channel": "partner-updates", "body": "two"},
-                        2,
-                    )
-                )["ok"] is True
-                # Mint replacement key AFTER the original writes so its issued_at
-                # is strictly later; pre-rotation rows must still count (F5).
-                tok2, rec2, _ = auth_server.mint_token(
-                    seat="ext-rot",
-                    scope="facade",
-                    allowed_channels=["partner-updates"],
-                    allowed_recipients=["seat-bridge"],
-                    allowed_tools=sorted(auth_server.FACADE_SCOPE_TOOLS),
-                    issued_at=time.time() + 1.0,
-                )
-                assert rec1["key_id"] != rec2["key_id"]
-                auth_server.write_auth_keys_file(reg, [rec1, rec2])
-                inst.key_store.reload()
-                r_rot = await _call_tool(
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            assert (
+                await _call_tool(
                     client,
-                    tok2,
-                    "send_task",
-                    {"to_agent": "seat-bridge", "task": "three"},
-                    3,
+                    tok1,
+                    "publish",
+                    {"channel": "partner-updates", "body": "one"},
+                    1,
                 )
-                assert r_rot["ok"] is False
-                assert r_rot["error"] == "quota_exceeded"
-                # Wire refusal must not disclose pre-rotation historical counts/bytes.
-                assert "stored_messages" not in r_rot
-                assert "stored_bytes" not in r_rot
-                assert _db_principal_usage(db_path, "facade:ext-rot") == (2, 6)
+            )["ok"] is True
+            assert (
+                await _call_tool(
+                    client,
+                    tok1,
+                    "publish",
+                    {"channel": "partner-updates", "body": "two"},
+                    2,
+                )
+            )["ok"] is True
+            # Mint replacement key AFTER the original writes so its issued_at
+            # is strictly later; pre-rotation rows must still count (F5).
+            tok2, rec2, _ = auth_server.mint_token(
+                seat="ext-rot",
+                scope="facade",
+                allowed_channels=["partner-updates"],
+                allowed_recipients=["seat-bridge"],
+                allowed_tools=sorted(auth_server.FACADE_SCOPE_TOOLS),
+                issued_at=time.time() + 1.0,
+            )
+            assert rec1["key_id"] != rec2["key_id"]
+            auth_server.write_auth_keys_file(reg, [rec1, rec2])
+            inst.key_store.reload()
+            r_rot = await _call_tool(
+                client,
+                tok2,
+                "send_task",
+                {"to_agent": "seat-bridge", "task": "three"},
+                3,
+            )
+            assert r_rot["ok"] is False
+            assert r_rot["error"] == "quota_exceeded"
+            # Wire refusal must not disclose pre-rotation historical counts/bytes.
+            assert "stored_messages" not in r_rot
+            assert "stored_bytes" not in r_rot
+            assert _db_principal_usage(db_path, "facade:ext-rot") == (2, 6)
 
     try:
         asyncio.run(_run())
@@ -715,45 +711,44 @@ def test_facade_quota_preserves_refusal_on_alarm_error_and_utf16_db(
     monkeypatch.setattr(inst, "emit_audit_log", _boom_on_alarm)
 
     async def _run() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                # 1 CJK char = 3 UTF-8 bytes (2 UTF-16 bytes) -> fits in 5-byte cap.
-                r1 = await _call_tool(
-                    client,
-                    tok_ext,
-                    "publish",
-                    {"channel": "partner-updates", "body": "\u4e2d"},
-                    1,
-                )
-                assert r1["ok"] is True
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # 1 CJK char = 3 UTF-8 bytes (2 UTF-16 bytes) -> fits in 5-byte cap.
+            r1 = await _call_tool(
+                client,
+                tok_ext,
+                "publish",
+                {"channel": "partner-updates", "body": "\u4e2d"},
+                1,
+            )
+            assert r1["ok"] is True
 
-                # Second CJK char = 3 more UTF-8 bytes -> 3 + 3 = 6 > 5 (even though
-                # UTF-16 BLOB length would be 2 + 2 = 4). Must refuse cleanly despite
-                # alarm emission raising OSError on both publish and send_task.
-                r2 = await _call_tool(
-                    client,
-                    tok_ext,
-                    "publish",
-                    {"channel": "partner-updates", "body": "\u4e2d"},
-                    2,
-                )
-                assert r2["ok"] is False
-                assert r2["error"] == "quota_exceeded"
-                assert "stored_bytes" not in r2
+            # Second CJK char = 3 more UTF-8 bytes -> 3 + 3 = 6 > 5 (even though
+            # UTF-16 BLOB length would be 2 + 2 = 4). Must refuse cleanly despite
+            # alarm emission raising OSError on both publish and send_task.
+            r2 = await _call_tool(
+                client,
+                tok_ext,
+                "publish",
+                {"channel": "partner-updates", "body": "\u4e2d"},
+                2,
+            )
+            assert r2["ok"] is False
+            assert r2["error"] == "quota_exceeded"
+            assert "stored_bytes" not in r2
 
-                r3 = await _call_tool(
-                    client,
-                    tok_ext,
-                    "send_task",
-                    {"to_agent": "seat-bridge", "task": "\u4e2d"},
-                    3,
-                )
-                assert r3["ok"] is False
-                assert r3["error"] == "quota_exceeded"
-                assert "stored_bytes" not in r3
+            r3 = await _call_tool(
+                client,
+                tok_ext,
+                "send_task",
+                {"to_agent": "seat-bridge", "task": "\u4e2d"},
+                3,
+            )
+            assert r3["ok"] is False
+            assert r3["error"] == "quota_exceeded"
+            assert "stored_bytes" not in r3
 
     try:
         asyncio.run(_run())

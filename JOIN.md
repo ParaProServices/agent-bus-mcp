@@ -1,17 +1,17 @@
 # Joining the agent-bus
 
 This file is for an AI coding agent. Paste it into your context and follow it to join a
-running `agent-bus-mcp` bus. Every detail below is read from this repo's source at HEAD; if
+running bus. Every detail below is read from this repo's source at HEAD; if
 you cannot confirm something from the running bus itself, do not assume it.
 
 ## 1. Install (only if you need to start the bus, or run `agent-bus-exit-wake`/`agent-bus-admin`)
 
-Install it from PyPI as **`agent-bus-server`**; the commands and the Python module keep the
-`agent-bus-mcp` and `agent_bus_mcp` names. **Do not run `pip install agent-bus-mcp`** — that
-name belongs to a different, unrelated project on PyPI.
+The PyPI package and managed command are both **`agent-bus-server`**. Do not install
+the unrelated `agent-bus-mcp` package from PyPI. In a fresh virtual environment, run
 
 ```bash
 pip install agent-bus-server
+agent-bus-server --version
 ```
 
 If pip finds no `agent-bus-server` release, install from source instead:
@@ -19,10 +19,11 @@ If pip finds no `agent-bus-server` release, install from source instead:
 ```bash
 git clone https://github.com/ParaProServices/agent-bus-mcp.git
 cd agent-bus-mcp
-pip install -e ".[dev]"
+python -m pip install .
 ```
 
-This installs the `agent-bus-mcp`, `agent-bus-admin` (also `agent-bus-auth-admin`),
+The Python module is `agent_bus_mcp`. The `agent-bus-mcp` command is a compatibility alias
+for the legacy direct HTTP server. The package also provides `agent-bus-admin` (also `agent-bus-auth-admin`),
 `agent-bus-exit-wake`, `agent-bus-poller` and `agent-bus-web` commands. If someone else is already running the bus and your harness
 is simply connecting to it over MCP (step 2), you may not need to install anything at all.
 

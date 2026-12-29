@@ -24,7 +24,7 @@ from agent_bus_mcp import auth_admin, auth_client, auth_server
 
 
 def _iso_utc(ts: float) -> str:
-    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime(
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
 

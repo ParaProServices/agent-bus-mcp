@@ -100,7 +100,12 @@ def test_registration_and_filtered_tool_order(tmp_path):
     async def registered_names():
         mcp = inst._build_mcp()
         assert tuple(inst.tools) == REGISTRATION_ORDER
-        assert tuple(t.name for t in await auth.FastMCP.list_tools(mcp)) == REGISTRATION_ORDER
+        tools = await auth.FastMCP.list_tools(mcp)
+        assert tuple(t.name for t in tools) == REGISTRATION_ORDER
+        status = next(t for t in tools if t.name == "read_inbox_status")
+        ids = status.inputSchema["properties"]["ids"]
+        assert ids["default"] == [] and ids["type"] == "array"
+        assert ids["items"] == {"type": "integer"}
         assert tuple(t.name for t in await mcp.list_tools()) == REGISTRATION_ORDER[:13]
         for scope, tools, expected in (
             ("bus", auth.ALL_SEAT_TOOLS, REGISTRATION_ORDER[:13]),

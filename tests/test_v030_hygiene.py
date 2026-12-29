@@ -1093,6 +1093,32 @@ def test_ruff_configuration_cannot_be_weakened(tmp_path: Path, label: str, table
     assert verify_hygiene.ruff_weakening(table)
 
 
+def test_ruff_style_exception_requires_exact_fixture_and_code(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "frozen_fixture")
+    name = "tests/test_claude_code_plugin.py"
+    fixture = repo / name
+    fixture.parent.mkdir()
+    fixture.write_bytes((ROOT / name).read_bytes())
+    config = repo / "pyproject.toml"
+    table = f'[tool.ruff.lint.per-file-ignores]\n"{name}" = ["SIM105"]\n'
+    config.write_text(table, encoding="utf-8")
+    pinned = _commit_all(repo, "reviewed fixture")
+    assert verify_hygiene.verify_ruff_config(repo, pinned) == []
+
+    for change in (
+        table.replace("SIM105", "SIM"),
+        table.replace("SIM105", "F401"),
+        table.replace(name, "tests/*.py"),
+        table + '"src/*.py" = ["SIM105"]\n',
+    ):
+        config.write_text(change, encoding="utf-8")
+        assert verify_hygiene.verify_ruff_config(repo, _commit_all(repo, "expanded exception"))
+    config.write_text(table, encoding="utf-8")
+    fixture.write_bytes(fixture.read_bytes() + b"\n")
+    assert verify_hygiene.verify_ruff_config(repo, _commit_all(repo, "changed fixture"))
+    assert verify_hygiene.verify_ruff_config(repo, pinned) == []
+
+
 def test_ruff_configuration_lives_in_one_file(tmp_path: Path) -> None:
     for name in ("ruff.toml", ".ruff.toml", "tools/ruff.toml", "tools/pyproject.toml"):
         repo = _init_repo(tmp_path, "one_" + name.replace("/", "_").replace(".", "_"))
@@ -1178,6 +1204,36 @@ def test_spdx_header_is_an_exact_comment_line() -> None:
 
 def _spdx(body: str) -> str:
     return "# SPDX-License-Identifier: Apache-2.0\n" + body
+
+
+def test_quality_reports_missing_tools_before_running_checks(monkeypatch, capsys):
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert quality.main([]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"]
+    assert "ruff" in result["error"] and "vulture" in result["error"]
+    assert "python -m pip install --require-hashes" in result["error"]
+    assert "tools/requirements.lock" in result["error"]
+
+
+def test_new_functions_have_a_lower_complexity_limit(tmp_path: Path) -> None:
+    path = tmp_path / "new.py"
+    path.write_text(_make_branchy_func("new", 29), encoding="utf-8")
+    assert quality.check_c901_isolated(tmp_path, [path.name]) == []
+    path.write_text(_make_branchy_func("new", 30), encoding="utf-8")
+    assert quality.check_c901_isolated(tmp_path, [path.name]) == [
+        "c901:new.py:new: complexity 31 > 30"
+    ]
+    assert all(30 < score <= 35 for score in quality.BASELINE_C901_CEILINGS.values())
+
+
+def test_repository_cannot_raise_the_old_complexity_cap(tmp_path: Path, monkeypatch):
+    path = tmp_path / "new.py"
+    path.write_text(_make_branchy_func("new", 35), encoding="utf-8")
+    monkeypatch.setitem(quality.BASELINE_C901_CEILINGS, (path.name, "new"), 36)
+    assert quality.check_c901_isolated(tmp_path, [path.name]) == [
+        "c901: repository ceiling cannot exceed 35"
+    ]
 
 
 def test_c901_ceilings_are_exact_and_shrink(tmp_path: Path) -> None:

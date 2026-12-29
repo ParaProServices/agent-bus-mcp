@@ -112,7 +112,7 @@ def _trusted_executable_path(path):
             raise ManagedError("ephemeral_launcher_refused", 2)
         if not candidate.is_file():
             raise ManagedError("interpreter_unverified", 2)
-        if os.name != "nt":
+        if sys.platform != "win32":
             for entry in (candidate, *candidate.parents):
                 info = entry.stat()
                 if info.st_uid not in (0, os.getuid()) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -122,14 +122,14 @@ def _trusted_executable_path(path):
 def _pins(root, profile, manager, meta):
     invoked = interpreter = Path(sys.executable)
     launcher = Path(meta["executable"])
-    if os.name != "nt" and sys.prefix != sys.base_prefix:
+    if sys.platform != "win32" and sys.prefix != sys.base_prefix:
         canonical = Path(sys.prefix) / "bin/python"
         if canonical.is_file():
             interpreter = canonical
     if any(_is_ephemeral(path) or _is_ephemeral(path.resolve()) for path in {invoked, interpreter, launcher}):
         raise ManagedError("ephemeral_launcher_refused", 2)
-    shim = {}
-    if os.name == "nt":
+    shim: dict[str, str] = {}
+    if sys.platform == "win32":
         interpreter = Path(sys.prefix) / "Scripts/pythonw.exe"
         cfg = interpreter.parent.parent / "pyvenv.cfg"
         if Path(sys.prefix) == Path(sys.base_prefix) or not cfg.is_file():
@@ -629,7 +629,7 @@ def _stop_locked(root, profile, budget, *, opts=None):
                 serve_birth=serve.get("birth") if view.owned_serve_live else None,
                 instance_id=serve.get("instance_id") if view.owned_serve_live else None,
             ))
-            if view.manager.platform == "win32" and view.supervisor_live:
+            if sys.platform == "win32" and view.manager.platform == "win32" and view.supervisor_live:
                 budget.mutate(process.signal_event, process.event_name(epoch, sup["supervisor_pid"], supervisor=True))
             else:
                 budget.mutate(view.manager.stop, main)
@@ -650,7 +650,7 @@ def _stop_locked(root, profile, budget, *, opts=None):
 
 
 def _escalate_stop(view, budget):
-    if view.manager.platform == "win32":
+    if sys.platform == "win32":
         from . import _service_process as process
 
         with suppress(ManagedError, OSError):
@@ -663,7 +663,7 @@ def _escalate_stop(view, budget):
         (view.serve if view.owned_serve_live else None, "pid", "birth"),
         (view.supervisor, "supervisor_pid", "supervisor_birth"),
     ):
-        if _process(document, pid_key, birth_key) == "live":
+        if document is not None and _process(document, pid_key, birth_key) == "live":
             with suppress(ManagedError, OSError):
                 budget.mutate(os.kill, document[pid_key], signal.SIGKILL)
     if not view.supervisor_live:
@@ -719,7 +719,7 @@ def stop_cli(root, opts, launch, output, *, raw, prepare=None, error_output=None
     budget = StopBudget(launch + timeout, timeout)
     watchdog = _tether.HardDeadlineWatchdog()
     result, generation = watchdog.arm_phase(budget.deadline)
-    if result != "ACCEPTED":
+    if result != "ACCEPTED" or generation is None:
         watchdog.stop_threads()
         return 1
     answers = []

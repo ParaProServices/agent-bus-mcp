@@ -153,20 +153,22 @@ class _ScopeFilteredFastMCP(FastMCP):
         args_dict = arguments if isinstance(arguments, dict) else {}
         ctx = provider.auth_server()._AUTH_CTX.get()
         p = ctx.principal if ctx is not None else None
-        if name in FACADE_ONLY_TOOLS:
-            if p is None or p.scope != "facade" or name not in p.allowed_tools:
-                if self._bus_instance is not None:
-                    eff_ctx = ctx or self._bus_instance._current_ctx()
-                    self._bus_instance.record_audit(
-                        ctx=eff_ctx,
-                        tool=name,
-                        claimed_agent=p.seat if p is not None else None,
-                        target_message_id=None,
-                        auth_result=(eff_ctx.auth_status if p is None else "forbidden_tool"),
-                        alarm=(True if p is not None else self._bus_instance.mode != "off"),
-                    )
-                err = "unauthorized" if p is None else "forbidden_tool"
-                return {"ok": False, "error": err}
+        if (
+            name in FACADE_ONLY_TOOLS
+            and (p is None or p.scope != "facade" or name not in p.allowed_tools)
+        ):
+            if self._bus_instance is not None:
+                eff_ctx = ctx or self._bus_instance._current_ctx()
+                self._bus_instance.record_audit(
+                    ctx=eff_ctx,
+                    tool=name,
+                    claimed_agent=p.seat if p is not None else None,
+                    target_message_id=None,
+                    auth_result=(eff_ctx.auth_status if p is None else "forbidden_tool"),
+                    alarm=(True if p is not None else self._bus_instance.mode != "off"),
+                )
+            err = "unauthorized" if p is None else "forbidden_tool"
+            return {"ok": False, "error": err}
         if (
             p is not None
             and p.scope == "facade"
@@ -176,9 +178,11 @@ class _ScopeFilteredFastMCP(FastMCP):
             extra_keys = sorted(set(args_dict.keys()) - _FACADE_ALLOWED_ARG_KEYS[name])
             if extra_keys:
                 raise ToolError(f"Unexpected argument(s) for {name}: {', '.join(extra_keys)}")
-            if name == "ack_items" and "message_ids" in args_dict:
-                if not isinstance(args_dict["message_ids"], list):
-                    raise ToolError("ack_items 'message_ids' must be a JSON array of integers")
+            if (
+                name == "ack_items" and "message_ids" in args_dict
+                and not isinstance(args_dict["message_ids"], list)
+            ):
+                raise ToolError("ack_items 'message_ids' must be a JSON array of integers")
         return await super().call_tool(name, args_dict)
 
 
@@ -606,17 +610,17 @@ class BusAuthMiddleware:
                     extra_headers=[(b"retry-after", b"1")],
                 )
                 return
-            if self.instance.admission is not None:
-                if not self.instance.admission.admit_authenticated(
-                    scope["client"], principal.key_id
-                ):
-                    await self._send_json(
-                        send,
-                        429,
-                        {"ok": False, "error": "connection_limit_exceeded"},
-                        extra_headers=[(b"retry-after", b"1"), (b"connection", b"close")],
-                    )
-                    return
+            admission = self.instance.admission
+            if admission is not None and not admission.admit_authenticated(
+                scope["client"], principal.key_id
+            ):
+                await self._send_json(
+                    send,
+                    429,
+                    {"ok": False, "error": "connection_limit_exceeded"},
+                    extra_headers=[(b"retry-after", b"1"), (b"connection", b"close")],
+                )
+                return
 
             if principal.scope == "service" and (
                 self.instance.is_exposed_instance

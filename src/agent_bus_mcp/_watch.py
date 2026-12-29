@@ -18,7 +18,7 @@ from . import _private_io as io
 from . import _tether as tether
 from . import _wake_log as log
 from . import _watch_worker as worker
-from ._errors import Exit, ManagedError, check
+from ._errors import Exit, ManagedError, check, require_present
 from ._managed_http import _AbortController
 from ._wire import PerfDeadline
 
@@ -61,55 +61,57 @@ def status(root, seat):
         db_path = sdir / "coordinator.sqlite3"
         wake_files = any(sdir.glob(f"buswatch-{seat}.log*"))
         if db_path.exists():
-            with closing(coord.open_coordinator_ro(db_path, busy_timeout_ms=150)) as db:
-                with log.transaction(db):
-                    tables = {
-                        r[0]
-                        for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-                    }
-                    if not tables:
-                        if wake_files:
-                            raise ManagedError("corrupt_coordinator_seat_state")
-                        return 0, body
-                    meta = dict(db.execute("SELECT key,value FROM coordinator_meta"))
-                    lease = log.lease_row(db)
-                    if meta.get("first_arm_committed") == "1":
-                        coord.verify_coordinator_meta(
-                            meta,
-                            state_root=root,
-                            bus_epoch=epoch,
-                            seat=seat,
-                            bus_db_id=coord.bus_db_identity(root),
-                        )
-                        if lease is None:
-                            raise ManagedError("coordinator_corrupt")
-                        live = log.writer_liveness(lease)
-                        state = lease["lease_state"]
-                        if state not in (*log.LIVE_STATES, "idle", "idle_once"):
-                            raise ManagedError("coordinator_corrupt")
-                        body.update(
-                            state=state,
-                            writer_gen=lease["writer_gen"],
-                            worker_pid=lease["worker_pid"],
-                            owner_pid=lease["owner_pid"],
-                            role=lease["role"],
-                            worker_alive=None if live == "inaccessible" else live == "live",
-                            evidence={
-                                "dead": "worker_dead",
-                                "live": "worker_live",
-                                "inaccessible": "process_inaccessible",
-                            }[live]
-                            if state in log.LIVE_STATES
-                            else state,
-                        )
-                        if live == "inaccessible":
-                            body.update(ok=False, state="unknown")
-                            return 4, body
-                        if live == "dead" and state in log.LIVE_STATES:
-                            body["state"] = "idle"
-                        return 0, body
-                    if lease is not None:
+            with (
+                closing(coord.open_coordinator_ro(db_path, busy_timeout_ms=150)) as db,
+                log.transaction(db),
+            ):
+                tables = {
+                    r[0]
+                    for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if not tables:
+                    if wake_files:
                         raise ManagedError("corrupt_coordinator_seat_state")
+                    return 0, body
+                meta = dict(db.execute("SELECT key,value FROM coordinator_meta"))
+                lease = log.lease_row(db)
+                if meta.get("first_arm_committed") == "1":
+                    coord.verify_coordinator_meta(
+                        meta,
+                        state_root=root,
+                        bus_epoch=epoch,
+                        seat=seat,
+                        bus_db_id=coord.bus_db_identity(root),
+                    )
+                    if lease is None:
+                        raise ManagedError("coordinator_corrupt")
+                    live = log.writer_liveness(lease)
+                    state = lease["lease_state"]
+                    if state not in (*log.LIVE_STATES, "idle", "idle_once"):
+                        raise ManagedError("coordinator_corrupt")
+                    body.update(
+                        state=state,
+                        writer_gen=lease["writer_gen"],
+                        worker_pid=lease["worker_pid"],
+                        owner_pid=lease["owner_pid"],
+                        role=lease["role"],
+                        worker_alive=None if live == "inaccessible" else live == "live",
+                        evidence={
+                            "dead": "worker_dead",
+                            "live": "worker_live",
+                            "inaccessible": "process_inaccessible",
+                        }[live]
+                        if state in log.LIVE_STATES
+                        else state,
+                    )
+                    if live == "inaccessible":
+                        body.update(ok=False, state="unknown")
+                        return 4, body
+                    if live == "dead" and state in log.LIVE_STATES:
+                        body["state"] = "idle"
+                    return 0, body
+                if lease is not None:
+                    raise ManagedError("corrupt_coordinator_seat_state")
         if wake_files:
             raise ManagedError("corrupt_coordinator_seat_state")
     except (ManagedError, OSError) as exc:
@@ -145,7 +147,7 @@ def _diagnostic(error, seat, as_json):
 
 
 def _start_helper(fn):
-    results = []
+    results: list[tuple[object, BaseException | None, float]] = []
 
     def invoke():
         try:
@@ -247,6 +249,7 @@ class _Supervisor:
         self.role = opts.get("role", "poller")
         self.nonce = opts.get("session_nonce") or secrets.token_hex(16)
         self.graceful = threading.Event()
+        self.gen: int
         self.windows = os.name == "nt"
         self.process = self.attempt = self.ack = self.worker_birth = self.worker_pid = None
         self.owner_handle = None
@@ -416,13 +419,18 @@ class _Supervisor:
     def _exited(self):
         if self.windows:
             kernel = tether._k32
-            if kernel.WaitForSingleObject(self.process.h_process, 0) != 0:
+            process = require_present(self.process)
+            if kernel.WaitForSingleObject(process.h_process, 0) != 0:
                 return None
             code = ctypes.wintypes.DWORD()
-            if kernel.GetExitCodeProcess(self.process.h_process, ctypes.byref(code)):
+            if kernel.GetExitCodeProcess(process.h_process, ctypes.byref(code)):
                 return int(code.value)
             return 1
-        info = os.waitid(os.P_PID, self.worker_pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        if sys.platform != "linux":
+            raise ManagedError("tether_unsupported")
+        info = os.waitid(
+            os.P_PID, require_present(self.worker_pid), os.WEXITED | os.WNOWAIT | os.WNOHANG
+        )
         if info is None:
             return None
         return info.si_status if info.si_code == os.CLD_EXITED else 1
@@ -531,7 +539,7 @@ class _Supervisor:
             if not self._owner_live():
                 if not self.windows:
                     with suppress(ProcessLookupError):
-                        os.kill(self.worker_pid, signal.SIGTERM)
+                        os.kill(require_present(self.worker_pid), signal.SIGTERM)
                 return self._finish(3, "owner_lost")
             if not stop_sent:
                 stop_sent = self.graceful.is_set()

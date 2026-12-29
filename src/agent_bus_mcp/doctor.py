@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import time
 from contextlib import closing
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 
@@ -217,7 +218,7 @@ def run(state_root, seat=None, *, role="seat", offline=False, require_tools=(), 
     seat = seat if seat is not None else os.environ.get("AGENT_BUS_SEAT")
     role = "seat" if role in ("cli", "interactive") else role
     start = time.monotonic()
-    results = {}
+    results: dict[str, dict[str, str | int | bool]] = {}
     report = dict(v=1)
 
     def add(name, status, evidence, required=True, action="none"):
@@ -325,8 +326,9 @@ def _committed_evidence(log_path, epoch, seat, machine, streams, logs):
             extent = wake.read_extent(path, data, offset, epoch, seat, machine)
             if not extent:
                 raise wake.SnapshotMismatch
-            for offset, record in extent:
+            for _, record in extent:
                 found |= targets[record["delivery"]] in record["message_ids"]
+            offset = extent[-1][0]
     return found
 
 
@@ -452,7 +454,7 @@ def _watch_cadence(db, lease, seconds):
         return "fail", "blocked_sink", True
     if any(row[1] == "transient_retry" for row in ordered):
         return "warn", "transient_retry", False
-    gaps = [b[2] - a[2] for a, b in zip(ordered, ordered[1:])]
+    gaps = [b[2] - a[2] for a, b in pairwise(ordered)]
     if any(gap < 0 for gap in gaps):
         return "unknown", "clock_regression", True
     if any(gap == 0 for gap in gaps):

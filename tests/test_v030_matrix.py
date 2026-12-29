@@ -21,12 +21,12 @@ HEADER = dict(ref="c" * 40, contract_sha256="d" * 64, lock_sha256="e" * 64)
 
 
 def test_eleven_cells():
-    assert matrix.CELLS == {
+    assert {
         (name, py)
         for name in ("Linux", "Windows", "Darwin")
         for py in ("3.11", "3.12", "3.13", "3.14")
         if (name, py) != ("Darwin", "3.14")
-    }
+    } == matrix.CELLS
     assert len(matrix.CELLS) == 11
     assert len(matrix.select("T02,T03::test_actual_old_wheel,T03::test_schema_equality_v022")) == 8
     assert len(matrix.select("T02")) == 6
@@ -42,6 +42,17 @@ def test_installed_origins(tmp_path):
         matrix.origin(ROOT / "src/agent_bus_mcp", tmp_path)
     with pytest.raises(ValueError):
         matrix.skip_reason("unreviewed", "anything")
+
+
+def test_isolated_job_can_import_relay_tools(tmp_path):
+    """The protected runner gets the relay files without a source checkout."""
+    matrix.installed(tmp_path, [*gate.RELAY_FILES, gate.DELTA])
+    probe = (
+        "import sys; sys.path.insert(0, 'tools'); "
+        "from run_matrix import installed_origin; "
+        "from protected_gate import SELECT_BY_MODE"
+    )
+    subprocess.run([sys.executable, "-I", "-c", probe], cwd=tmp_path, check=True)
 
 
 def test_digest_required(tmp_path, monkeypatch):

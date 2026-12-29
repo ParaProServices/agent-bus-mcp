@@ -6,9 +6,10 @@ from __future__ import annotations
 import datetime
 import math
 import sqlite3
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_bus_mcp._bus import provider
+from agent_bus_mcp._bus.audit import BusAudit
 from agent_bus_mcp._bus.identity import (
     CHANNEL_NAME_RE,
     AuthContext,
@@ -251,7 +252,21 @@ def resolve_effective_auth_mode(
     return cleaned, None
 
 
-class BusPolicy:
+class BusPolicy(BusAudit):
+    broadcast_inboxes: frozenset[str]
+    enforce_seats: frozenset[str]
+    facade_max_stored_messages: int
+    facade_max_stored_bytes: int
+    max_thread_turns: int
+    loop_window_seconds: float
+
+    if TYPE_CHECKING:
+        @property
+        def mode(self) -> str: ...
+
+        @property
+        def effective_mode(self) -> str: ...
+
     def _reserved_senders(self) -> frozenset[str]:
         return (
             provider.auth_server().STATIC_RESERVED_SENDERS | self.key_store.reserved_service_seats()

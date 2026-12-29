@@ -16,7 +16,7 @@ from . import _schema as schema
 from . import auth_admin as admin
 from . import auth_client
 from . import auth_server as server
-from ._errors import Exit, ManagedError, check, match
+from ._errors import Exit, ManagedError, check, match, require_present
 from ._managed_http import ManagedClient
 
 __all__ = ["setup"]
@@ -121,8 +121,8 @@ class _Setup:
         stem = self.policy["scope"]
         token = io.load(self.adopt / (stem + ".token")).strip()
         side = io.decode(io.load(self.adopt / (stem + ".seat.json")))
-        parsed = auth_client.TOKEN_RE.fullmatch(token.decode("ascii"))
-        check(parsed and side == dict(seat=self.seat, role=self.role, kid=parsed[1]))
+        parsed = require_present(auth_client.TOKEN_RE.fullmatch(token.decode("ascii")))
+        check(side == dict(seat=self.seat, role=self.role, kid=parsed[1]))
         record = _find(self.records, parsed[1])
         self._live(record)
         check(io.sha(parsed[2].encode()) == record["secret_sha256"])
@@ -230,7 +230,7 @@ class _Setup:
                 pass
         if self.remove:
             match(self.row or self.pending)
-            match(_find(self.records, self.doc["key_id"]))
+            match(_find(self.records, require_present(self.doc)["key_id"]))
             return
         if self.doc:
             match(self.doc["policy"] == self.policy)
@@ -297,10 +297,11 @@ class _Setup:
             _publish(self.reg, new)
 
     def _cleanup(self):
+        doc = require_present(self.doc)
         for file, name in zip(self.files, self.names, strict=True):
-            if os.path.lexists(file) and io.digest(file) == self.doc["files"][name]:
+            if os.path.lexists(file) and io.digest(file) == doc["files"][name]:
                 io.remove(file)
-        if self.doc["created_dir"] and self.folder.exists() and not any(self.folder.iterdir()):
+        if doc["created_dir"] and self.folder.exists() and not any(self.folder.iterdir()):
             self.folder.rmdir()
             io.sync_directory(self.folder.parent)
 
@@ -310,7 +311,7 @@ class _Setup:
         if self.pending:
             actual = io.digest(self.reg)
             match(actual in (self.pending["old_sha256"], self.pending["new_sha256"]))
-            if not _find(self.records, self.doc["key_id"]) or (
+            if not _find(self.records, require_present(self.doc)["key_id"]) or (
                 self.adopt and not all(p.exists() for p in self.files)
             ):
                 self._cleanup()
@@ -320,15 +321,16 @@ class _Setup:
                 io.sync_directory(self.reg.parent)
         if not self.pending:
             self._stage()
-        self._check_files(self.doc)
-        rec = _find(_records(self.reg), self.doc["key_id"])
+        doc = require_present(self.doc)
+        self._check_files(doc)
+        rec = _find(_records(self.reg), doc["key_id"])
         self._live(rec)
-        row = {k: self.doc[k] for k in ("seat", "role", "key_id", "bik_gen")}
+        row = {k: doc[k] for k in ("seat", "role", "key_id", "bik_gen")}
         paths.verify_bundle(self.root, row, rec)
         journal.save(self.ticket, self.pending, phase="publishing")
         if not self.manifest.exists():
-            io.persist(self.manifest, self.doc)
-        match(io.read(self.manifest) == self.doc)
+            io.persist(self.manifest, doc)
+        match(io.read(self.manifest) == doc)
         if not self.row:
             self.profile["seats"].append(row)
             self._save()
@@ -340,16 +342,17 @@ class _Setup:
         io.persist(self.root / "profile.json", self.profile)
 
     def _revoke(self):
-        rec = _find(self.records, self.doc["key_id"])
+        doc = require_present(self.doc)
+        rec = _find(self.records, doc["key_id"])
         match(rec["seat"] == self.seat)
         if not self.pending:
             rec["revoked_at"] = min(time.time(), rec.get("revoked_at") or time.time())
-            self.doc["revoked_at"] = rec["revoked_at"]
-            self._begin(self.doc, _encoded(self.records))
+            doc["revoked_at"] = rec["revoked_at"]
+            self._begin(doc, _encoded(self.records))
         actual = io.digest(self.reg)
         if actual != self.pending["new_sha256"]:
             match(actual == self.pending["old_sha256"])
-            rec["revoked_at"] = self.doc["revoked_at"]
+            rec["revoked_at"] = doc["revoked_at"]
             data = _encoded(self.records)
             match(io.sha(data) == self.pending["new_sha256"])
             _publish(self.reg, data)

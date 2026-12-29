@@ -18,7 +18,7 @@ from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
 from . import _schema as schema
-from ._errors import Exit, ManagedError, check, match
+from ._errors import Exit, ManagedError, check, match, require_present
 
 _SERVICE_HANDOFF_HOOK = None
 
@@ -28,7 +28,7 @@ def register_service_handoff_hook(hook):
     _SERVICE_HANDOFF_HOOK = hook
 
 
-def _service_identifier(root):
+def _service_identifier(root) -> tuple[str, str]:
     raw = str(io.safe(root))
     canonical = os.path.normcase(os.path.normpath(os.path.realpath(raw))) if os.name == "nt" else os.path.realpath(raw)
     sha8 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
@@ -52,7 +52,10 @@ def _check_lone_live_supervisor(root):
             raise ValueError
         pid = sup.get("supervisor_pid", sup.get("pid"))
         birth = sup.get("supervisor_birth", sup.get("birth"))
-        if type(pid) is not int or not 0 < pid < 2**31 or tether.parse_birth(birth) <= 0:
+        if (
+            type(pid) is not int or not 0 < pid < 2**31
+            or birth is None or tether.parse_birth(birth) <= 0
+        ):
             raise ValueError
         state = tether.inspect_process(pid, birth)
     except (TypeError, ValueError, OSError) as exc:
@@ -174,31 +177,33 @@ def _backup_coordinator_ro(root, out, profile, *, allow_device_drift=False):
                 with io.stream_shared_ro(cdb):
                     _check_uninitialized_seat(sdir)
                 continue
-            with io.pinned(root):
-                with closing(coord.open_coordinator_ro(cdb, busy_timeout_ms=500)) as src:
-                    try:
-                        meta = dict(src.execute("SELECT key, value FROM coordinator_meta"))
-                        coord.verify_coordinator_meta(
-                            meta,
-                            state_root=root,
-                            bus_epoch=profile["bus_epoch"],
-                            seat=sdir.name,
-                            bus_db_id=bus_id,
-                            allow_device_drift=allow_device_drift,
-                        )
-                        logs = _effective_logs(src, sdir, allow_drift=allow_device_drift)
-                        _cursor_mapping(src, sdir, logs, allow_drift=allow_device_drift)
-                        rel_db = f"coordinator/{ep16}/{sdir.name}/coordinator.sqlite3"
-                        dst_db = io.relative(out, rel_db)
-                        io.private(dst_db.parent)
-                        io.create(dst_db)
-                        with closing(sqlite3.connect(str(dst_db))) as dst:
-                            src.backup(dst)
-                        with io.stream(dst_db, "r+b") as f:
-                            os.fsync(f.fileno())
-                        files.append(_component(dst_db, rel_db))
-                    except sqlite3.Error as exc:
-                        raise coord.classify_sqlite_error(exc) from exc
+            with (
+                io.pinned(root),
+                closing(coord.open_coordinator_ro(cdb, busy_timeout_ms=500)) as src,
+            ):
+                try:
+                    meta = dict(src.execute("SELECT key, value FROM coordinator_meta"))
+                    coord.verify_coordinator_meta(
+                        meta,
+                        state_root=root,
+                        bus_epoch=profile["bus_epoch"],
+                        seat=sdir.name,
+                        bus_db_id=bus_id,
+                        allow_device_drift=allow_device_drift,
+                    )
+                    logs = _effective_logs(src, sdir, allow_drift=allow_device_drift)
+                    _cursor_mapping(src, sdir, logs, allow_drift=allow_device_drift)
+                    rel_db = f"coordinator/{ep16}/{sdir.name}/coordinator.sqlite3"
+                    dst_db = io.relative(out, rel_db)
+                    io.private(dst_db.parent)
+                    io.create(dst_db)
+                    with closing(sqlite3.connect(str(dst_db))) as dst:
+                        src.backup(dst)
+                    with io.stream(dst_db, "r+b") as f:
+                        os.fsync(f.fileno())
+                    files.append(_component(dst_db, rel_db))
+                except sqlite3.Error as exc:
+                    raise coord.classify_sqlite_error(exc) from exc
             for item in sorted(sdir.iterdir()):
                 if item.is_dir() or item.name in ("coordinator.sqlite3", ".writer.lock", ".waiter.lock"):
                     continue
@@ -247,7 +252,7 @@ def empty(root, directory):
 
 
 def _now():
-    return datetime.datetime.now(datetime.timezone.utc)
+    return datetime.datetime.now(datetime.UTC)
 
 
 def _archive_id(old_epoch):
@@ -491,8 +496,7 @@ def _lineage(first, last):
             new = b.execute(f"SELECT * FROM {table} ORDER BY id")
             fields = [col[0] for col in old.description]
             for row in old:
-                later = next(new, None)
-                check(later is not None, "lost record")
+                later = require_present(next(new, None), "lost record")
                 for key, value, current in zip(fields, row, later, strict=True):
                     if key in ("done", "acked") and not value:
                         continue
@@ -872,7 +876,7 @@ def _seat_inventory(sdir, root, folder, epoch, origin, state, *, allow_drift):
 
 
 def _merge_custody(local, exported, same_epoch):
-    positions = defaultdict(deque)
+    positions: defaultdict[tuple[str, str | None, str | None], deque[int]] = defaultdict(deque)
     for index, item in enumerate(exported):
         positions[(item["seat"], item["intent_id"], item["record_sha256"])].append(index)
     used = set()
@@ -985,7 +989,7 @@ def _archive_coordinator(root, folder, ticket, entry, archive_dir):
             row["state"] = "verified"
             journal.save(ticket, entry)
     if files or entry["unresolved_sha256"]:
-        manifest = {
+        manifest: dict[str, object] = {
             key: [{k: v for k, v in row.items() if k != "state"} for row in files if row["origin"] == origin]
             for key, origin in (("local_files", "local"), ("export_files", "export"), ("services_files", "service"))
         }

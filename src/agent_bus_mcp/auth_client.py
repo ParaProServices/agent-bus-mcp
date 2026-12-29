@@ -298,6 +298,7 @@ def resolve_seat_identity(
             )
             signals.append((f"cwd:.env.local({cwd_env_file})", cwd_seat))
 
+    resolved: str | None
     if require_session_anchor:
         if env_anchor is None:
             raise BusAuthConfigError(
@@ -377,6 +378,8 @@ _WIN_DLLS: tuple[Any, Any] | None = None
 def _get_win_dlls() -> tuple[Any, Any]:
     """Create private kernel32/advapi32 WinDLL handles (never mutating global windll)."""
     global _WIN_DLLS
+    if sys.platform != "win32":
+        raise BusAuthConfigError("token_acl_unreadable", "Windows ACL support required")
     if _WIN_DLLS is not None:
         return _WIN_DLLS
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -480,6 +483,12 @@ def _get_win_dlls() -> tuple[Any, Any]:
     return _WIN_DLLS
 
 
+def _win_last_error() -> int:
+    if sys.platform != "win32":
+        raise BusAuthConfigError("token_acl_unreadable", "Windows ACL support required")
+    return ctypes.get_last_error()
+
+
 def current_user_sid_string() -> str:
     """Return the Windows SID string (e.g. ``S-1-5-21-...``) of the current process user."""
     kernel32, advapi32 = _get_win_dlls()
@@ -488,7 +497,7 @@ def current_user_sid_string() -> str:
     if not advapi32.ConvertSidToStringSidW(user_sid, ctypes.byref(p_str)):
         raise BusAuthConfigError(
             "token_acl_unreadable",
-            f"ConvertSidToStringSidW failed (winerr={ctypes.get_last_error()})",
+            f"ConvertSidToStringSidW failed (winerr={_win_last_error()})",
         )
     try:
         sid_text = p_str.value or ""
@@ -504,7 +513,7 @@ def current_user_sid_string() -> str:
 
 
 def _windows_icacls_exe() -> str:
-    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    sys_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
     candidate = Path(sys_root) / "System32" / "icacls.exe"
     return str(candidate) if candidate.is_file() else "icacls.exe"
 
@@ -555,7 +564,7 @@ def create_private_empty_file_windows(path: Path) -> bool:
     Administrators, and the current user SID (zero inherited-ACL window).
     Returns ``True`` if created, ``False`` if the path already exists.
     """
-    if os.name != "nt":
+    if sys.platform != "win32":
         return False
     anchored = _anchor_token_path(Path(path))
     _check_no_reparse_ancestors(anchored.parent)
@@ -668,7 +677,7 @@ def _current_process_user_sid_buffer() -> tuple[Any, ctypes.c_void_p]:
     ):
         raise BusAuthConfigError(
             "token_acl_unreadable",
-            f"OpenProcessToken failed (winerr={ctypes.get_last_error()})",
+            f"OpenProcessToken failed (winerr={_win_last_error()})",
         )
     try:
         needed = ctypes.c_uint32(0)
@@ -678,7 +687,7 @@ def _current_process_user_sid_buffer() -> tuple[Any, ctypes.c_void_p]:
         if needed.value == 0:
             raise BusAuthConfigError(
                 "token_acl_unreadable",
-                f"GetTokenInformation size query failed (winerr={ctypes.get_last_error()})",
+                f"GetTokenInformation size query failed (winerr={_win_last_error()})",
             )
         buf = ctypes.create_string_buffer(needed.value)
         if not advapi32.GetTokenInformation(
@@ -686,7 +695,7 @@ def _current_process_user_sid_buffer() -> tuple[Any, ctypes.c_void_p]:
         ):
             raise BusAuthConfigError(
                 "token_acl_unreadable",
-                f"GetTokenInformation failed (winerr={ctypes.get_last_error()})",
+                f"GetTokenInformation failed (winerr={_win_last_error()})",
             )
         tok_user = _SID_AND_ATTRIBUTES.from_buffer(buf)
         return buf, ctypes.c_void_p(tok_user.Sid)
@@ -723,14 +732,14 @@ def _check_no_reparse_ancestors(target: Path) -> None:
             raise BusAuthConfigError(
                 "token_reparse_or_symlink", f"symlink refused at {key}"
             )
-        if os.name == "nt":
+        if sys.platform == "win32":
             assert kernel32 is not None
             attrs = int(kernel32.GetFileAttributesW(key))
             if attrs == _INVALID_FILE_ATTRIBUTES:
                 if not is_target:
                     raise BusAuthConfigError(
                         "token_path_unreadable",
-                        f"cannot inspect ancestor attributes at {key} (winerr={ctypes.get_last_error()})",
+                        f"cannot inspect ancestor attributes at {key} (winerr={_win_last_error()})",
                     )
             elif attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
                 raise BusAuthConfigError(
@@ -826,7 +835,7 @@ def _verify_windows_dacl(path: Path, *, require_protected: bool = True) -> None:
             )
         for idx in range(info.AceCount):
             p_ace = ctypes.c_void_p()
-            if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)):
+            if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)) or p_ace.value is None:
                 raise BusAuthConfigError(
                     "token_acl_unreadable", f"GetAce({idx}) failed for {path}"
                 )

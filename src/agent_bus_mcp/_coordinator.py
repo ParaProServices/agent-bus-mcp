@@ -200,10 +200,8 @@ def open_coordinator_rw(db_path: Path, *, busy_timeout_ms: int) -> sqlite3.Conne
     io.safe(db_path)
     _refuse_foreign_wal_sidecars(db_path)
     if not db_path.exists():
-        try:
+        with suppress(FileExistsError):
             io.create(db_path)
-        except FileExistsError:
-            pass
     return _open_checked(db_path, busy_timeout_ms, readonly=False)
 
 
@@ -387,10 +385,8 @@ def ensure_coordinator_first_admission(
             raise ManagedError("epoch_mismatch", Exit.REFUSED)
         ensure_coordinator_capacity_before_mkdir(state_root)
         coord = io.private(coordinator_root(state_root))
-        try:
+        with suppress(FileExistsError):
             io.create(coord / ".epoch_barrier.lock")
-        except FileExistsError:
-            pass
     finally:
         lock_file.close()
 
@@ -488,10 +484,8 @@ def atomic_noclubber_publish(dest: Path, data: bytes, op_id: str | None = None) 
     io.create(tmp, data)
     try:
         with io.pinned(dest.parent):
-            try:
+            with suppress(FileExistsError):
                 os.link(tmp, dest)
-            except FileExistsError:
-                pass
             io.sync_directory(dest.parent)
             tmp.unlink()
             io.sync_directory(dest.parent)

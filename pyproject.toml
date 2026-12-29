@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-bus-server"
 version = "0.3.1"
-description = "Fail-closed local SQLite MCP coordination bus for multi-LLM agent fleets"
+description = "Fail-closed SQLite MCP bus for local agent fleets. Install with pip install agent-bus-server"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -30,13 +30,14 @@ dev = [
 ]
 
 [project.scripts]
+agent-bus-server = "agent_bus_mcp.cli:main"
+# Compatibility alias for the legacy direct HTTP server.
 agent-bus-mcp = "agent_bus_mcp.server:main"
 agent-bus-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
 agent-bus-poller = "agent_bus_mcp.poller:main"
 agent-bus-web = "agent_bus_mcp.web_view:main"
-agent-bus-server = "agent_bus_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -44,9 +45,36 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.coverage.run]
+source = ["src/agent_bus_mcp"]
+
+[tool.coverage.report]
+precision = 2
+fail_under = 77
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# The privacy allowlist binds these synthetic fixtures to whole-file hashes.
+# Remove these four style findings when the fixtures are next reviewed.
+"tests/test_claude_code_plugin.py" = ["SIM105"]
+"tests/test_poller.py" = ["SIM105", "SIM115"]
+"tests/test_v02_step1_auth_cli.py" = ["UP017"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/agent_bus_mcp"]
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+# Remove by 2027-01-31 after the CLI work lands. _legacy_passthrough reuses
+# an import alias and _dispatch accepts a deferred identity check for stop.
+[[tool.mypy.overrides]]
+module = "agent_bus_mcp.cli"
+disable_error_code = ["no-redef", "operator"]

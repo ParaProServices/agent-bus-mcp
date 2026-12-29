@@ -172,113 +172,112 @@ def test_4_facade_task_reply_requires_assigned_task(
     )
 
     async def _run() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                # Unsolicited facade-task reply before any task -> refused.
-                r1 = await _rpc_call(
-                    client,
-                    tok_other,
-                    "send_message",
-                    {
-                        "from_agent": "seat-other",
-                        "to_agent": "ext-partner",
-                        "subject": "s",
-                        "body": "unsolicited",
-                        "thread": "facade-task:ext-partner",
-                    },
-                    1,
-                )
-                assert r1 == {"ok": False, "error": "forbidden_facade_reply"}
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # Unsolicited facade-task reply before any task -> refused.
+            r1 = await _rpc_call(
+                client,
+                tok_other,
+                "send_message",
+                {
+                    "from_agent": "seat-other",
+                    "to_agent": "ext-partner",
+                    "subject": "s",
+                    "body": "unsolicited",
+                    "thread": "facade-task:ext-partner",
+                },
+                1,
+            )
+            assert r1 == {"ok": False, "error": "forbidden_facade_reply"}
 
-                # Unknown ext-* recipient -> refused.
-                r2 = await _rpc_call(
-                    client,
-                    tok_other,
-                    "send_message",
-                    {
-                        "from_agent": "seat-other",
-                        "to_agent": "ext-unknown",
-                        "subject": "s",
-                        "body": "unsolicited",
-                        "thread": "normal",
-                    },
-                    2,
-                )
-                assert r2 == {"ok": False, "error": "forbidden_facade_reply"}
+            # Unknown ext-* recipient -> refused.
+            r2 = await _rpc_call(
+                client,
+                tok_other,
+                "send_message",
+                {
+                    "from_agent": "seat-other",
+                    "to_agent": "ext-unknown",
+                    "subject": "s",
+                    "body": "unsolicited",
+                    "thread": "normal",
+                },
+                2,
+            )
+            assert r2 == {"ok": False, "error": "forbidden_facade_reply"}
 
-                # Reserved facade-task: prefix to non-matching recipient -> refused.
-                r3 = await _rpc_call(
-                    client,
-                    tok_other,
-                    "send_message",
-                    {
-                        "from_agent": "seat-other",
-                        "to_agent": "seat-assigned",
-                        "subject": "s",
-                        "body": "spoof",
-                        "thread": "facade-task:ext-partner",
-                    },
-                    3,
-                )
-                assert r3 == {"ok": False, "error": "forbidden_facade_reply"}
+            # Reserved facade-task: prefix to non-matching recipient -> refused.
+            r3 = await _rpc_call(
+                client,
+                tok_other,
+                "send_message",
+                {
+                    "from_agent": "seat-other",
+                    "to_agent": "seat-assigned",
+                    "subject": "s",
+                    "body": "spoof",
+                    "thread": "facade-task:ext-partner",
+                },
+                3,
+            )
+            assert r3 == {"ok": False, "error": "forbidden_facade_reply"}
 
-                # External seat sends task to seat-assigned.
-                t1 = await _rpc_call(
-                    client,
-                    tok_ext,
-                    "send_task",
-                    {"to_agent": "seat-assigned", "task": "please summarize"},
-                    4,
-                )
-                assert t1["ok"] is True
+            # External seat sends task to seat-assigned.
+            t1 = await _rpc_call(
+                client,
+                tok_ext,
+                "send_task",
+                {"to_agent": "seat-assigned", "task": "please summarize"},
+                4,
+            )
+            assert t1["ok"] is True
 
-                # Assigned seat may reply on facade-task:ext-partner.
-                ok_rep = await _rpc_call(
-                    client,
-                    tok_assigned,
-                    "send_message",
-                    {
-                        "from_agent": "seat-assigned",
-                        "to_agent": "ext-partner",
-                        "subject": "reply",
-                        "body": "done",
-                        "thread": "facade-task:ext-partner",
-                    },
-                    5,
-                )
-                assert ok_rep["ok"] is True
-                with inst._conn() as c:
-                    assigned_row = c.execute(
-                        "SELECT last_seen FROM presence WHERE agent=?", ("seat-assigned",)
-                    ).fetchone()
-                    other_before = c.execute(
-                        "SELECT last_seen FROM presence WHERE agent=?", ("seat-other",)
-                    ).fetchone()
-                assert assigned_row is not None and assigned_row[0] is not None
+            # Assigned seat may reply on facade-task:ext-partner.
+            ok_rep = await _rpc_call(
+                client,
+                tok_assigned,
+                "send_message",
+                {
+                    "from_agent": "seat-assigned",
+                    "to_agent": "ext-partner",
+                    "subject": "reply",
+                    "body": "done",
+                    "thread": "facade-task:ext-partner",
+                },
+                5,
+            )
+            assert ok_rep["ok"] is True
+            with inst._conn() as c:
+                assigned_row = c.execute(
+                    "SELECT last_seen FROM presence WHERE agent=?", ("seat-assigned",)
+                ).fetchone()
+                other_before = c.execute(
+                    "SELECT last_seen FROM presence WHERE agent=?", ("seat-other",)
+                ).fetchone()
+            assert assigned_row is not None and assigned_row[0] is not None
 
-                # Unassigned seat is still refused and its presence does not move.
-                bad_rep = await _rpc_call(
-                    client,
-                    tok_other,
-                    "send_message",
-                    {
-                        "from_agent": "seat-other",
-                        "to_agent": "ext-partner",
-                        "subject": "reply",
-                        "body": "nope",
-                        "thread": "facade-task:ext-partner",
-                    },
-                    6,
-                )
-                assert bad_rep == {"ok": False, "error": "forbidden_facade_reply"}
-                with inst._conn() as c:
-                    other_after = c.execute(
-                        "SELECT last_seen FROM presence WHERE agent=?", ("seat-other",)
-                    ).fetchone()
-                assert other_after == other_before
+            # Unassigned seat is still refused and its presence does not move.
+            bad_rep = await _rpc_call(
+                client,
+                tok_other,
+                "send_message",
+                {
+                    "from_agent": "seat-other",
+                    "to_agent": "ext-partner",
+                    "subject": "reply",
+                    "body": "nope",
+                    "thread": "facade-task:ext-partner",
+                },
+                6,
+            )
+            assert bad_rep == {"ok": False, "error": "forbidden_facade_reply"}
+            with inst._conn() as c:
+                other_after = c.execute(
+                    "SELECT last_seen FROM presence WHERE agent=?", ("seat-other",)
+                ).fetchone()
+            assert other_after == other_before
 
     try:
         asyncio.run(_run())
@@ -391,27 +390,26 @@ def test_7_admission_per_key_cap_and_rate_limit_order(tmp_path: Path) -> None:
     inst.admission = stub_adm
 
     async def _run_rate() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                # Consume burst=1.
-                await client.post(
-                    "/mcp",
-                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                )
-                calls_after_first = stub_adm.admit_authenticated.call_count
-                assert calls_after_first == 1
-                # Second call hits rate limiter and must NOT call admit_authenticated.
-                resp = await client.post(
-                    "/mcp",
-                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-                )
-                assert resp.status_code == 429
-                assert stub_adm.admit_authenticated.call_count == calls_after_first
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # Consume burst=1.
+            await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            calls_after_first = stub_adm.admit_authenticated.call_count
+            assert calls_after_first == 1
+            # Second call hits rate limiter and must NOT call admit_authenticated.
+            resp = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            )
+            assert resp.status_code == 429
+            assert stub_adm.admit_authenticated.call_count == calls_after_first
 
     try:
         asyncio.run(_run_rate())

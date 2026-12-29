@@ -9,14 +9,16 @@ import secrets
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
 
 from . import _private_io as io
 from . import _service as service
 from . import _tether as tether
-from ._errors import ManagedError
+from ._errors import ManagedError, require_present
 
 _DELAYS = (1, 2, 4, 8, 16)
 _READY_TIMEOUT = 30.0
@@ -32,7 +34,7 @@ def _job_name(epoch, pid):
     return rf"Local\agent-bus-serve-job-{epoch[:16]}-{pid}"
 
 
-if os.name == "nt":
+if sys.platform == "win32":
     from ctypes import wintypes
 
     from . import _windows_io
@@ -247,37 +249,44 @@ if os.name == "nt":
             user.DestroyWindow(window)
 
 
-@contextmanager
-def child_stop_monitor(root, receipt, server):
-    """Observe only a stop request bound to this Windows service child."""
-    if os.name != "nt" or receipt["supervisor_pid"] is None:
-        yield
-        return
-    path = root / "health/serve.stop.request"
-    finished = threading.Event()
-    fields = ("bus_epoch", "pid", "birth", "supervisor_pid", "supervisor_birth")
-    with private_event(event_name(receipt["bus_epoch"], receipt["pid"])) as handle:
-        def monitor():
-            while not finished.is_set():
-                fired = kernel.WaitForSingleObject(handle, 0) == 0
-                doc = service._best_read(path)
-                if (
-                    doc and doc.get("v") == 1 and all(doc.get(key) == receipt[key] for key in fields)
-                    and "instance_id" in doc and doc["instance_id"] in (None, receipt["instance_id"])
-                ):
-                    server.should_exit = True
-                    with suppress(OSError, ManagedError):
-                        service._unlink(path)
-                    return
-                finished.wait(0.02 if fired else 0.15)
-
-        worker = threading.Thread(target=monitor, daemon=True)
-        worker.start()
-        try:
+    @contextmanager
+    def child_stop_monitor(root, receipt, server):
+        """Observe only a stop request bound to this Windows service child."""
+        if receipt["supervisor_pid"] is None:
             yield
-        finally:
-            finished.set()
-            worker.join(0.2)
+            return
+        path = root / "health/serve.stop.request"
+        finished = threading.Event()
+        fields = ("bus_epoch", "pid", "birth", "supervisor_pid", "supervisor_birth")
+        with private_event(event_name(receipt["bus_epoch"], receipt["pid"])) as handle:
+            def monitor():
+                while not finished.is_set():
+                    fired = kernel.WaitForSingleObject(handle, 0) == 0
+                    doc = service._best_read(path)
+                    if (
+                        doc and doc.get("v") == 1 and all(doc.get(key) == receipt[key] for key in fields)
+                        and "instance_id" in doc and doc["instance_id"] in (None, receipt["instance_id"])
+                    ):
+                        server.should_exit = True
+                        with suppress(OSError, ManagedError):
+                            service._unlink(path)
+                        return
+                    finished.wait(0.02 if fired else 0.15)
+
+            worker = threading.Thread(target=monitor, daemon=True)
+            worker.start()
+            try:
+                yield
+            finally:
+                finished.set()
+                worker.join(0.2)
+
+else:
+
+    @contextmanager
+    def child_stop_monitor(root, receipt, server):
+        """POSIX supervisors stop their child through signals."""
+        yield
 
 
 class StopSignals:
@@ -286,8 +295,9 @@ class StopSignals:
     def __init__(self, stack, epoch):
         self.session_deadline = None
         self.done = threading.Event()
-        self.close_window = None
-        if os.name == "nt":
+        self.close_window: Callable[[], int] | None = None
+        self.write_fd: int
+        if sys.platform == "win32":
             self.event = stack.enter_context(private_event(event_name(epoch, os.getpid(), supervisor=True)))
             self.window_ready = threading.Event()
             worker = threading.Thread(target=_session_window, args=(self,), daemon=True)
@@ -308,7 +318,8 @@ class StopSignals:
 
     def _close_window(self, worker):
         self.done.set()
-        self.close_window()
+        if self.close_window is not None:
+            self.close_window()
         worker.join(0.2)
 
     def _handoff(self, signum, frame):
@@ -316,7 +327,7 @@ class StopSignals:
             os.write(self.write_fd, b"\x01")
 
     def wait(self, duration):
-        if os.name == "nt":
+        if sys.platform == "win32":
             return kernel.WaitForSingleObject(self.event, int(duration * 1000)) == 0
         return bool(select.select([self.read_fd], [], [], max(0, duration))[0])
 
@@ -345,10 +356,12 @@ def _runtime(root, epoch=None, *, require_managed=False, wait=2.0):
     except ManagedError as exc:
         if exc.exit_code != 5:
             raise
-        if wait and not maintenance.exists():
-            # Restore takes these three locks before acquiring the runtime lock.
-            if not all(io.busy(root / name) for name in (".maintenance.lock", ".generation.lock", ".service.lock")):
-                raise
+        # Restore takes these three locks before acquiring the runtime lock.
+        if (
+            wait and not maintenance.exists()
+            and not all(io.busy(root / name) for name in (".maintenance.lock", ".generation.lock", ".service.lock"))
+        ):
+            raise
         yield None
         return
     with lock:
@@ -369,7 +382,7 @@ def _rotate(log):
             io.sync_directory(log.parent)
             return
         except OSError as exc:
-            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+            if sys.platform != "win32" or getattr(exc, "winerror", None) not in (5, 32, 33):
                 raise
             if delay is None:
                 service.LOG.warning("serve.log rotation deferred until a later spawn")
@@ -390,7 +403,7 @@ def _spawn(root, sup, managed, stopping):
         key.upper().startswith(("AGENT_BUS_", "PYTHON", "__PYVENV_LAUNCHER__"))
         or key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
     )}
-    if os.name == "nt":
+    if sys.platform == "win32":
         return _win_spawn(args, env, log.parent, log, stopping,
                           job_name=_job_name(sup["bus_epoch"], sup["supervisor_pid"]))
     if stopping():
@@ -461,8 +474,8 @@ class StopLatch:
         return True
 
     def _finish_child(self, effective, receipt):
-        child = self.child
-        if os.name == "nt":
+        child = require_present(self.child)
+        if sys.platform == "win32":
             if receipt is None:
                 receipt = dict(
                     bus_epoch=self.epoch, pid=child.pid, birth=self.birth, instance_id=None,
@@ -470,7 +483,7 @@ class StopLatch:
                 )
             io.persist(self.root / "health/serve.stop.request", dict(receipt, v=1))
             signal_event(event_name(self.epoch, child.pid))
-        elif os.name != "nt":
+        else:
             with suppress(ProcessLookupError):
                 child.terminate()
         try:
@@ -524,11 +537,11 @@ class StopLatch:
                 self.last_outcome = "clean_exit" if rc == 0 else "unclean_exit"
         watchdog = tether.HardDeadlineWatchdog()
         target = None
-        if os.name == "nt" and had_live:
+        if sys.platform == "win32" and child is not None and had_live:
             target = tether.AttemptTarget(self.attempt, "win_job", child.job)
             watchdog.bind_target(target)
         result, generation = watchdog.arm_phase(op_mono_deadline)
-        if result != "ACCEPTED":
+        if result != "ACCEPTED" or generation is None:
             os._exit(1)
         certified = False
         try:
@@ -541,7 +554,7 @@ class StopLatch:
                     )
             elif self.last_outcome in ("never_started", "clean_exit"):
                 evidence = {"clean": True}
-            if child is not None and os.name == "nt":
+            if child is not None and sys.platform == "win32":
                 child.close(close_job=target is None or watchdog.claim_for_main(target) is not None)
                 if target is not None:
                     watchdog.clear_target(self.attempt)
@@ -634,7 +647,7 @@ def _spawn_attempt(latch, meta):
             latch.birth = None
             try:
                 latch.child = _spawn(latch.root, latch.sup, managed, lambda: latch.wait(0))
-                birth = latch.child.birth if os.name == "nt" else tether.process_birth(latch.child.pid)
+                birth = latch.child.birth if sys.platform == "win32" else tether.process_birth(latch.child.pid)
                 latch.birth = str(birth) if birth is not None else None
             except (OSError, ManagedError):
                 latch.child = None
@@ -658,7 +671,7 @@ def _monitor_child(latch):
             if rc is not None:
                 latch.rc = rc
                 latch.last_outcome = "clean_exit" if rc == 0 else "unclean_exit"
-                if os.name == "nt":
+                if sys.platform == "win32":
                     child.close()
                 latch.child = None
                 return rc, healthy
@@ -738,7 +751,7 @@ def supervise(root, meta):
                         if child.poll() is None:
                             child.kill()
                         child.wait(timeout=0.5)
-                    if os.name == "nt":
+                    if sys.platform == "win32":
                         child.close()
         except ManagedError as exc:
             service.LOG.warning("%s", exc.code)
@@ -750,7 +763,7 @@ def supervise(root, meta):
 def health_tick(root, meta):
     watchdog = tether.HardDeadlineWatchdog()
     result, generation = watchdog.arm_phase(time.perf_counter() + 10.0)
-    if result != "ACCEPTED":
+    if result != "ACCEPTED" or generation is None:
         watchdog.stop_threads()
         return 1
     rc = 0

@@ -16,10 +16,10 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from ._errors import Exit, ManagedError
 
@@ -46,6 +46,13 @@ FORBIDDEN_HOPS: tuple[str, ...] = (
 _SELF_UPDATER_RE = re.compile(r"\.[0-9]{10,}\.(?:old|bak|tmp)$")
 _CANONICAL_BIRTH_RE = re.compile(r"^(?:0|[1-9][0-9]{0,31})$")
 _PINNED_PENDING_IO: list[object] = []
+
+
+class _WriteState(TypedDict):
+    written: int
+    err: int | None
+    finished: float | None
+    tid: int | None
 
 
 @dataclass(frozen=True)
@@ -112,7 +119,7 @@ def resolve_direct_python(
 
 
 def current_principal() -> str:
-    if os.name == "nt":
+    if sys.platform == "win32":
         from . import auth_client as acl
 
         return acl.current_user_sid_string()
@@ -123,11 +130,47 @@ def current_principal() -> str:
 # Platform process birth & inspection
 # ---------------------------------------------------------------------------
 
+def _linux_stat(pid: int) -> tuple[bytes, int, int, int, str] | None:
+    """Return (state, ppid, pgrp, starttime_ticks, comm) for /proc/<pid>/stat."""
+    raw = Path(f"/proc/{pid}/stat").read_bytes()
+    lparen = raw.find(b"(")
+    rparen = raw.rfind(b")")
+    if lparen < 0 or rparen < 0:
+        return None
+    comm = raw[lparen + 1 : rparen].decode("utf-8", errors="replace")
+    fields = raw[rparen + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    return fields[0], int(fields[1]), int(fields[2]), int(fields[19]), comm
+
+
+def _linux_euid(pid: int) -> str | None:
+    for line in (
+        Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines()
+    ):
+        if line.startswith("Uid:"):
+            parts = line.split()
+            return parts[2] if len(parts) >= 3 else None
+    return None
+
+
+def _win_dll(name: str) -> Any:
+    if sys.platform != "win32":
+        raise ManagedError("tether_unsupported")
+    return ctypes.WinDLL(name, use_last_error=True)
+
+
+def _win_last_error() -> int:
+    if sys.platform != "win32":
+        raise ManagedError("tether_unsupported")
+    return ctypes.get_last_error()
+
+
 if os.name == "nt":
     from ctypes import wintypes
 
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _adv32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _k32 = _win_dll("kernel32")
+    _adv32 = _win_dll("advapi32")
 
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _SYNCHRONIZE = 0x00100000
@@ -497,7 +540,7 @@ if os.name == "nt":
             return "dead"
         h = _k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not h:
-            err = ctypes.get_last_error()
+            err = _win_last_error()
             if err == _ERROR_INVALID_PARAMETER:
                 return "dead"
             if err == _ERROR_ACCESS_DENIED:
@@ -617,7 +660,9 @@ elif sys.platform == "darwin":
         actual = int(info.pbi_start_tvsec) * 1_000_000 + int(info.pbi_start_tvusec)
         return "live" if actual == expected else "dead"
 
-    def read_process_info(pid: int, *, ppid_map=None) -> ProcessInfo | None:
+    def read_process_info(
+        pid: int, *, ppid_map: dict[int, tuple[int, str]] | None = None
+    ) -> ProcessInfo | None:
         if pid <= 0:
             return None
         info, _ = _darwin_bsd_info(pid)
@@ -634,28 +679,6 @@ elif sys.platform == "darwin":
         )
 
 else:
-
-    def _linux_stat(pid: int) -> tuple[bytes, int, int, int, str] | None:
-        """Return (state, ppid, pgrp, starttime_ticks, comm) for /proc/<pid>/stat."""
-        raw = Path(f"/proc/{pid}/stat").read_bytes()
-        lparen = raw.find(b"(")
-        rparen = raw.rfind(b")")
-        if lparen < 0 or rparen < 0:
-            return None
-        comm = raw[lparen + 1 : rparen].decode("utf-8", errors="replace")
-        fields = raw[rparen + 1 :].split()
-        if len(fields) <= 19:
-            return None
-        return fields[0], int(fields[1]), int(fields[2]), int(fields[19]), comm
-
-    def _linux_euid(pid: int) -> str | None:
-        for line in (
-            Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines()
-        ):
-            if line.startswith("Uid:"):
-                parts = line.split()
-                return parts[2] if len(parts) >= 3 else None
-        return None
 
     def process_birth(pid: int) -> int | None:
         if pid <= 0:
@@ -686,7 +709,9 @@ else:
             return "dead"
         return "live" if parsed[3] == expected else "dead"
 
-    def read_process_info(pid: int, *, ppid_map=None) -> ProcessInfo | None:
+    def read_process_info(
+        pid: int, *, ppid_map: dict[int, tuple[int, str]] | None = None
+    ) -> ProcessInfo | None:
         if pid <= 0:
             return None
         try:
@@ -781,14 +806,14 @@ def bounded_raw_write(
         return WriteResult(False, 0, errno.ETIMEDOUT, False)
     if not payload:
         return WriteResult(True, 0, None, False)
-    if os.name == "nt":
+    if sys.platform == "win32":
         std_id = _STD_OUTPUT_HANDLE if target == "stdout" else _STD_ERROR_HANDLE
         h_out = _k32.GetStdHandle(wintypes.DWORD(std_id & 0xFFFFFFFF))
         if not h_out or h_out == _INVALID_HANDLE_VALUE:
-            return WriteResult(False, 0, ctypes.get_last_error(), False)
+            return WriteResult(False, 0, _win_last_error(), False)
         started = threading.Event()
         done = threading.Event()
-        state: dict[str, int | float | None] = {
+        state: _WriteState = {
             "written": 0,
             "err": None,
             "tid": None,
@@ -807,7 +832,7 @@ def bounded_raw_write(
                     ptr = ctypes.c_void_p(ctypes.addressof(buf) + off)
                     ok = _k32.WriteFile(h_out, ptr, total - off, ctypes.byref(nw), None)
                     if not ok:
-                        state["err"] = ctypes.get_last_error()
+                        state["err"] = _win_last_error()
                         break
                     if nw.value == 0:
                         state["err"] = 0
@@ -826,6 +851,7 @@ def bounded_raw_write(
             return WriteResult(
                 state["written"] == len(payload)
                 and state["err"] is None
+                and state["finished"] is not None
                 and state["finished"] < eff_deadline,
                 int(state["written"] or 0),
                 state["err"],
@@ -849,6 +875,7 @@ def bounded_raw_write(
             done.is_set()
             and state["written"] == len(payload)
             and state["err"] is None
+            and state["finished"] is not None
             and state["finished"] < eff_deadline,
             int(state["written"] or 0),
             state["err"],
@@ -857,7 +884,7 @@ def bounded_raw_write(
 
     fd = 1 if target == "stdout" else 2
     done = threading.Event()
-    state_p: dict[str, int | float | None] = {"written": 0, "err": None, "finished": None}
+    state_p: _WriteState = {"written": 0, "err": None, "finished": None, "tid": None}
 
     def _posix_writer() -> None:
         try:
@@ -884,6 +911,7 @@ def bounded_raw_write(
         done.is_set()
         and state_p["written"] == len(payload)
         and state_p["err"] is None
+        and state_p["finished"] is not None
         and state_p["finished"] < eff_deadline,
         int(state_p["written"] or 0),
         state_p["err"],
@@ -926,7 +954,7 @@ def win_query_job_pids(h_job: int, *, max_pids: int = 4096) -> tuple[list[int], 
         )
         if ok:
             return [int(buf.ProcessIdList[i]) for i in range(buf.NumberOfProcessIdsInList)], True
-        if ctypes.get_last_error() == _ERROR_MORE_DATA:
+        if _win_last_error() == _ERROR_MORE_DATA:
             cap *= 2
             continue
         return [], False
@@ -950,7 +978,7 @@ def win_certify_job_cleanup(
             continue
         h = _k32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
-            if ctypes.get_last_error() != _ERROR_INVALID_PARAMETER:
+            if _win_last_error() != _ERROR_INVALID_PARAMETER:
                 membership_uncertain = True
             continue
         in_job = wintypes.BOOL(0)
@@ -1014,7 +1042,10 @@ class WinWorkerHandle:
     def close_and_certify(self, deadline: float, *, exit_code: int = 3) -> bool:
         if not self.h_job:
             return False
-        owned = self.watchdog is None or self.watchdog.claim_for_main(self.attempt) is not None
+        attempt = self.attempt
+        owned = self.watchdog is None or (
+            attempt is not None and self.watchdog.claim_for_main(attempt) is not None
+        )
         try:
             certified = owned and win_certify_job_cleanup(
                 self.h_job, self.h_process, self.direct_pid, deadline, exit_code=exit_code
@@ -1028,8 +1059,8 @@ class WinWorkerHandle:
                 self.h_pipe_srv = 0
             if owned:
                 _k32.CloseHandle(self.h_job)
-                if self.watchdog is not None:
-                    self.watchdog.clear_target(self.attempt.attempt_id)
+                if self.watchdog is not None and attempt is not None:
+                    self.watchdog.clear_target(attempt.attempt_id)
             self.h_job = 0
             if self.sd_ptr is not None and not self.pinned_io:
                 _k32.LocalFree(self.sd_ptr)
@@ -1049,10 +1080,12 @@ def _retire_win_job(job, watchdog, attempt):
 
 @contextmanager
 def _win_attributes(clients, job):
+    if sys.platform != "win32":
+        raise ManagedError("tether_unsupported")
     size = ctypes.c_size_t()
     ctypes.set_last_error(0)
     sized = _k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
-    if sized or ctypes.get_last_error() != 122 or not size.value:
+    if sized or _win_last_error() != 122 or not size.value:
         raise ManagedError("spawn_attribute_failed", Exit.OPERATION)
     attrs = ctypes.create_string_buffer(size.value)
     if not _k32.InitializeProcThreadAttributeList(attrs, 2, 0, ctypes.byref(size)):
@@ -1101,7 +1134,7 @@ def _win_create_suspended(args, env, client, job, deadline):
             ctypes.byref(info),
             ctypes.byref(child),
         )
-        error = ctypes.get_last_error()
+        error = _win_last_error()
     if not ok:
         if error in (_ERROR_ACCESS_DENIED, _ERROR_NOT_SUPPORTED):
             raise ManagedError("job_assignment_refused", Exit.REFUSED)
@@ -1110,6 +1143,8 @@ def _win_create_suspended(args, env, client, job, deadline):
 
 
 def _win_ack_pipe(resources, client_stack, ack_deadline, cutoff):
+    if sys.platform != "win32":
+        raise ManagedError("tether_unsupported")
     from . import _windows_io as wio
 
     sd = wio.owner_security_descriptor("GA")
@@ -1136,7 +1171,7 @@ def _win_ack_pipe(resources, client_stack, ack_deadline, cutoff):
     if not ov.hEvent:
         raise ManagedError("ack_pipe_failed", Exit.OPERATION)
     connected = _k32.ConnectNamedPipe(server, ctypes.byref(ov))
-    error = 0 if connected else ctypes.get_last_error()
+    error = 0 if connected else _win_last_error()
     pending = error == _ERROR_IO_PENDING
     got = wintypes.DWORD()
     try:
@@ -1164,10 +1199,12 @@ def _win_ack_pipe(resources, client_stack, ack_deadline, cutoff):
             _k32.CancelIoEx(server, ctypes.byref(ov))
             ms = max(0, min(50, int((cutoff - time.perf_counter()) * 1000)))
             _k32.WaitForSingleObject(ov.hEvent, ms)
-            if not _k32.GetOverlappedResult(server, ctypes.byref(ov), ctypes.byref(got), False):
-                if ctypes.get_last_error() not in (_ERROR_OPERATION_ABORTED, _ERROR_PIPE_CONNECTED):
-                    _PINNED_PENDING_IO.append((ov, got, server, sd, server_stack.pop_all()))
-                    raise ManagedError("ack_pipe_connect_pending_after_cancel", Exit.OPERATION)
+            if (
+                not _k32.GetOverlappedResult(server, ctypes.byref(ov), ctypes.byref(got), False)
+                and _win_last_error() not in (_ERROR_OPERATION_ABORTED, _ERROR_PIPE_CONNECTED)
+            ):
+                _PINNED_PENDING_IO.append((ov, got, server, sd, server_stack.pop_all()))
+                raise ManagedError("ack_pipe_connect_pending_after_cancel", Exit.OPERATION)
         _k32.CloseHandle(ov.hEvent)
 
 
@@ -1275,7 +1312,7 @@ def _win_read_ack(handle, ack_deadline, cutoff):
             buf_acc.extend(chunk.raw[: nread.value])
             _k32.CloseHandle(ov.hEvent)
             continue
-        rerr = ctypes.get_last_error()
+        rerr = _win_last_error()
         if rerr != _ERROR_IO_PENDING:
             _k32.CloseHandle(ov.hEvent)
             break
@@ -1295,7 +1332,7 @@ def _win_read_ack(handle, ack_deadline, cutoff):
                     continue
                 _k32.CloseHandle(ov.hEvent)
                 break
-            gor_err = ctypes.get_last_error()
+            gor_err = _win_last_error()
             if gor_err in (_ERROR_BROKEN_PIPE, _ERROR_HANDLE_EOF):
                 _k32.CloseHandle(ov.hEvent)
                 break
@@ -1306,7 +1343,7 @@ def _win_read_ack(handle, ack_deadline, cutoff):
         _k32.WaitForSingleObject(ov.hEvent, cwait_ms)
         got = wintypes.DWORD(0)
         gor = bool(_k32.GetOverlappedResult(h_srv, ctypes.byref(ov), ctypes.byref(got), False))
-        post_err = 0 if gor else ctypes.get_last_error()
+        post_err = 0 if gor else _win_last_error()
         if not gor and post_err not in (
             _ERROR_OPERATION_ABORTED,
             _ERROR_BROKEN_PIPE,
@@ -1357,7 +1394,7 @@ def linux_spawn_worker(argv, *, env, ack_fd, deadline, watchdog=None, attempt_id
         birth = st[3] if st is not None else None
     except OSError:
         birth = None
-    kind = "linux_pre_ack" if birth is not None else "linux_pre_ack_nobirth"
+    kind: TargetKind = "linux_pre_ack" if birth is not None else "linux_pre_ack_nobirth"
     attempt = AttemptTarget(
         attempt_id or secrets.token_hex(16),
         kind,
@@ -1376,6 +1413,8 @@ def linux_spawn_worker(argv, *, env, ack_fd, deadline, watchdog=None, attempt_id
 
 
 def _linux_wait_for_zombie(pid: int, until: float) -> bool:
+    if sys.platform != "linux":
+        return False
     while (remaining := until - time.perf_counter()) > 0:
         try:
             observed = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -1388,6 +1427,8 @@ def _linux_wait_for_zombie(pid: int, until: float) -> bool:
 
 
 def _linux_reap(proc, cutoff, watchdog, attempt):
+    if sys.platform != "linux":
+        return False
     if time.perf_counter() >= cutoff:
         return False
     if watchdog is not None and watchdog.claim_for_main(attempt) is None:
@@ -1412,6 +1453,8 @@ def _linux_scan_pgid_survivors(
     cutoff: float,
 ) -> bool:
     """Return True if zero non-zombie same-euid survivors remain in worker_pgid."""
+    if not hasattr(os, "geteuid"):
+        return False
     my_euid = str(os.geteuid())
     try:
         entries = [int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit()]
@@ -1436,7 +1479,8 @@ def _linux_scan_pgid_survivors(
         except PermissionError:
             # hidepid can block stat/status, while getpgid can still rule out other groups.
             try:
-                if os.getpgid(pid) != worker_pgid:
+                getpgid = getattr(os, "getpgid", None)
+                if getpgid is not None and getpgid(pid) != worker_pgid:
                     continue
             except ProcessLookupError:
                 continue
@@ -1453,6 +1497,8 @@ def _linux_scan_pgid_survivors(
 
 
 def _linux_certify_group(pid, pgid, birth, cutoff):
+    if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
+        return False
     st = _linux_stat(pid)
     if st is None or (st[2], st[3]) != (pgid, birth) or pgid != pid:
         return False
@@ -1461,7 +1507,10 @@ def _linux_certify_group(pid, pgid, birth, cutoff):
         _linux_wait_for_zombie(pid, min(cutoff, time.perf_counter() + 0.15))
     # The retained group leader still reserves its PGID, including after a natural exit.
     _linux_signal(os.killpg, pgid, signal.SIGKILL)
-    clk = os.sysconf("SC_CLK_TCK")
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return False
+    clk = sysconf("SC_CLK_TCK")
     kill_jiffies = int(float(Path("/proc/uptime").read_text(encoding="ascii").split()[0]) * clk) + 2
     if not _linux_wait_for_zombie(pid, cutoff):
         return False
@@ -1473,10 +1522,8 @@ def _linux_certify_group(pid, pgid, birth, cutoff):
 
 
 def _linux_signal(send, target, signum):
-    try:
+    with suppress(ProcessLookupError):
         send(target, signum)
-    except ProcessLookupError:
-        pass
 
 
 def linux_certify_cleanup(
@@ -1534,6 +1581,8 @@ def _contain_attempt(kind: TargetKind, resource: Any) -> None:
             _k32.TerminateJobObject(resource, 1)
         finally:
             _k32.CloseHandle(resource)
+        return
+    if not hasattr(os, "killpg") or not hasattr(signal, "SIGKILL"):
         return
     try:
         if kind == "linux_post_ack":
@@ -1600,7 +1649,7 @@ class HardDeadlineWatchdog:
                 or new_kind != "linux_post_ack"
             ):
                 return False
-            attempt.kind = new_kind
+            attempt.kind = "linux_post_ack"
             attempt.resource = new_resource
             return True
 
@@ -1613,14 +1662,14 @@ class HardDeadlineWatchdog:
             ):
                 self._current_target = None
 
-    def claim_for_main(self, attempt: AttemptTarget) -> tuple[str, Any] | None:
+    def claim_for_main(self, attempt: AttemptTarget) -> tuple[TargetKind, Any] | None:
         with self.target_lock:
             if self._current_target is not attempt or attempt.owner_state != "ACTIVE":
                 return None
             attempt.owner_state = "CLAIMED_BY_MAIN"
             return (attempt.kind, attempt.resource)
 
-    def claim_for_watchdog(self) -> tuple[str, Any] | None:
+    def claim_for_watchdog(self) -> tuple[TargetKind, Any] | None:
         with self.target_lock:
             if self._current_target is None or self._current_target.owner_state != "ACTIVE":
                 return None

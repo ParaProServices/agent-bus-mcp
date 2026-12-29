@@ -185,8 +185,9 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 
     try:
         with _write_admission._managed_context(policy):
-            from . import auth_server as auth
             from . import server as srv
+            from .auth_client import BusAuthConfigError
+
             try:
                 cfg = srv.resolve_server_config(
                     host=host, port=port, db_path=root / "bus.db", auth_keys_path=root / "auth/auth_keys.json",
@@ -194,7 +195,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
                     broadcast_inboxes=profile["broadcast_inboxes"], read_byte_budget=profile["read_byte_budget"],
                 )
                 bus = srv._build_instance_from_config(cfg)
-            except auth.BusAuthConfigError as exc:
+            except BusAuthConfigError as exc:
                 raise ManagedError("auth_config_invalid", 2) from exc
         _configure_serve_logging()
         if policy.stopped.is_set():
