@@ -73,8 +73,8 @@ other messages share. Compare two epochs with "greater than" and never expect th
 | --- | --- | --- |
 | Directed, never claimed, or claim ended | as in 1.0.0 | `claim_not_held` |
 | Directed, live claim | `claim_required` | completes if they match, else `claim_not_held` |
-| Broadcast or channel | as in 1.0.0 (refused under `enforce`) | completes if they match a live claim, else `claim_not_held` |
-| Already done | as in 1.0.0 | `already_done` |
+| Broadcast or channel | as in 1.0.0 (refused under `enforce`); `claim_required` if 1.0.0 would complete it and a claim is live | completes if they match a live claim, else `claim_not_held` |
+| Already done | as in 1.0.0 | `already_done` for the recipient or the claim that they match, else `claim_not_held` |
 
 **Expired, not taken over:** the right ends with the time, not with the takeover. The former holder can claim
 again, which succeeds if nobody was faster, and then complete. A directed message is then unclaimed, so its
@@ -152,18 +152,21 @@ If a later version changes the store format for another reason, claims should ge
 
 ### 3.2 Everything that reads or writes `file_leases`
 
+Line numbers as of the change that added claims, below `src/agent_bus_mcp/`.
+
 | Place | Claims |
 | --- | --- |
-| `_bus/tools/leases.py`, `_expire_stale_leases` | left out; claims expire when somebody claims the message again |
-| `_bus/tools/leases.py`, `_find_overlaps` | cannot match: it looks in one workspace, and `normalize_workspace` refuses this name |
-| `_bus/tools/leases.py`, quota in `acquire_lease` | left out |
-| `_bus/tools/leases.py`, `renew_lease` by number | left out, answers `lease_not_found_or_expired` |
-| `_bus/tools/leases.py`, `_lookup_release_target` by number | left out, same answer, also for an administrator |
-| `_bus/tools/leases.py`, `_lookup_release_target` by path | cannot match, as for overlaps |
-| `_bus/tools/leases.py`, `list_leases` | left out, also with `include_expired` |
-| `_bus/tools/claims.py` | reads claims only, also for its own quota |
-| `_schema.py`, `_migrate_stage` | deliberately both: a restore ends every open row |
-| `_schema.py` and `_bus/schema.py`, table definition | unchanged |
+| `_bus/tools/leases.py:157`, `_expire_stale_leases` | left out; claims expire when somebody claims the message again |
+| `_bus/tools/leases.py:174`, `_find_overlaps` | cannot match: it looks in one workspace, and `normalize_workspace` refuses this name |
+| `_bus/tools/leases.py:341`, quota in `acquire_lease` | left out |
+| `_bus/tools/leases.py:430`, `renew_lease` by number | left out, answers `lease_not_found_or_expired` |
+| `_bus/tools/leases.py:486`, `_lookup_release_target` by number | left out, same answer, also for an administrator |
+| `_bus/tools/leases.py:491` and `:497`, `_lookup_release_target` by path | cannot match, as for overlaps |
+| `_bus/tools/leases.py:633`, `list_leases` | left out, also with `include_expired` |
+| `_bus/tools/leases.py:323`, `:365`, `:455`, `:577` | read a row again that the same call has just found or added |
+| `_bus/tools/claims.py:49`, `:72`, `:279` | read claims only, also for their own quota |
+| `_schema.py:399`, `_migrate_stage` | deliberately both: a restore ends every open row |
+| `_schema.py:24` and `_bus/schema.py:222`, table definition | unchanged |
 
 The web page, `doctor`, `backup` and the audit check do not read the table. A backup copies it as part of the
 database. This project has no Git check for reservations.
@@ -180,9 +183,9 @@ within one store.
 message number, the holder and the reason, to every `bus` key, also for messages that this key may not read. The
 holder's seat can renew or end them there without the token.
 
-A key made by the new version lists the new tools. 1.0.0 refuses the whole key file if it contains such a key. Before
-going back, remove the seats that were enrolled with the new version, with the new version. The upgrade guide says
-how.
+A key made by the new version lists the new tools. 1.0.0 refuses the whole key file if it contains such a key.
+Removing the seats does not help: the revoked key stays in the file, and 1.0.0 checks it too. The names have to be
+deleted from the key file. The setup guide says how.
 
 ### 3.5 Existing keys
 
@@ -198,7 +201,7 @@ and the claim expires.
 
 ## 4. Audit
 
-Every authenticated call writes one `auth_audit` row with the message number and the outcome: `ok`, `ok_takeover`,
+Every authenticated call of a claim tool writes one `auth_audit` row with the message number and the outcome: `ok`, `ok_takeover`,
 `already_claimed`, `already_done`, `claim_not_held`, `claim_required`, `not_claimable`, `claim_quota_exceeded`, or
 the name of the refused argument. The claim rows keep each past holder with its times. The three tools are in
 `MUTATING_TOOLS`, so they are refused while the store is blocked.

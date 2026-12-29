@@ -23,7 +23,7 @@ talks to the server.
   external brokers (no Redis, Kafka, or SaaS dependency). Binds to `127.0.0.1` by default
   with MCP DNS-rebinding protection enabled.
 - **Pre-Write Credential Refusal:** Refuses common secret shapes (GitHub PATs, Stripe live
-  keys, Supabase PATs, `agentbus_` tokens, Anthropic/OpenAI/Slack/AWS keys, PEM private
+  keys, Supabase PATs, `agentbus_` and `abclaim_` tokens, Anthropic/OpenAI/Slack/AWS keys, PEM private
   keys, JWTs, and URLs with embedded passwords) before SQLite insertion on both
   `send_message` and `complete_message`.
 - **Prompt-Injection-Resistant ID-Only Wakes:** Background pollers call `read_inbox_ids` /

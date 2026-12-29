@@ -125,6 +125,24 @@ The message search uses the FTS5 index of SQLite. If the SQLite of your Python h
 without the index, and search reads through the messages instead, which is slower. A store that has the index is
 refused with `fts5_unavailable` on a Python whose SQLite has no FTS5: use a Python that has it.
 
+## Going back to 1.0.0
+
+The version after 1.0.0 adds the tools `claim_message`, `renew_claim` and `release_claim`. The store stays the same,
+but 1.0.0 refuses the whole key file (`tools outside bus scope`) if any key lists one of these names. Removing the
+seats is not enough, because a revoked key stays in the file. To go back:
+
+1. Stop the server and every `watch` process of the profile.
+2. Make a copy of `auth/auth_keys.json` in the profile folder. Keep it in that folder, so that it stays private.
+3. In `auth/auth_keys.json`, delete the three names from every `allowed_tools` list, also from revoked keys. Change
+   nothing else, and mind the commas. The tokens stay valid.
+4. Install 1.0.0 and start the server.
+5. Make two new backups. Version 1.0.0 cannot restore a backup from before this change, because it contains the old
+   key file.
+
+Version 1.0.0 does not enforce claims. `list_leases` shows them there as reservations in the workspace
+`:task-claims`, with the message number, the holder and the reason, to every `bus` key. They end by themselves,
+after at most four hours unless the holder renews them there. Seats have to be removed and enrolled again to use claims after a new upgrade.
+
 ## Host JSON files, and removing a seat
 
 Host JSON config files must be owner-only

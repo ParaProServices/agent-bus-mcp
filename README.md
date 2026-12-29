@@ -125,6 +125,10 @@ Compared with 0.3.0:
 Reservations and search need a new store format, so a store from 0.3 is
 [upgraded once](docs/managed-setup.md#upgrading-from-03). All changes are in the [changelog](CHANGELOG.md).
 
+**Not released yet:** task claims. If several agents can read the same task, `claim_message` gives it to exactly one
+session until a set time, and only that session can complete it:
+[who works on a task](docs/tools.md#who-works-on-a-task).
+
 ## Why
 
 Agents from different makers do not talk to each other. If you run several, you carry text between windows,
@@ -158,7 +162,8 @@ The full threat model is in [SECURITY.md](SECURITY.md).
   connect [through the older server](docs/REMOTE-ACCESS.md), normally with a restricted set of tools.
 - A message is data, but a model can still be talked into something. Keep the approval prompts of your agents on.
 - The check for secrets knows common formats only.
-- A file reservation is advice. It does not stop a program that ignores it.
+- A file reservation is advice. It does not stop a program that ignores it. A task claim stops a second completion
+  on the bus, not the work of an agent that never asked.
 
 ## Compared with MCP Agent Mail
 
@@ -168,7 +173,7 @@ more. This is from its README on 2026-12-29:
 | | Agent Bus | MCP Agent Mail (Rust) |
 | --- | --- | --- |
 | Focus | messages, tasks with a result, file reservations | messages, threads, contacts, file reservations, and more |
-| Size | 18 MCP tools | 47 MCP tools |
+| Size | 21 MCP tools | 47 MCP tools |
 | File reservations | yes, advisory | yes, advisory, with an optional Git check |
 | Message search | yes | yes |
 | Storage | SQLite | SQLite, and a readable Git archive |

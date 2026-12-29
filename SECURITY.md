@@ -28,7 +28,7 @@ AI coding agents across multiple model families:
    - GitHub tokens (`ghp_`, `gho_`, `github_pat_`)
    - Stripe live keys (`sk_live_`, `rk_live_`)
    - Supabase PATs (`sbp_`)
-   - `agentbus_<kid>.<secret>` bearer tokens
+   - `agentbus_<kid>.<secret>` bearer tokens and `abclaim_` claim tokens
    - Anthropic (`sk-ant-`) and OpenAI (`sk-` / `sk-proj-` / `sk-svcacct-`) API keys
    - Slack tokens (`xox[baprs]-`)
    - AWS access key IDs (`AKIA...`)
@@ -60,6 +60,7 @@ AI coding agents across multiple model families:
      ancestors via `auth_client.verify_windows_protected_path`.
 5. **Per-Seat Broadcast Isolation:** `ack_message` and `complete_message` refuse broadcast
    inboxes (`broadcast_row_not_ackable`) so one seat cannot suppress a broadcast for others.
+   The holder of a task claim can complete the claimed broadcast message; it stays unread for the others.
    (Caller-identity enforcement for non-broadcast rows requires `auth_server.py` in
    `enforce` mode.)
 6. **Single-Instance OS-Locked Exit-to-Wake (`exit_wake.py`):** Uses OS file locking

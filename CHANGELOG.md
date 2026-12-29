@@ -5,6 +5,37 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
 
 ## Unreleased
 
+### Upgrading from 1.0.0
+
+- The message store does not change, so there is no `init` step.
+- A seat enrolled before the upgrade works as before but cannot claim tasks. Remove the seat and enroll it again.
+- **Going back to 1.0.0:** version 1.0.0 refuses the whole key file if any key in it, also a revoked one, lists the
+  new tools. [Remove the three names from the key file](docs/managed-setup.md#going-back-to-100) first. Version 1.0.0
+  opens the store, but it does not enforce claims and lists them as file reservations.
+
+### Added
+
+- Task claims: `claim_message`, `renew_claim` and `release_claim`. Exactly one session gets a task, until a set time.
+  It proves that with a token that only it knows. If it stops working, another session can take over after that time
+  ([#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102)).
+- `complete_message` accepts `claim_token` and `claim_epoch`, and `evidence`, a few short texts such as a commit and a
+  test result, which are stored as the last line of the result
+  ([#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102)).
+- The commands `claim`, `renew-claim` and `release-claim`, and `--claim-epoch` and `--evidence` for `complete`. The
+  token is read from `AGENT_BUS_CLAIM_TOKEN`
+  ([#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102)).
+
+### Changed
+
+- While a message is claimed, `complete_message` without the token is refused with `claim_required`. Messages that
+  nobody has claimed are completed as before.
+- The check for credentials also refuses claim tokens in messages and results.
+
+### Fixed
+
+- In a managed bus, a result that looks like a credential is now refused with that reason, and the refusal is in the
+  audit log. Before, the call ended with an internal error.
+
 ## [1.0.0](https://github.com/ParaProServices/agent-bus-mcp/releases/tag/v1.0.0) — 2026-12-29
 
 The versions 0.3.1 and 0.4.0 appear in the history but were never published. This section covers everything
