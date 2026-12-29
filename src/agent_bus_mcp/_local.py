@@ -102,7 +102,10 @@ def status(root, opts):
             except ManagedError as exc:
                 if exc.code != "starting":
                     raise
-                result.update(running=False, background=True, state="starting")
+                result.update(
+                    running=False, background=_background._launched_live(root, profile) is not None,
+                    state="starting",
+                )
         action, args = _next(root, result)
         rc = 0
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:

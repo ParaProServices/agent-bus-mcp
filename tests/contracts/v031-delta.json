@@ -367,7 +367,7 @@
       },
       "after": {
         "present": true,
-        "value": "0781ec6b50205c65d9ef5b63eb29d0d165fbca673ffae4f4516e8ebc1e937024"
+        "value": "b1d9b73a1f90e692683212b75441965bbe3b5391296b1e7534d4ce359d262f31"
       },
       "reason": "Managed implementation or approved hygiene change",
       "requirement": "D1562",
@@ -435,7 +435,7 @@
       },
       "after": {
         "present": true,
-        "value": "1825c9fd5b1c834edc839c6873cebc8fe0b18ee36bf0e541823efe3225100c17"
+        "value": "61a31f9ef33f0eb6018fa6ab6ec398fcdc25e8944dc5af5a0b20b787a43ebb57"
       },
       "reason": "Managed implementation or approved hygiene change",
       "requirement": "D1562",
@@ -658,7 +658,7 @@
       },
       "after": {
         "present": true,
-        "value": "7f94e52fab306fcff55db7b1a34a91d06ee8533b78e633dbd68e8715832a8c58"
+        "value": "1443dadcbdb69d159172b55e48d266d8ec168cba31dba4ac6f1393c8155a03d7"
       },
       "reason": "Managed implementation or approved hygiene change",
       "requirement": "D1562",
@@ -1310,7 +1310,7 @@
       },
       "after": {
         "present": true,
-        "value": "d66fc1bfa39ea353f0354ea57f6725e5550f08165ce97c889e2acd0e0c1eb228"
+        "value": "1e393bbd54f730f3cd51c086183497606b2f98183cad115b362f75ce8bd73cb9"
       },
       "reason": "Candidate implementation",
       "requirement": "R09",

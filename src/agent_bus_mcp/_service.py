@@ -604,7 +604,7 @@ def _stop_locked(root, profile, budget, *, opts=None):
     if opts and opts.get("background"):
         from . import _background
 
-        return _background.stop(root, profile, budget)
+        return _background.stop(root, profile, budget, opts=opts)
     from . import _service_process as process
 
     epoch = profile["bus_epoch"]
@@ -772,7 +772,7 @@ def stop_cli(root, opts, launch, output, *, raw, prepare=None, error_output=None
         from .cli import _emit
 
         error_output = sys.stderr if error_output is None else error_output
-        _emit(body, bool(opts.get("json")), output, error_output)
+        _emit(body, bool(opts.get("json")), output, error_output, opts=opts)
         output.flush()
         error_output.flush()
         task.join(min(0.02, max(0, budget.effective - time.perf_counter())))

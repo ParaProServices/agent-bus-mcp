@@ -229,22 +229,30 @@ def _verify_launcher(launcher, record):
             raise
 
 
+def _expand_dir(raw):
+    try:
+        return Path(raw).expanduser()
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
 def _pipx_launcher_alias(launcher, record, extra_dirs=()):
     """Windows pipx copies executables when it cannot expose a symlink."""
     if ".exe" not in _pathext_suffixes() or not _pipx_owns(launcher):
         return {}
     configured = os.environ.get("PIPX_BIN_DIR")
-    dirs = [
-        Path(configured).expanduser() if configured else (Path.home() / ".local/bin"),
+    raw_dirs = [
+        configured or "~/.local/bin",
         launcher.parent,
-        *(Path(d).expanduser() for d in extra_dirs if d is not None),
+        *(d for d in extra_dirs if d is not None),
     ]
     launcher_norm = _norm_path(launcher)
     expected = record[launcher_norm]
     aliases = {}
     seen = set()
-    for directory in dirs:
-        if not directory.is_absolute():
+    for raw in raw_dirs:
+        directory = _expand_dir(raw)
+        if directory is None or not directory.is_absolute():
             continue
         alias = directory / launcher.name
         norm = _norm_path(alias)

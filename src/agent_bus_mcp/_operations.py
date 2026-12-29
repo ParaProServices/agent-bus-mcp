@@ -224,6 +224,8 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         if launch_id is not None:
             receipt["background_id"] = launch_id
         _private_io.persist(receipt_path, receipt)
+        if launch_id is not None:
+            _background._cleanup_launched(root, launch_id)
         start_lock.close()
         start_lock = None
 

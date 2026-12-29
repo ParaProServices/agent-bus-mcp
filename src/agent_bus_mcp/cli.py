@@ -340,17 +340,27 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         raise _UsageError
 
 
-def _emit(payload: dict[str, Any], as_json: bool, out: Any, err: Any) -> None:
+def _unclean_hint(opts: dict[str, Any] | None) -> str:
+    from . import _local
+
+    try:
+        select = _local.selector(opts or {})
+    except ManagedError:
+        select = ["--profile", "default"]
+    cmd = _local.command(["agent-bus-server", "admin", "verify-audit", *select, "--resume", "--apply"])
+    return f"The previous listener stopped uncleanly. Run {cmd} to verify the audit log and resume."
+
+
+def _emit(
+    payload: dict[str, Any], as_json: bool, out: Any, err: Any, *, opts: dict[str, Any] | None = None,
+) -> None:
     if payload.get("error") == "port_in_use":
         payload["hint"] = (
             "Free the configured loopback port and retry. For a new profile, choose another "
             "available port with --bus 127.0.0.1:8766."
         )
     elif payload.get("error") == "unclean" and "hint" not in payload:
-        payload["hint"] = (
-            "The previous listener stopped uncleanly. Run "
-            "agent-bus-server admin verify-audit --resume --apply to verify the audit log and resume."
-        )
+        payload["hint"] = _unclean_hint(opts)
     if as_json:
         out.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     elif payload.get("ok") is False:
@@ -399,7 +409,7 @@ def _local_command(root, cmd, opts, stdout, stderr):
         if not as_json and rc == 0:
             stdout.write(_quickstart.instructions(payload))
             return 0
-    _emit(payload, as_json, stdout, stderr)
+    _emit(payload, as_json, stdout, stderr, opts=opts)
     return rc
 
 
@@ -500,7 +510,7 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
     else:
         body = stdin.read() if cmd in ("send", "complete") else ""
         rc, payload = _operations.run_client(root, cmd, opts, body, launch=launch)
-    _emit(payload, bool(opts.get("json")), stdout, stderr)
+    _emit(payload, bool(opts.get("json")), stdout, stderr, opts=opts)
     return rc
 
 
@@ -580,32 +590,32 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
         return 2
     except ManagedError as exc:
         if cmd == "service":
-            return _service_error(args, exc.code, int(exc.exit_code), want_json, out_s, err_s)
+            return _service_error(args, exc.code, int(exc.exit_code), want_json, out_s, err_s, opts=opts)
         body: dict[str, Any] = {"v": 1, "ok": False, "error": exc.code}
         if cmd == "watch":
             body["seat"] = opts.get("seat")
         if getattr(exc, "outcome", None) == "unknown":
             body["outcome"] = "unknown"
-            _emit(body, want_json, out_s, err_s)
+            _emit(body, want_json, out_s, err_s, opts=opts)
             return 1
         committed = "enrollment_committed" in getattr(exc, "__notes__", ())
         body["changed"] = committed
         if committed:
             body["committed"] = True
-        _emit(body, want_json, out_s, err_s)
+        _emit(body, want_json, out_s, err_s, opts=opts)
         return int(exc.exit_code)
     except Exception:
         if cmd == "service":
-            return _service_error(args, "operation_failed", 1, want_json, out_s, err_s)
+            return _service_error(args, "operation_failed", 1, want_json, out_s, err_s, opts=opts)
         _emit({"v": 1, "ok": False, "error": "operation_failed", "changed": False}, want_json, out_s, err_s)
         return 1
 
 
-def _service_error(args, error, code, want_json, stdout, stderr):
+def _service_error(args, error, code, want_json, stdout, stderr, *, opts=None):
     from ._service import envelope
 
     if stdout is not None and stderr is not None:
-        _emit(envelope(args[1] if len(args) > 1 else "unknown", error=error), want_json, stdout, stderr)
+        _emit(envelope(args[1] if len(args) > 1 else "unknown", error=error), want_json, stdout, stderr, opts=opts)
     return code
 
 

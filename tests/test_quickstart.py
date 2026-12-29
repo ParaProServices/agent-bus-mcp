@@ -249,6 +249,10 @@ def test_pipx_alias_expands_tilde_and_checks_invoked_dir(tmp_path, monkeypatch):
     aliases = _identity._pipx_launcher_alias(launcher, record, extra_dirs=(install_only_bin,))
     assert _identity._norm_path(tilde_copy) in aliases
     assert _identity._norm_path(invoked_copy) in aliases
+    # Unexpandable tilde user in PIPX_BIN_DIR is skipped instead of raising RuntimeError.
+    monkeypatch.setenv("PIPX_BIN_DIR", "~nosuchuser/bin")
+    aliases_bad_tilde = _identity._pipx_launcher_alias(launcher, record, extra_dirs=(install_only_bin,))
+    assert _identity._norm_path(invoked_copy) in aliases_bad_tilde
     # Tampered copy in install-only dir must still be rejected.
     invoked_copy.write_bytes(b"tampered")
     aliases_after = _identity._pipx_launcher_alias(launcher, record, extra_dirs=(install_only_bin,))
@@ -314,12 +318,13 @@ def test_real_background_start_timeout_never_leaves_unclean(spec, monkeypatch):
             s_rc, s_payload = _local.status(root, {"state_root": str(root)})
             assert s_rc == 0 and s_payload["ok"] is True
             assert s_payload.get("error") != "unclean"
-            assert s_payload["state"] in ("stopped", "starting", "running")
+            assert s_payload["state"] in ("starting", "running")
             seen_states.add(s_payload["state"])
             if s_payload["state"] == "running":
                 break
             time.sleep(0.05)
         assert "running" in seen_states
+        assert not (root / "health/serve.starting.json").exists()
         # A second start while running returns changed=False cleanly.
         again_rc, again = _background.run(root, "start", time.perf_counter() + 10, opts={"state_root": str(root)})
         assert again_rc == 0 and again["state"] == "running" and again["changed"] is False
@@ -327,6 +332,71 @@ def test_real_background_start_timeout_never_leaves_unclean(spec, monkeypatch):
         profile = _background.profile_at(root)
         budget = _service.StopBudget(time.perf_counter() + 15, 15)
         stop_rc, stop_payload = _background.stop(root, profile, budget)
+        for child in children:
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        assert stop_rc == 0 and stop_payload.get("clean_stop") is True
+
+
+def test_slow_launch_before_lock_blocks_false_stop_and_duplicate_start(spec, monkeypatch):
+    """During the pre-lock window after launch, status is starting, stop refuses, and start joins."""
+    root = spec.root
+    bus = f"127.0.0.1:{_free_port()}"
+    _enrollment.setup(_bootstrap.Spec(root, bus), seat="grok", apply=True, offline=True)
+    source = Path(_service.__file__).parent.parent
+    code = (
+        "import sys, time; sys.path[:0] = [sys.argv.pop(1), sys.argv.pop(1)]; "
+        "time.sleep(0.6); "
+        "from agent_bus_mcp.cli import main; sys.exit(main(identity=lambda: {}))"
+    )
+    children = []
+    now = [0.0]
+
+    def spawn_slow(state_root, launch_id):
+        child = subprocess.Popen(
+            [
+                sys.executable, "-I", "-c", code, str(source), site.getusersitepackages(),
+                "service", "_background", "--state-root", str(state_root), "--launch-id", launch_id,
+            ],
+            cwd=state_root, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        children.append(child)
+        now[0] = 2.0
+        return child
+
+    monkeypatch.setattr(_background._service_manager, "launch_background", spawn_slow)
+    real_perf = time.perf_counter
+    monkeypatch.setattr(_background.time, "perf_counter", lambda: now[0])
+    rc, payload = _background.run(root, "start", 1.0, opts={"state_root": str(root)})
+    assert rc == 1 and payload["error"] == "start_timeout" and payload["state"] == "starting"
+    assert payload["changed"] is True and len(children) == 1
+    monkeypatch.setattr(_background.time, "perf_counter", real_perf)
+
+    try:
+        # Immediately after timeout (while child is still sleeping before acquiring .serve_starting.lock):
+        st_rc, st = _local.status(root, {"state_root": str(root)})
+        assert st_rc == 0 and st["state"] == "starting" and st["background"] is True
+        assert st["next_action"] == "status"
+        stop_during_rc, stop_during = _background.stop(
+            root, _background.profile_at(root), _service.StopBudget(time.perf_counter() + 5, 5),
+            opts={"state_root": str(root)},
+        )
+        assert stop_during_rc == 1 and stop_during["error"] == "starting"
+        assert stop_during["state"] == "starting" and stop_during["next_action"] == "status"
+        # A second start must wait for the first child instead of launching a duplicate.
+        join_rc, joined = _background.run(root, "start", time.perf_counter() + 20, opts={"state_root": str(root)})
+        assert join_rc == 0 and joined["state"] == "running" and joined["changed"] is False
+        assert len(children) == 1
+        assert not (root / "health/serve.starting.json").exists()
+    finally:
+        profile = _background.profile_at(root)
+        budget = _service.StopBudget(time.perf_counter() + 15, 15)
+        stop_rc, stop_payload = _background.stop(root, profile, budget, opts={"state_root": str(root)})
         for child in children:
             try:
                 child.wait(timeout=5)
@@ -351,13 +421,14 @@ def test_quickstart_timeout_reports_starting_and_next_status(spec, monkeypatch):
     assert payload["next_action"] == "status" and "status" in payload["next_command"]
 
 
-def test_startup_window_reports_starting_and_crash_reports_unclean_with_hint(spec):
+def test_startup_window_reports_starting_and_crash_reports_unclean_with_hint(spec, monkeypatch):
     root = spec.root
     _enrollment.setup(spec, seat="grok", apply=True, offline=True)
     io.remove(root / "health/clean_shutdown.json")
     with io.lease(root / ".serve_starting.lock"):
         st = run(root, "status")
-        assert st["state"] == "starting" and st["running"] is False and st["next_action"] == "status"
+        assert st["state"] == "starting" and st["running"] is False and st["background"] is False
+        assert st["next_action"] == "status"
         svc = run(root, "service", "status", "--background")
         assert svc["state"] == "starting" and svc["next_action"] == "status"
         qs = run(root, "quickstart", "--seats", "grok", "--dry-run")
@@ -365,9 +436,21 @@ def test_startup_window_reports_starting_and_crash_reports_unclean_with_hint(spe
     # Once the starting process is gone with neither clean_shutdown.json nor serve.json, report unclean.
     crashed = run(root, "status", expected=1)
     assert crashed["error"] == "unclean" and crashed["state"] == "unverified"
-    assert "verify-audit" in crashed["hint"]
+    assert "verify-audit" in crashed["hint"] and "--state-root" in crashed["hint"]
     start_err = run(root, "service", "start", "--background", expected=1)
     assert start_err["error"] == "unclean" and "verify-audit" in start_err["hint"]
+    assert "--state-root" in start_err["hint"]
+    # Named profile selector (--profile work) must appear in the unclean repair hint.
+    monkeypatch.setenv("LOCALAPPDATA", str(root.parent))
+    monkeypatch.setenv("XDG_STATE_HOME", str(root.parent))
+    work_root = root.parent / "agent-bus-server/profiles/work"
+    _enrollment.setup(_bootstrap.Spec(work_root, f"127.0.0.1:{_free_port()}"), seat="grok", apply=True, offline=True)
+    io.remove(work_root / "health/clean_shutdown.json")
+    code, raw, err = _run_cli(["status", "--profile", "work", "--json"])
+    assert code == 1 and not err
+    work_err = json.loads(raw)
+    assert work_err["error"] == "unclean"
+    assert "admin verify-audit --profile work --resume --apply" in work_err["hint"]
 
 
 def test_native_service_stop_hints_background_when_background_bus_is_live(spec, monkeypatch):

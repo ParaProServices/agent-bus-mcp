@@ -5,8 +5,9 @@ import errno
 import os
 import secrets
 import time
+from contextlib import suppress
 
-from . import _listener, _paths, _restore, _service_manager
+from . import _listener, _paths, _restore, _service_manager, _tether
 from . import _private_io as io
 from . import _service as service
 from ._errors import Exit, ManagedError, check, match
@@ -19,9 +20,36 @@ def profile_at(root):
     return _paths.validate(profile, root, profile["bus_epoch"])
 
 
-def starting(root):
-    """True only while a live listener process holds its startup lease."""
-    return io.busy(root / ".serve_starting.lock")
+def _launched_live(root, profile):
+    """Return the live launched record if a detached child has not yet published serve.json."""
+    doc = service._read(root / "health/serve.starting.json")
+    if not doc:
+        return None
+    if (doc.get("bus_epoch") == profile["bus_epoch"]
+            and isinstance(doc.get("background_id"), str)
+            and service._HEX32.fullmatch(doc["background_id"])
+            and service._process(doc) == "live"):
+        return doc
+    return None
+
+
+def _cleanup_launched(root, launch_id=None):
+    path = root / "health/serve.starting.json"
+    if not path.exists():
+        return
+    if launch_id is not None:
+        doc = service._read(path)
+        if not doc or doc.get("background_id") != launch_id:
+            return
+    with suppress(OSError, ManagedError):
+        io.remove(path)
+
+
+def starting(root, profile=None):
+    """True while a live listener holds its startup lease or a launched background child is still starting."""
+    if io.busy(root / ".serve_starting.lock"):
+        return True
+    return profile is not None and _launched_live(root, profile) is not None
 
 
 def _verify_live(root, profile, receipt, deadline):
@@ -41,14 +69,14 @@ def observe(root, profile, deadline=None):
     receipt = service._read(root / "health/serve.json")
     if receipt and service._process(receipt) != "dead":
         return _verify_live(root, profile, receipt, deadline)
-    if (root / "health/clean_shutdown.json").exists():
-        return None
-    if starting(root):
+    if starting(root, profile):
         raise ManagedError("starting", Exit.OPERATION)
-    # Re-read once in case the listener finished publishing serve.json and released the startup lease.
+    # Re-read once in case the listener finished publishing serve.json and released its startup marker.
     receipt = service._read(root / "health/serve.json")
     if receipt and service._process(receipt) != "dead":
         return _verify_live(root, profile, receipt, deadline)
+    if (root / "health/clean_shutdown.json").exists():
+        return None
     raise ManagedError("unclean", Exit.OPERATION)
 
 
@@ -80,10 +108,12 @@ def bind(bus):
 def _await_start(root, profile, child, launch_id, deadline):
     while time.perf_counter() < deadline:
         if child.poll() is not None:
+            _cleanup_launched(root, launch_id)
             raise ManagedError("start_failed", Exit.OPERATION)
         receipt = service._read(root / "health/serve.json")
         if receipt and receipt.get("background_id") == launch_id and service.listener_ready(root, profile, receipt):
             if service._signed_probe(root, profile, receipt, deadline) == "running":
+                _cleanup_launched(root, launch_id)
                 return receipt
         time.sleep(0.05)
     exc = ManagedError("start_timeout", Exit.OPERATION)
@@ -127,16 +157,31 @@ def start(root, deadline):
         preflight(root, profile["bus"])
         if time.perf_counter() >= deadline:
             raise ManagedError("start_timeout", Exit.OPERATION)
+        _cleanup_launched(root)
         launch_id = secrets.token_hex(16)
         child = _service_manager.launch_background(root, launch_id)
+        pid = getattr(child, "pid", None)
+        birth = _tether.process_birth(pid) if isinstance(pid, int) else None
+        if birth is not None:
+            io.persist(
+                root / "health/serve.starting.json",
+                dict(v=1, pid=int(pid), birth=str(birth), bus_epoch=profile["bus_epoch"], background_id=launch_id),
+            )
         return True, _await_start(root, profile, child, launch_id, deadline)
 
 
-def stop(root, profile, budget):
+def stop(root, profile, budget, opts=None):
     """Request a graceful stop only for this exact proven background instance."""
     epoch = profile["bus_epoch"]
     _paths.validate(profile, root, epoch)
-    receipt = observe(root, profile, budget.cutoff)
+    try:
+        receipt = observe(root, profile, budget.cutoff)
+    except ManagedError as exc:
+        if exc.code == "starting":
+            return int(exc.exit_code), service.envelope(
+                "stop", "starting", epoch=epoch, error="starting", changed=False, **_status_next(opts),
+            )
+        raise
     if receipt is None:
         return 0, service.envelope("stop", "stopped", epoch=epoch, committed=True)
     require_background(receipt)
@@ -153,6 +198,7 @@ def stop(root, profile, budget):
                     and not (root / "health/serve.json").exists()):
                 match(service._read(request) == receipt)
                 budget.mutate(io.remove, request)
+                _cleanup_launched(root, receipt.get("background_id"))
                 return 0, service.envelope(
                     "stop", "stopped", epoch=epoch, changed=True, committed=True,
                     clean_stop=True, serve_instance_id=instance,
