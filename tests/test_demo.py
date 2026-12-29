@@ -80,6 +80,32 @@ def test_a_line_with_a_credential_or_path_is_not_shown(
     assert (capsys.readouterr().out, screen.events) == ("", [])
 
 
+def test_the_demo_goes_on_only_after_a_quiet_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = [
+        b'{"error":"cursor_missing","ok":false}',
+        b'{"error":"epoch_barrier_busy","ok":false}',
+        b'{"error":"watcher_status_unknown","ok":false}',
+        b"",
+        b'{"error":"wait_timeout","ok":false}',
+        b"not read",
+    ]
+
+    class Watcher:
+        def poll(self) -> None: ...
+
+    class Probe:
+        def communicate(self, timeout: float) -> tuple[bytes, bytes]:
+            return replies.pop(0), b""
+
+    class Bus:
+        def start_command(self, *_args: str) -> Probe:
+            return Probe()
+
+    monkeypatch.setattr(demo.time, "sleep", lambda _seconds: None)
+    demo.wait_for_watcher(Bus(), Watcher())
+    assert replies == [b"not read"]
+
+
 def test_the_committed_recording_is_clean_fits_and_names_its_seats_scripted() -> None:
     header, events = render_demo.read_cast(CAST)
     text = "".join(part for _, part in events)

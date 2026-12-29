@@ -286,9 +286,21 @@ def own_birth() -> int:
     return birth
 
 
+def probe_error(raw: bytes) -> str:
+    """The error code in the JSON reply of a waiter, or "no JSON reply"."""
+    try:
+        return str(json.loads(raw)["error"])
+    except (ValueError, KeyError, TypeError):
+        return "no JSON reply"
+
+
 def wait_for_watcher(bus: Bus, watcher: subprocess.Popen[bytes]) -> None:
-    """Return when the watcher has stored its first position, which the waiter needs."""
+    """Return when a short test wait finds a living watcher with a stored position, but no mail.
+
+    Only then does the wait end with ``wait_timeout``. Every other error can occur while the watcher starts.
+    """
     deadline = time.monotonic() + 30
+    error = "no answer"
     while time.monotonic() < deadline:
         if watcher.poll() is not None:
             bus.finish(watcher, "watch")
@@ -297,10 +309,11 @@ def wait_for_watcher(bus: Bus, watcher: subprocess.Popen[bytes]) -> None:
             "beta", "exit-wake", "--seat", "beta", "--managed", "--timeout", "1"
         )
         out, err = probe.communicate(timeout=60)
-        if b"cursor_missing" not in out + err and b"watcher_dead" not in out + err:
+        error = probe_error(out or err)
+        if error == "wait_timeout":
             return
         time.sleep(0.2)
-    raise DemoError("the watcher did not start")
+    raise DemoError(f"the watcher was not ready in 30 seconds: {error}")
 
 
 def message_id(reply: dict[str, object]) -> int:
