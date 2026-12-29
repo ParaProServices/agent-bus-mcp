@@ -22,6 +22,12 @@ from ._errors import Exit, ManagedError, check, require_present
 from ._managed_http import _AbortController
 from ._wire import PerfDeadline
 
+# First start only, in seconds from launch. A busy machine can need seconds to start Python
+# and the worker. A takeover replaces a dead writer and keeps its own shorter limits.
+FIRST_START_PREFLIGHT_S = 3.0
+FIRST_START_ACK_S = 4.5
+FIRST_START_S = 5.0
+
 
 def check_seat(seat, *, anchor):
     coord.validate_wake_seat(seat)
@@ -550,11 +556,11 @@ class _Supervisor:
             time.sleep(0.10)
 
     def supervise(self, launch):
-        self.deadline = launch + 2
+        self.deadline = launch + FIRST_START_S
         result, self.gen = self.wd.arm_phase(self.deadline)
         _result(result)
         try:
-            cutoff = min(self.deadline - 0.25, launch + 0.50)
+            cutoff = launch + FIRST_START_PREFLIGHT_S
             thread, results = _start_helper(lambda: self._preflight(cutoff))
             _join(thread, cutoff)
             if not results or results[0][2] >= cutoff:
@@ -585,7 +591,7 @@ class _Supervisor:
                 if self.graceful.is_set():
                     return self._finish(0)
                 frame = self._spawn(
-                    launch + 1.50 if takeover is None else takeover + 1.35,
+                    launch + FIRST_START_ACK_S if takeover is None else takeover + 1.35,
                     takeover=takeover is not None,
                 )
                 if frame["armed"]:
