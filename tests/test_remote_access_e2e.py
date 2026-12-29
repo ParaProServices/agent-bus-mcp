@@ -256,8 +256,19 @@ def _wait_for_server(
                 if probe.status_code == 406:
                     return True
             except httpx.HTTPError:
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
     raise AssertionError("agent-bus-mcp did not become ready within 15s")
+
+
+def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def _start_server_with_retry(
@@ -292,11 +303,13 @@ def _start_server_with_retry(
                 stderr=subprocess.STDOUT,
                 env=_scrubbed_host_subprocess_env(creds["host_home"]),
             )
-            if _wait_for_server(proc, base_url, server_log_path):
-                return proc, port, base_url
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=5)
+            try:
+                if _wait_for_server(proc, base_url, server_log_path):
+                    return proc, port, base_url
+            except BaseException:
+                _stop_proc(proc)
+                raise
+        _stop_proc(proc)
         if attempt == max_attempts - 1:
             raise AssertionError("failed to bind an ephemeral loopback port after retries")
     raise AssertionError("unreachable")
