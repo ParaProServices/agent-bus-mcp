@@ -30,7 +30,7 @@ from agent_bus_mcp.auth_server import AuthenticatedBusInstance
 CLAIM_TOOLS = frozenset({"claim_message", "renew_claim", "release_claim"})
 HOLDER_FIELDS = ("claim_token", "claim_epoch")
 MAX_LEASE = 4 * 3600
-V1_0_0 = "d57ba2f582154d3e3e506760e4e1c1370ef5a32f"
+V1_0_0 = "989dec69876e1757cd8b0defc7a25d2b2e6d0aa4"
 
 
 class Clock:
@@ -508,7 +508,8 @@ def test_evidence_is_the_last_line_of_the_result(bus):
         (["x"], "", "invalid_evidence"),
         ({"commit": "x"}, "r" * 16_384, "result_too_long"),
         ({"tests": "ghp_" + "A" * 36}, "", "credential-shaped value refused (github_token)"),
-    ],    ids=range(10),
+    ],
+    ids=range(10),
 )
 def test_refused_evidence_stores_nothing_and_keeps_the_claim(bus, evidence, result, error):
     mid = bus.send()

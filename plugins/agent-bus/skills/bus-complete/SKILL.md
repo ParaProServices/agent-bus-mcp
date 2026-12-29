@@ -41,8 +41,9 @@ Refuse to acknowledge or complete a message addressed to a different
 recipient. The one exception is a broadcast or channel task that this session
 has claimed: it can be completed, not acknowledged. On `claim_required`,
 another session holds the task. On `claim_not_held`, the claim of this session
-has ended. In both cases report it and do not retry without the claim. Stop if the recorded recipient cannot be verified. On an
-`already_done` replay, stop all writes. The bus preserves the first result.
+has ended. In both cases report it and do not retry without the claim. Stop if
+the recorded recipient cannot be verified. On an `already_done` replay, stop
+all writes. The bus preserves the first result.
 Separately fetch the stored first result with `get_message` or
 `agent-bus-server read --id 42` only if authorized. Report the stored result as
 unavailable if the lookup fails or the result is absent. Never report the

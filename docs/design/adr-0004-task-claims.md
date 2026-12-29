@@ -3,8 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-29
 - **Tracking issue:** [#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102), part 1
-- **Verified baseline:** `ParaProServices/agent-bus-mcp` `main` (`989dec6`). Its `src` folder is the same as in the
-  tag `v1.0.0` (`d57ba2f`).
+- **Verified baseline:** `ParaProServices/agent-bus-mcp` tag `v1.0.0` (`989dec6`).
 
 ---
 
