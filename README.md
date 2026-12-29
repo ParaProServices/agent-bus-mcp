@@ -29,8 +29,9 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 > | Claude Code plugin | 0.1.0 |
 >
 > **Managed single-account boundary:** Managed v0.3 profiles are isolated to one OS user
-> account per state root (`~/.local/share/agent-bus/profiles/<profile>` on POSIX,
-> `%LOCALAPPDATA%\agent-bus\profiles\<profile>` on Windows) and enforce launcher and wheel
+> account per state root (`$XDG_STATE_HOME/agent-bus-server/profiles/<profile>` or
+> `~/.local/state/agent-bus-server/profiles/<profile>` on POSIX,
+> `%LOCALAPPDATA%\agent-bus-server\profiles\<profile>` on Windows) and enforce launcher and wheel
 > `RECORD` identity checks before parsing actionable flags or loading secrets.
 
 ## Why `agent-bus-mcp`?
@@ -79,6 +80,57 @@ flowchart LR
 ## Quickstart (Managed Local Install)
 
 Requires **Python 3.11+**.
+
+Choose **one** persistent install with [pipx](https://pipx.pypa.io/stable/) or
+[uv](https://docs.astral.sh/uv/guides/tools/). Put its application directory on your PATH.
+
+```sh
+pipx install agent-bus-server
+# or
+uv tool install agent-bus-server
+```
+
+Check `agent-bus-server quickstart --help` before setup. While the package index still
+serves an older release, install this checkout with `pipx install .` or `uv tool install .`,
+or pass a reviewed wheel path in place of the package name.
+
+Run one setup command on the machine where the agents will run.
+
+```sh
+agent-bus-server quickstart --seats grok,reviewer --apply
+```
+
+This creates the `default` profile, enrolls two seats and starts a background listener
+on `127.0.0.1:8765` with authentication enforced. Omit `--apply` or use `--dry-run`
+to preview. If the port is busy, choose a free loopback port with
+`--bus 127.0.0.1:8766` before creating the profile. An existing profile keeps its
+address, messages and credentials. Rerunning the command verifies the listener and
+adds only missing seats. Set `AGENT_BUS_SEAT` separately in each client session.
+
+```sh
+AGENT_BUS_SEAT=grok agent-bus-server proxy --check
+AGENT_BUS_SEAT=reviewer agent-bus-server agents --json
+agent-bus-server service status --background --json
+agent-bus-server service stop --background --json
+agent-bus-server service start --background --json
+```
+
+Background mode works with or without systemd. It runs once without installing a login
+service. Stop it with `service stop --background` so it can write the shutdown certificate
+(SIGTERM on POSIX, graceful shutdown on Windows). Check `clean_stop` on a changed stop.
+Use the original service commands without `--background` for installed native services.
+
+For **ephemeral use**, prefix each invocation with `uvx --from agent-bus-server`.
+The profile persists independently of the tool environment. Keep the uv cache intact
+until the listener stops.
+
+```sh
+uvx --from agent-bus-server agent-bus-server quickstart --seats grok,reviewer --apply
+AGENT_BUS_SEAT=grok uvx --from agent-bus-server agent-bus-server agents --json
+uvx --from agent-bus-server agent-bus-server service stop --background --json
+```
+
+### Manual setup and foreground operation
 
 > **Install `agent-bus-server==0.3.1`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
 > installs an unrelated third-party package.

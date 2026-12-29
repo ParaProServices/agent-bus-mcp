@@ -36,6 +36,7 @@ _BOOT = {
     "--dark-reader-notify": "str", "--read-byte-budget": "budget",
 }
 _SPECS: dict[str, dict[str, str]] = {
+    "quickstart": {**_P, **_M, **_J, "--seats": "csv", "--bus": "str"},
     "init": {**_P, **_M, **_J, **_BOOT},
     "setup": {
         **_P, **_M, **_J, **_H, **_BOOT, "--seat": "str", "--role": "role", "--offline": "flag",
@@ -44,9 +45,10 @@ _SPECS: dict[str, dict[str, str]] = {
     "serve": {**_P, "--audit-checkpoint-dir": "abs", "--supervisor-pid": "gen", "--supervisor-birth": "birth"},
     "service:install": {**_P, **_M, **_J, "--user": "flag", "--with-health-check": "flag"},
     "service:uninstall": {**_P, **_M, **_J, "--user": "flag"},
-    "service:status": {**_P, **_J, "--user": "flag"},
-    "service:start": {**_P, **_J, "--user": "flag", "--timeout": "service_seconds"},
-    "service:stop": {**_P, **_J, "--user": "flag", "--timeout": "service_seconds"},
+    "service:status": {**_P, **_J, "--user": "flag", "--background": "flag"},
+    "service:start": {**_P, **_J, "--user": "flag", "--background": "flag", "--timeout": "service_seconds"},
+    "service:stop": {**_P, **_J, "--user": "flag", "--background": "flag", "--timeout": "service_seconds"},
+    "service:_background": {"--state-root": "abs", "--launch-id": "nonce"},
     "service:_supervise": {"--state-root": "abs"},
     "service:_health-tick": {"--state-root": "abs"},
     "proxy": {**_P, "--seat": "str", "--check": "flag"},
@@ -92,7 +94,8 @@ _SPECS: dict[str, dict[str, str]] = {
 }
 _HELP = (
     "usage: agent-bus-server [--version] [--help] <command> [options]\n"
-    "commands: init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
+    "commands: quickstart, init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
+    "Start a local bus with agent-bus-server quickstart --seats grok,reviewer --apply\n"
 )
 _ADMIN_HELP = (
     "usage: agent-bus-server admin <subcommand> [options]\n"
@@ -123,13 +126,19 @@ def _command_help(cmd: str, sub: str | None = None) -> str:
     if cmd == "admin" and sub is None:
         return _ADMIN_HELP
     if cmd == "service" and sub is None:
-        return "usage: agent-bus-server service {install,uninstall,start,stop,status} [options]\n"
+        return ("usage: agent-bus-server service {install,uninstall,start,stop,status} [options]\n"
+                "Use start, status or stop with --background for a bus without a service manager.\n")
     key = f"{cmd}:{sub}" if cmd in _NESTED_CMDS and sub else cmd
     spec = _SPECS.get(key)
     if spec is None:
         return _HELP
     label = f"{cmd} {sub}" if cmd in _NESTED_CMDS and sub else cmd
-    return f"usage: agent-bus-server {label} [options]\noptions: {' '.join(sorted(spec))}\n"
+    help_text = f"usage: agent-bus-server {label} [options]\noptions: {' '.join(sorted(spec))}\n"
+    if "--bus" in spec:
+        help_text += "New profiles default to --bus 127.0.0.1:8765. Existing profiles keep their address.\n"
+    if cmd == "quickstart":
+        help_text += "Pass --seats grok,reviewer to plan. Add --apply to enroll and start in the background.\n"
+    return help_text
 
 
 def _parse_int(raw: str, lo: int, hi: int) -> int:
@@ -254,7 +263,10 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
     if key in ("hook", "spool", "web"):
         _validate_v040(key, opts)
         return
-    if key == "setup":
+    if key == "quickstart":
+        if not opts.get("seats"):
+            raise _UsageError
+    elif key == "setup":
         _validate_setup(opts)
     elif key == "watch":
         explicit = "owner_pid" in opts or "owner_start" in opts
@@ -283,6 +295,8 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
             raise _UsageError
     elif (
         (key == "serve" and ("supervisor_pid" in opts) != ("supervisor_birth" in opts))
+        or (opts.get("background") and opts.get("user"))
+        or (key == "service:_background" and not opts.get("launch_id"))
         or (key in {"service:install", "service:uninstall"} and not opts.get("user"))
         or (key.startswith("service:_") and not opts.get("state_root"))
         or (key == "admin:backup" and not opts.get("out"))
@@ -299,10 +313,17 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
 
 
 def _emit(payload: dict[str, Any], as_json: bool, out: Any, err: Any) -> None:
+    if payload.get("error") == "port_in_use":
+        payload["hint"] = (
+            "Free the configured loopback port and retry. For a new profile, choose another "
+            "available port with --bus 127.0.0.1:8766."
+        )
     if as_json:
         out.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     elif payload.get("ok") is False:
         err.write(f"{payload.get('error', 'error')}\n")
+        if payload.get("hint"):
+            err.write(f"{payload['hint']}\n")
     else:
         out.write(f"{json.dumps(payload, sort_keys=True)}\n")
 
@@ -328,7 +349,7 @@ def _legacy_passthrough(cmd: str, rest: list[str]) -> int:
 
 
 def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, Any], stdin: Any, stdout: Any, stderr: Any, *, launch: float | None = None) -> int:
-    if cmd == "serve" or cmd == "service" and sub in {"_supervise", "_health-tick"}:
+    if cmd == "serve" or cmd == "service" and sub in {"_supervise", "_health-tick", "_background"}:
         _scrub_serve_env()
     from . import _paths
 
@@ -409,7 +430,14 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
         return web_view.run_console(root, opts, stdout=stdout, stderr=stderr)
     from . import _operations
 
-    if cmd == "init":
+    if cmd == "quickstart":
+        from . import _quickstart
+
+        rc, payload = _quickstart.run(root, opts)
+        if not opts.get("json") and rc == 0:
+            stdout.write(_quickstart.instructions(payload))
+            return rc
+    elif cmd == "init":
         rc, payload = _operations.run_init(root, opts)
     elif cmd == "setup":
         rc, payload = _operations.run_setup(root, opts, meta)
@@ -439,6 +467,7 @@ def _handle_help(args: list[str], out_s: Any) -> bool:
 
 def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
     launch = time.perf_counter()
+    identity_check = identity or partial(_identity.guard, allow_uv_launcher=True)
     args = list(sys.argv[1:] if argv is None else argv)
     in_s, out_s, err_s = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     if args in (["--help"], ["-h"]):
@@ -452,7 +481,7 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             out_s.write(_HELP)
             return 2
         try:
-            return _dispatch("proxy", None, {}, (identity or _identity.guard)(), stdin, stdout, err_s)
+            return _dispatch("proxy", None, {}, identity_check(), stdin, stdout, err_s)
         except ManagedError as exc:
             err_s.write(f"{exc.code}\n")
             return int(exc.exit_code)
@@ -463,7 +492,7 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             _emit({"v": 1, "ok": False, "error": "usage_error", "changed": False}, "--json" in args[:sep_idx], out_s, err_s)
             return 2
         try:
-            (identity or _identity.guard)()
+            identity_check()
         except ManagedError as exc:
             err_s.write(f"{exc.code}\n")
             return int(exc.exit_code)
@@ -475,13 +504,12 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             return 0
         sub, key, tail = (args[1], f"{cmd}:{args[1]}", args[2:]) if cmd in _NESTED_CMDS and len(args) >= 2 else (None, cmd, args[1:])
         if cmd != "service":
-            meta = (identity or _identity.guard)()
+            meta = identity_check()
         if ":" in cmd or key not in _SPECS:
             raise _UsageError
         opts = _parse_opts(_SPECS[key], tail)
         _validate_cmd(key, opts)
         if cmd == "service":
-            identity_check = identity or partial(_identity.guard, allow_uv_launcher=True)
             meta = identity_check if sub == "stop" else identity_check()
         return _dispatch(cmd, sub, opts, meta, stdin if cmd == "proxy" else in_s, stdout if cmd == "proxy" else out_s, err_s, launch=launch)
     except _UsageError:

@@ -155,8 +155,8 @@ def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str
     raise ManagedError("unknown_admin_command", 2)
 
 
-def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None) -> int:
-    from . import _tether
+def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None, launch_id=None) -> int:
+    from . import _background, _tether
 
     scrub_serve_env()
     _configure_serve_logging()
@@ -168,7 +168,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             _paths.validate(profile, root, _schema.epoch_of(conn))
         if not profile.get("seats"):
             raise ManagedError("no_live_keys", 2)
-    sock = _listener.bind_listener(profile["bus"], backlog=32)
+    sock = _background.bind(profile["bus"])
     bound = _listener.bound_authority(sock)
     host, port = _listener.parse_authority(bound)
     admission = _h11_admission.Admission(_h11_admission.AdmissionPolicy(expected_host=bound.encode("ascii")))
@@ -217,6 +217,8 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             instance_id=policy.proof_drops.instance_id, supervisor_pid=supervisor_pid,
             supervisor_birth=supervisor_birth,
         )
+        if launch_id is not None:
+            receipt["background_id"] = launch_id
         _private_io.persist(receipt_path, receipt)
 
         def shutdown():
@@ -225,7 +227,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 
         return _listener.serve_managed(
             app, admission, sock, timeout_keep_alive=30, backlog=32, on_lifespan_shutdown=shutdown,
-            stop_binding=(root, receipt) if os.name == "nt" and supervisor_pid is not None else None,
+            stop_binding=(root, receipt) if launch_id or (os.name == "nt" and supervisor_pid is not None) else None,
         )
     finally:
         if not receipt_cleared:

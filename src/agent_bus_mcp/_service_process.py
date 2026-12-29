@@ -249,7 +249,11 @@ if os.name == "nt":
 
 @contextmanager
 def child_stop_monitor(root, receipt, server):
-    """Observe only a stop request bound to this Windows service child."""
+    """Observe only a stop request bound to this particular listener."""
+    if "background_id" in receipt:
+        with _background_monitor(root, receipt, server):
+            yield
+        return
     if os.name != "nt" or receipt["supervisor_pid"] is None:
         yield
         return
@@ -278,6 +282,34 @@ def child_stop_monitor(root, receipt, server):
         finally:
             finished.set()
             worker.join(0.2)
+
+
+@contextmanager
+def _background_monitor(root, receipt, server):
+    path = root / "health/serve.stop.request"
+    finished = threading.Event()
+
+    def monitor():
+        while not finished.wait(0.1):
+            if not server.started or not path.exists() or service._best_read(path) != receipt:
+                continue
+            with suppress(OSError, ManagedError):
+                service._unlink(path)
+            # Never signal a PID obtained from disk. Only the matching server can
+            # stop itself. On Windows SIGTERM would bypass lifespan shutdown.
+            if os.name == "nt":
+                server.handle_exit(signal.SIGTERM, None)
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+    worker = threading.Thread(target=monitor, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        worker.join(0.2)
 
 
 class StopSignals:

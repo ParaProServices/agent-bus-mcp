@@ -236,9 +236,13 @@ def _owned(serve, sup, profile):
 
 
 def _local_ready(root, profile, serve, sup):
+    return _owned(serve, sup, profile) and listener_ready(root, profile, serve)
+
+
+def listener_ready(root, profile, serve):
     proof = _best_read(root / "health/proof.json")
     return bool(
-        _owned(serve, sup, profile) and _process(serve) == "live"
+        serve and serve.get("bus_epoch") == profile["bus_epoch"] and _process(serve) == "live"
         and serve.get("bound") == profile["bus"] and type(serve.get("instance_id")) is str
         and _HEX32.fullmatch(serve["instance_id"]) and proof and proof.get("instance_id") == serve["instance_id"]
         and not any((root / "health" / name).exists() for name in ("blocked.json", "clean_shutdown.json"))
@@ -246,8 +250,9 @@ def _local_ready(root, profile, serve, sup):
 
 
 def _live_key(root, profile):
-    registry = io.read(root / "auth/auth_keys.json")
-    rows = {row["key_id"]: row for row in registry["keys"]}
+    from . import _enrollment
+
+    rows = {row["key_id"]: row for row in _enrollment._records(root / "auth/auth_keys.json")}
     now = time.time()
     for row in profile["seats"]:
         key = rows.get(row["key_id"])
@@ -595,6 +600,10 @@ def _active_companions(view):
 
 
 def _stop_locked(root, profile, budget, *, opts=None):
+    if opts and opts.get("background"):
+        from . import _background
+
+        return _background.stop(root, profile, budget)
     from . import _service_process as process
 
     epoch = profile["bus_epoch"]
@@ -1157,12 +1166,20 @@ def _public_operation(root, profile, action, opts, meta, deadline):
 
 
 def run(root, action, opts, meta, launch):
+    if action == "_background":
+        from . import _operations
+
+        return _operations.run_serve(root, launch_id=opts["launch_id"])
     if action in {"_supervise", "_health-tick"}:
         from . import _service_process as process
 
         return process.supervise(root, meta) if action == "_supervise" else process.health_tick(root, meta)
-    profile = io.read(root / "profile.json")
     deadline = launch + opts.get("timeout", 15)
+    if opts.get("background"):
+        from . import _background
+
+        return _background.run(root, action, deadline)
+    profile = io.read(root / "profile.json")
     try:
         if action == "status" or action in {"install", "uninstall"} and not opts.get("apply"):
             return _public_operation(root, profile, action, opts, meta, deadline)

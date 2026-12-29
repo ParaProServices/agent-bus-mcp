@@ -29,6 +29,22 @@ _SHOW = (
 _MANAGER = {"win32": "schtasks.exe", "linux": "systemctl", "darwin": "launchctl"}
 
 
+def launch_background(root, launch_id):
+    """Run this installation once, detached from the caller and its stdio."""
+    keep = {
+        "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT",
+        "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+    }
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    return subprocess.Popen(
+        [sys.executable, "-I", "-m", "agent_bus_mcp.cli", "service", "_background",
+         "--state-root", str(root), "--launch-id", launch_id],
+        cwd=root, env=env, close_fds=True, start_new_session=os.name != "nt",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def _unit_quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
 

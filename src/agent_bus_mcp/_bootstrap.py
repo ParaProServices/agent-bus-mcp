@@ -14,6 +14,7 @@ from . import _schema as schema
 from ._errors import check, match
 
 __all__ = ["Spec", "ensure_initialized"]
+DEFAULT_BUS = "127.0.0.1:8765"
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ def _settings(spec: Spec, profile=None):
         v=1,
         state_root=str(spec.root),
         owner=paths.owner(),
+        bus=DEFAULT_BUS,
         bus_epoch="0" * 32,
         listener=dict(active_gen=1, retiring_gen=None),
         seats=[],
@@ -55,7 +57,6 @@ def _settings(spec: Spec, profile=None):
         if value is not None:
             match(not profile or p[key] == value)
             p[key] = value
-    check(p.get("bus"), "missing bus")
     return paths.validate(p, spec.root, p["bus_epoch"])
 
 
