@@ -792,6 +792,9 @@ def test_version_1_0_0_opens_a_store_with_claims(spec, tmp_path):
             assert secret not in json.dumps(replies)
     with serve(spec) as bus:
         assert call(bus, "claim_message", message_id=1)["error"] == "already_done"
+        # 1.0.0 completed message 1 and left its claim open. It ends here instead of being renewed forever.
+        for error in ("already_done", "claim_not_held"):
+            assert call(bus, "renew_claim", message_id=1, **held(claims[0]))["error"] == error
         assert call(bus, "claim_message", message_id=2)["error"] == "already_claimed"
         assert call(bus, "complete_message", message_id=2, **held(claims[1]))["completed"]
         assert call(bus, "list_leases")["leases"] == []
