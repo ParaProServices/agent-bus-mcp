@@ -229,17 +229,33 @@ def _verify_launcher(launcher, record):
             raise
 
 
-def _pipx_launcher_alias(launcher, record):
+def _pipx_launcher_alias(launcher, record, extra_dirs=()):
     """Windows pipx copies executables when it cannot expose a symlink."""
-    if os.name != "nt" or not _pipx_owns(launcher):
+    if ".exe" not in _pathext_suffixes() or not _pipx_owns(launcher):
         return {}
-    directory = Path(os.environ.get("PIPX_BIN_DIR") or Path.home() / ".local/bin")
-    alias = directory / launcher.name
-    if directory.is_absolute() and alias.is_file() and not alias.is_symlink():
-        digest, _, size = _file_digests(alias)
-        if record[_norm_path(launcher)] == ("sha256", digest, size):
-            return {_norm_path(alias): _norm_path(launcher)}
-    return {}
+    configured = os.environ.get("PIPX_BIN_DIR")
+    dirs = [
+        Path(configured).expanduser() if configured else (Path.home() / ".local/bin"),
+        launcher.parent,
+        *(Path(d).expanduser() for d in extra_dirs if d is not None),
+    ]
+    launcher_norm = _norm_path(launcher)
+    expected = record[launcher_norm]
+    aliases = {}
+    seen = set()
+    for directory in dirs:
+        if not directory.is_absolute():
+            continue
+        alias = directory / launcher.name
+        norm = _norm_path(alias)
+        if norm in seen or norm == launcher_norm:
+            continue
+        seen.add(norm)
+        if alias.is_file() and not alias.is_symlink():
+            digest, _, size = _file_digests(alias)
+            if expected == ("sha256", digest, size):
+                aliases[norm] = launcher_norm
+    return aliases
 
 
 def _resolve_argv0(argv0: str, path_dirs: list[Path]) -> Path | None:
@@ -347,13 +363,14 @@ def guard(
     launcher = _find_owned_launcher(Path(script_dir) if script_dir is not None else Path(sysconfig.get_path("scripts") or ""), record)
     _verify_launcher(launcher, record)
     launcher_norm = _norm_path(launcher)
-    aliases = _uv_launcher_aliases(dist, launcher, record) if allow_uv_launcher else {}
-    aliases.update(_pipx_launcher_alias(launcher, record))
     path_dirs = [Path(p) for p in (os.environ.get("PATH", "") if path_env is None else path_env).split(os.pathsep) if p]
-    collisions, shadowed = _scan_path_collisions(path_dirs, record, launcher_norm, aliases)
     invoked = sys.argv[0] if argv0 is None else argv0
-    if invoked and _norm_path(Path(invoked)) != _norm_path(cli_path):
-        resolved = _resolve_argv0(invoked, path_dirs)
+    invoked_check = bool(invoked and _norm_path(Path(invoked)) != _norm_path(cli_path))
+    resolved = _resolve_argv0(invoked, path_dirs) if invoked_check else None
+    aliases = _uv_launcher_aliases(dist, launcher, record) if allow_uv_launcher else {}
+    aliases.update(_pipx_launcher_alias(launcher, record, extra_dirs=(resolved.parent,) if resolved is not None else ()))
+    collisions, shadowed = _scan_path_collisions(path_dirs, record, launcher_norm, aliases)
+    if invoked_check:
         resolved_norm = _norm_path(resolved) if resolved is not None else ""
         if aliases.get(resolved_norm, resolved_norm) != launcher_norm:
             raise ManagedError("launcher_unverified", _REFUSED)

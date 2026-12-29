@@ -178,6 +178,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
     receipt_path = root / "health/serve.json"
     bus = None
     receipt_cleared = False
+    start_lock = None
 
     def clear_receipt():
         nonlocal receipt_cleared
@@ -186,6 +187,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         receipt_cleared = True
 
     try:
+        start_lock = _private_io.lease(root / ".serve_starting.lock")
         with _write_admission._managed_context(policy):
             from . import auth_server as auth
             from . import server as srv
@@ -222,6 +224,8 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         if launch_id is not None:
             receipt["background_id"] = launch_id
         _private_io.persist(receipt_path, receipt)
+        start_lock.close()
+        start_lock = None
 
         def shutdown():
             clear_receipt()
@@ -232,6 +236,9 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             stop_binding=(root, receipt) if launch_id or (os.name == "nt" and supervisor_pid is not None) else None,
         )
     finally:
+        if start_lock is not None:
+            with suppress(OSError):
+                start_lock.close()
         if not receipt_cleared:
             if bus is not None:
                 clear_receipt()

@@ -624,7 +624,16 @@ def _stop_locked(root, profile, budget, *, opts=None):
     if not active_main and not companions:
         if _stop_alive(root, profile, view):
             return budget.uncertain(profile)
-        return 0, envelope("stop", view.state, epoch=epoch, committed=True)
+        extra = {}
+        if view.state == "not_installed" and serve and serve.get("background_id") and _process(serve) == "live":
+            from . import _local
+
+            extra["hint"] = (
+                "A background bus is running. Stop it with "
+                + _local.command(["agent-bus-server", "service", "stop", "--background", *_local.selector(opts or {})])
+                + "."
+            )
+        return 0, envelope("stop", view.state, epoch=epoch, committed=True, **extra)
     try:
         if active_main:
             operation = secrets.token_hex(16)
@@ -1179,7 +1188,7 @@ def run(root, action, opts, meta, launch):
     if opts.get("background"):
         from . import _background
 
-        return _background.run(root, action, deadline)
+        return _background.run(root, action, deadline, opts=opts)
     profile = io.read(root / "profile.json")
     try:
         if action == "status" or action in {"install", "uninstall"} and not opts.get("apply"):

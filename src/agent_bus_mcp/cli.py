@@ -346,6 +346,11 @@ def _emit(payload: dict[str, Any], as_json: bool, out: Any, err: Any) -> None:
             "Free the configured loopback port and retry. For a new profile, choose another "
             "available port with --bus 127.0.0.1:8766."
         )
+    elif payload.get("error") == "unclean" and "hint" not in payload:
+        payload["hint"] = (
+            "The previous listener stopped uncleanly. Run "
+            "agent-bus-server admin verify-audit --resume --apply to verify the audit log and resume."
+        )
     if as_json:
         out.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     elif payload.get("ok") is False:

@@ -59,6 +59,8 @@ def mcp_config(root, opts):
 
 def _next(root, result):
     seat = result["seat"]
+    if result["state"] == "starting":
+        return "status", ["status", "--json"]
     if result["state"] == "missing" and (root / "bus.db").exists():
         return "inspect_database", ["init", "--dry-run", "--json"]
     if not result["seats"]:
@@ -91,11 +93,16 @@ def status(root, opts):
             profile = _background.profile_at(root)
             seats = sorted(enrolled(profile))
             result.update(bus=profile["bus"], seats=seats, seat_enrolled=anchor in seats)
-            receipt = _background.observe(root, profile)
-            result.update(
-                running=bool(receipt), background=bool(receipt and receipt.get("background_id")),
-                state="running" if receipt else "stopped",
-            )
+            try:
+                receipt = _background.observe(root, profile)
+                result.update(
+                    running=bool(receipt), background=bool(receipt and receipt.get("background_id")),
+                    state="running" if receipt else "stopped",
+                )
+            except ManagedError as exc:
+                if exc.code != "starting":
+                    raise
+                result.update(running=False, background=True, state="starting")
         action, args = _next(root, result)
         rc = 0
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
