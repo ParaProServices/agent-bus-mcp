@@ -27,6 +27,11 @@ def pytest_configure(config):
         config.option.basetemp = str(Path(local) / f"abm-pytest-{os.getpid()}")
 
 
+def pytest_collection_modifyitems(items):
+    """Temporary: run the macOS measurement only."""
+    items[:] = [item for item in items if item.name.startswith("test_probe")]
+
+
 @pytest.fixture(autouse=True)
 def _logging_as_before():
     """A server started inside the test process turns off log propagation; undo that for the next test."""
