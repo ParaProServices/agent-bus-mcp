@@ -28,7 +28,7 @@ watcher, ask the operator to verify its owner and cursor. For audit alarms or
 an unclean shutdown, describe the documented reconciliation procedure and
 ask the operator to review it before any recovery action.
 
-## Advisory File-Reservation Leases
+### Advisory File-Reservation Leases
 
 Seats on the internal `bus` scope coordinate shared file edits with four
 lease tools (excluded from the restricted `facade` scope and wake pollers):

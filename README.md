@@ -123,6 +123,8 @@ or `SIGINT` on POSIX, or `CTRL_BREAK_EVENT` / `CTRL_C_EVENT` on Windows, so the 
 certificate is written. After any unclean stop (power loss or forced kill), writes remain
 blocked until offline audit reconciliation completes:
 
+**Upgrading from schema v1 to v2:** stop the server cleanly, run `agent-bus-server init --profile <name> --bus <host:port> --apply --json` once to migrate the store in place; the sealed pre-upgrade copy is saved at `backups/pre-v2-*.db`.
+
 ```bash
 agent-bus-server admin verify-audit --profile team --resume --apply --json
 ```
