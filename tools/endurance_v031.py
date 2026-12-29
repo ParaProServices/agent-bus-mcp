@@ -95,7 +95,8 @@ class TimingControls(tether.HardDeadlineWatchdog):
 
     def _wait_for_expiry(self, *, primary):
         result = super()._wait_for_expiry(primary=primary)
-        if result is not None:
+        # A primary that wakes after the failsafe gets no result, but it did wake.
+        if result is not None or self._phase_state == "EXPIRED_FAILSAFE":
             now = perf_counter()
             key = "primary" if primary else "failsafe"
             target = self._primary_at if primary else self._failsafe_at
