@@ -9,6 +9,10 @@ concurrency:
 env:
   PYTHONDONTWRITEBYTECODE: '1'
   PYTHONUTF8: '1'
+defaults:
+  run:
+    # Named explicitly so that a failing command inside a pipeline fails the step.
+    shell: bash
 jobs:
   validate-and-build:
     if: >-
@@ -18,6 +22,8 @@ jobs:
       github.event.release.prerelease == false
     runs-on: ubuntu-latest
     permissions: {contents: read, actions: read}
+    env:
+      SOURCE_SHA: ${{ github.sha }}
     outputs:
       version: ${{ steps.check.outputs.version }}
       wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
@@ -42,7 +48,7 @@ jobs:
           test "$TAG_SHA" = "$GITHUB_SHA"
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$TAG_SHA" origin/main
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TAG_SHA&branch=main&status=success" |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TAG_SHA&branch=main&event=push&status=success" |
             jq -e --arg sha "$TAG_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | length >= 1'
           python tools/verify_hygiene.py directives
           python tools/verify_hygiene.py spdx
@@ -68,6 +74,7 @@ jobs:
           python tools/verify_distribution.py --rev HEAD --wheel bundle/payload/*.whl --sdist bundle/payload/*.tar.gz
           cp server.json bundle/payload/
           python tools/release_verify.py --create --phase prepare --manifest bundle/manifest.json --dir bundle/payload
+          python tools/release_verify.py --check-payload --phase prepare --manifest bundle/manifest.json --dir bundle/payload
           python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
           WHEEL_SHA="$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)"
           echo "wheel_sha256=$WHEEL_SHA" >> "$GITHUB_OUTPUT"
@@ -81,7 +88,7 @@ jobs:
     needs: validate-and-build
     environment: pypi
     runs-on: ubuntu-latest
-    permissions: {contents: read, id-token: write}
+    permissions: {id-token: write}
     steps:
       - name: Refuse a re-run of a write job
         run: test "$GITHUB_RUN_ATTEMPT" = 1
@@ -100,10 +107,9 @@ jobs:
   publish-registry:
     needs: [validate-and-build, publish-pypi]
     runs-on: ubuntu-latest
-    permissions: {contents: read, id-token: write}
+    permissions: {id-token: write}
+    # Safe to re-run: --skip-existing accepts only an identical active version.
     steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: release-bundle
@@ -133,20 +139,29 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - name: Wait for PyPI availability and verify cold install + version readback
+      - name: Compare the wheel on PyPI with the built wheel
         run: |
-          ready=0
-          for _ in $(seq 1 18); do
-            code="$(curl --max-time 30 --silent --output /dev/null --write-out '%{http_code}' "https://pypi.org/pypi/agent-bus-server/${VERSION}/json")"
-            if [ "$code" = "200" ]; then
-              ready=1
-              break
-            fi
+          [[ "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          wheel="agent_bus_server-${VERSION}-py3-none-any.whl"
+          published=""
+          for _ in $(seq 1 30); do
+            published="$(curl --max-time 30 -fsS "https://pypi.org/pypi/agent-bus-server/${VERSION}/json" |
+              jq -r --arg wheel "$wheel" '.urls[] | select(.filename == $wheel) | .digests.sha256')" || published=""
+            if [ -n "$published" ]; then break; fi
             sleep 10
           done
-          test "$ready" = "1"
+          echo "built:     $WHEEL_SHA256"
+          echo "published: ${published:-not visible on PyPI}"
+          test "$published" = "$WHEEL_SHA256"
+      - name: Verify cold install and version readback
+        run: |
           python -m venv "$RUNNER_TEMP/cold"
-          "$RUNNER_TEMP/cold/bin/pip" install --no-cache-dir "agent-bus-server==${VERSION}"
+          # The package index can show a new version later than the JSON API does.
+          for attempt in $(seq 1 6); do
+            if "$RUNNER_TEMP/cold/bin/pip" install --no-cache-dir "agent-bus-server==${VERSION}"; then break; fi
+            test "$attempt" -lt 6
+            sleep 10
+          done
           installed_ver="$("$RUNNER_TEMP/cold/bin/agent-bus-server" --version)"
           echo "Installed CLI version: $installed_ver"
           test "$installed_ver" = "$VERSION"

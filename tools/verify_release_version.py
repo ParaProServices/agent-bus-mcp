@@ -56,7 +56,7 @@ def verify_release_version(repo_root: Path, tag: str) -> list[str]:
     if expected_pin not in readme_text:
         errors.append(f"README.md does not reference {expected_pin!r}")
     stale_pins = sorted(
-        {m.group(1) for m in re.finditer(r"agent-bus-server==(\d+\.\d+\.\d+)", readme_text)}
+        {m.group(1) for m in re.finditer(r"agent-bus-server(?:==|@)(\d+\.\d+\.\d+)", readme_text)}
         - {expected}
     )
     if stale_pins:
