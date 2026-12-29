@@ -135,7 +135,9 @@ def _result(result):
         os._exit(1)
 
 
-def _raw(target, payload, deadline, *, reserve=0.005, cap=0.015):
+def _raw(target, payload, deadline, *, reserve=0.005, cap=0.25):
+    # A busy machine can need tens of milliseconds to start the writer thread. A shorter cap
+    # ends the command with a bare exit code. Only a pipe nobody reads uses the full cap.
     return tether.bounded_raw_write(
         target,
         payload,
@@ -232,7 +234,7 @@ def _once(root, opts, meta, launch, wd):
     written = tether.bounded_raw_write(
         "stdout",
         io.canonical(payload),
-        effective - 0.02,
+        effective - 0.03 - min(0.10, timeout * 0.05),  # Keep time to report a failed write.
         governing_deadline=effective,
         cancel_cap_s=0.02,
     )

@@ -333,6 +333,44 @@ def test_once_stdout_or_timeout_is_terminal(spec, monkeypatch):
             assert json.loads(proc.stderr.readline())["error"] == "stdout_write_failed"
 
 
+def test_once_reports_its_error_when_the_writer_starts_late(spec, monkeypatch):
+    slow_writer = (
+        "import threading, time\n"
+        "from types import SimpleNamespace\n"
+        "from agent_bus_mcp import _tether\n"
+        "class Late(threading.Thread):\n"
+        "    def run(self):\n"
+        "        time.sleep(0.05)\n"
+        "        super().run()\n"
+        "_tether.threading = SimpleNamespace(**{**vars(threading), 'Thread': Late})\n"
+    )
+    with live_bus(spec, monkeypatch):
+        args = cli_args(spec.root, "watch", "--once")
+        args[2] = slow_writer + args[2]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            proc.stdout.close()
+            assert proc.wait(8) == 1
+            assert json.loads(proc.stderr.read() or b"{}").get("error") == "stdout_write_failed"
+
+
+def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
+    larger_than_any_pipe = (
+        "from agent_bus_mcp import _tether\n"
+        "write = _tether.bounded_raw_write\n"
+        "_tether.bounded_raw_write = lambda target, data, *a, **k: write(\n"
+        "    target, data + b' ' * (1 << 21) * (target == 'stdout'), *a, **k)\n"
+    )
+    with live_bus(spec, monkeypatch):
+        args = cli_args(spec.root, "watch", "--once", "--timeout", "3")
+        args[2] = larger_than_any_pipe + args[2]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                assert proc.wait(8) == 1
+                assert json.loads(proc.stderr.read() or b"{}").get("error") == "stdout_write_failed"
+            finally:
+                proc.kill()
+
+
 @pytest.mark.skipif(sys.platform == "darwin", reason="Daemon is unavailable on Darwin")
 def test_daemon_graceful_exit_clears_active_lease(spec, monkeypatch):
     from agent_bus_mcp._watch_worker import request_graceful_stop
