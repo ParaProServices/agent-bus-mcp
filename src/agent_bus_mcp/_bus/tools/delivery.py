@@ -167,7 +167,8 @@ def _verify_facade_reply_in_tx(
         authenticated=(principal is not None),
     ):
         return None
-    c.execute("ROLLBACK")
+    # Nothing is written yet. A managed transaction must stay open for the audit row, so no ROLLBACK here.
+    c.execute("COMMIT")
     return _refuse_facade_reply(inst, ctx, eff_from)
 
 

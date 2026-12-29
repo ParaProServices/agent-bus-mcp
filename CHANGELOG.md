@@ -35,6 +35,10 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
 
 - In a managed bus, a result that looks like a credential is now refused with that reason, and the refusal is in the
   audit log. Before, the call ended with an internal error.
+- In a managed bus, a tool that refuses a call now always gives its own reason, and the refusal is in the audit log.
+  Before, many invalid calls of `send_message`, `ack_message`, `complete_message`, `ping`, `get_message`, the inbox and
+  broadcast tools, `publish`, `send_task` and `ack_items` ended with an internal error
+  ([#118](https://github.com/ParaProServices/agent-bus-mcp/issues/118)).
 
 ## [1.0.0](https://github.com/ParaProServices/agent-bus-mcp/releases/tag/v1.0.0) — 2026-12-29
 
