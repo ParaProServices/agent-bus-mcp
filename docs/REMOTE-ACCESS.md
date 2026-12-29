@@ -25,7 +25,8 @@ turn-based external agents.
    to any non-empty value.
 2. **Enforced bearer authentication for any exposed posture:** Any non-loopback bind,
    `--public-host` (`AGENT_BUS_PUBLIC_HOST`), non-loopback `--allowed-host`
-   (`AGENT_BUS_ALLOWED_HOSTS`), or `--tunnel-mode` (`AGENT_BUS_TUNNEL_MODE`) requires:
+   (`AGENT_BUS_ALLOWED_HOSTS`), non-loopback `--allowed-origin`
+   (`AGENT_BUS_ALLOWED_ORIGINS`), or `--tunnel-mode` (`AGENT_BUS_TUNNEL_MODE`) requires:
    - `enforce` auth mode (`off`, `shadow`, and `--allow-insecure-override-until` are
      refused);
    - at least one active (non-expired, non-revoked) key in `auth_keys.json`;
@@ -54,8 +55,12 @@ turn-based external agents.
 
 `agent-bus-admin` (also installed as `agent-bus-auth-admin`) manages `auth_keys.json`
 locally on the bus host. `--registry` is required and **must appear before the
-subcommand** using an absolute path inside an existing private directory (`0700` on
-POSIX, strict owner DACL on Windows). Each `--output-dir` must **not** exist yet.
+subcommand** using an absolute path. `mint` and `mint-service` create `auth_keys.json`
+and its immediate parent directory automatically if absent (with `0700` on POSIX or a
+strict owner DACL on Windows), while `rotate`, `revoke`, and `list` require an existing
+private registry directory. For `mint`, `mint-service`, and `rotate`, `--output-dir`'s
+parent directory (`$CREDS_ROOT`) must already exist and be private, and `--output-dir`
+itself must **not** exist yet.
 
 ### 2.1 Choose `bus` vs `facade` Scope
 
@@ -151,10 +156,13 @@ Key runtime behaviors:
   `allowed_origins` automatically. Browser-based callers require explicit opt-in via
   `--allowed-origin` (`AGENT_BUS_ALLOWED_ORIGINS`); non-browser CLI/cloud connectors omit
   `Origin` and authenticate with `Authorization: Bearer`.
-- **Clean `401` / `406` handling:** Missing/invalid/expired/revoked bearer tokens return
-  HTTP `401` with `WWW-Authenticate: Bearer realm="agent-bus"` and zero SQLite
+- **Clean `401` / `406` / `429` handling:** Missing/invalid/expired/revoked bearer tokens
+  return HTTP `401` with `WWW-Authenticate: Bearer realm="agent-bus"` and zero SQLite
   `auth_audit` writes (anonymous rejections are aggregated in memory and flushed to
-  `auth-alarms.jsonl`). Tokenless non-SSE `GET /mcp` liveness probes return `406`.
+  `auth-alarms.jsonl`). Tokenless non-SSE `GET /mcp` liveness probes return `406`. Once
+  the anonymous rejection bucket, liveness-probe bucket, or per-key rate limiter is
+  exhausted, `BusAuthMiddleware` returns HTTP `429` (`{"ok": false, "error": "rate_limited"}`
+  with `Retry-After: 1`).
 - **Undeclared-tunnel tripwire (`off` / `shadow`):** If a bus runs unkeyed in `off` or
   `shadow`, `BusAuthMiddleware` refuses non-loopback peer IPs (`403`), non-loopback or
   duplicate `Host` headers (`421`), and proxy forwarding headers (`403`, including
@@ -218,8 +226,8 @@ tailscale serve --https=443 http://127.0.0.1:8765
 tailscale funnel --https=443 http://127.0.0.1:8765
 ```
 
-Use your node's MagicDNS hostname (`https://<node>.<tailnet>.ts.net/mcp`) as
-`--public-host`.
+Pass your node's bare MagicDNS hostname (`<node>.<tailnet>.ts.net`) to
+`--public-host`, and configure remote clients with `https://<node>.<tailnet>.ts.net/mcp`.
 
 ---
 
@@ -264,13 +272,18 @@ claude mcp add --scope project --transport http agent-bus https://bus.example.co
    - `send_task(to_agent="seat-worker", task="...")` appends a message with
      `thread="facade-task:ext-partner"` and returns `{"ok": true, "task_id": N, "status": "pending"}`.
    - `publish(channel="partner-sync", body="...")` writes to `to_agent="channel:partner-sync"`.
-   - Payloads are checked by `credential_shape()` before write and bounded by
+   - Payloads are checked by `credential_shape()` before write, capped at `16,384`
+     UTF-8 bytes (and `16,384` characters) per `publish` `body` or `send_task` `task`,
+     and bounded by aggregate per-principal storage quotas
      `AGENT_BUS_FACADE_MAX_MESSAGES` (`5000` default) and `AGENT_BUS_FACADE_MAX_BYTES`
      (`16777216` / 16 MiB default).
 2. **Local host worker (`seat-worker`) wakes via ID-only polling:**
    - `agent-bus-poller` runs strictly on loopback (`http://127.0.0.1:8765/mcp`) using a
-     local seat or service token file (`--token-file`), polling `read_inbox_ids` (zero
-     message text in wake logs) and waking `agent-bus-exit-wake`.
+     **`bus`-scoped** token file (`--token-file`, either the seat's `bus.token` or a
+     dedicated `--scope bus --client-class poller` key restricted to
+     `POLLER_ALLOWED_TOOLS` — never a `service` key, which receives `403` on
+     tunnel-configured or exposed instances even over loopback), polling `read_inbox_ids`
+     (zero message text in wake logs) and waking `agent-bus-exit-wake`.
    - `seat-worker` calls `read_inbox(agent="seat-worker", unread_only=True)`, processes
      the task (`authenticated_from_principal="facade:ext-partner"`), calls
      `ack_message(message_id=N)`, and calls `complete_message(message_id=N, result="...")`.
@@ -316,46 +329,8 @@ claude mcp add --scope project --transport http agent-bus https://bus.example.co
 
 ---
 
-## 7. A2A (Agent-to-Agent) Protocol Evaluation (Docs-Only)
+## 7. Related Protocol Decisions
 
-This section evaluates whether `agent-bus-mcp` should add an Agent-to-Agent (A2A)
-protocol HTTP adapter alongside its authenticated MCP Streamable HTTP facade.
-
-### 7.1 Semantic Comparison
-
-| Capability | A2A Task Semantics | Current `agent-bus-mcp` Facade (`src/agent_bus_mcp/_bus/tools/facade.py`) |
-|---|---|---|
-| Discovery & capability metadata | Unauthenticated or protected `/.well-known/agent.json` AgentCard | Authenticated MCP `tools/list` (scope-filtered) + `list_agents` (allowlisted `allowed_recipients` only, coarse online state) |
-| Task submission | `tasks/send` (`Task` id, message parts, push/stream metadata) | `send_task(to_agent, task)` -> SQLite `messages` row with `thread="facade-task:<seat>"`, `credential_shape()` check, per-principal byte/count quota, returns `task_id` (`status="pending"`) |
-| Status & result retrieval | `tasks/get` (submitted/working/completed/failed states) | `get_result(task_id)` -> `pending \| acked \| done` + `result` + `done_ts`, strictly enforcing `authenticated_from_principal == principal.principal_id` (anti-oracle `not_found`) |
-| Incremental feed / broadcast | SSE stream or webhook push notifications | Cursor-based `poll(cursor, limit)` + `read_item_chunk` over reserved `channel:<name>` namespace (`ts >= issued_at` floor) + optional per-principal `ack_items` in `facade_receipts` |
-| Transport & auth | HTTP JSON-RPC + Bearer/OAuth + optional webhooks | MCP Streamable HTTP (`/mcp`) + RFC 6750 `Authorization: Bearer` (`proxy_headers=False`, DNS-rebinding `Host`/`Origin` checks) |
-
-### 7.2 Decision: Defer A2A Adapter Code
-
-**Recommendation:** **Defer** implementing an A2A adapter; keep the 8-tool MCP `facade`
-over Streamable HTTP + Bearer as the sole supported remote protocol.
-
-**Rationale:**
-1. Current cloud and cross-machine clients (Claude connectors, OpenAI remote MCP,
-   LibreChat, and CLI harnesses) already speak MCP Streamable HTTP natively.
-2. `send_task` / `get_result` / `poll` / `read_item_chunk` already provide durable task
-   submission, status/result retrieval, and incremental updates without adding a second
-   HTTP/JSON-RPC parser, webhook outbound-SSRF surface (`pushNotification`), or
-   public `agent.json` metadata leak.
-3. OAuth 2.1 resource-server support (`docs/design/v0.2-remote-access.md` §8) likewise
-   remains deferred until a required client refuses static `Authorization: Bearer`.
-
-### 7.3 Mandatory Security Constraints If A2A Is Revisited Later
-
-Any future A2A adapter must preserve every `facade` invariant—no exceptions:
-1. Reuse `BusAuthMiddleware` (`enforce` mode, `Authorization: Bearer`, `proxy_headers=False`,
-   no anonymous SQLite writes); do **not** expose unauthenticated `agent.json` discovery
-   listing internal seat names or capabilities.
-2. Map external A2A callers strictly to `scope="facade"` (`ext-*` seats, `machine="external"`,
-   empty `roles`), never `bus` or `service`.
-3. Route A2A tasks through the same `send_task` / `get_result` backend (`facade-task:<seat>`,
-   principal-owned IDOR check, `credential_shape()` refusal, per-principal quotas) and
-   never match free-text `thread` strings.
-4. Do **not** add outbound webhook/push-notification callbacks (`pushNotification`) without
-   a dedicated SSRF egress policy and explicit operator sign-off.
+Evaluation of Agent-to-Agent (A2A) protocol support for `ParaProServices/agent-bus-mcp#90`
+is tracked separately under `docs/design/`; OAuth 2.1 resource-server support remains
+deferred in [`docs/design/v0.2-remote-access.md`](design/v0.2-remote-access.md#8-oauth-21-architecture-step-5--design-only-in-step-0-deferred).
