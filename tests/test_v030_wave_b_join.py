@@ -288,7 +288,8 @@ def test_live_barrier(enrolled, schedule, monkeypatch):
     gap = max(after - before for before, after in data["ticks"] if after >= start and before <= end)
     timings.update(callback=fired - begin, eof=eof - begin, gap=gap, slots=data["acquired"])
     print(schedule, json.dumps(timings))
-    assert 1.8 <= fired - begin <= 2.3 and 1.8 <= eof - begin <= 2.3 and gap < 0.1
+    # A blocked event loop would stall for seconds; shared CI runners pause it for 0.1 to 0.2 s.
+    assert 1.8 <= fired - begin <= 2.3 and 1.8 <= eof - begin <= 2.3 and gap < 0.5
 
 
 def test_restart_live(enrolled, monkeypatch):

@@ -16,6 +16,7 @@ from agent_bus_mcp import _audit_health as health
 from agent_bus_mcp import _private_io as private
 from agent_bus_mcp import _segments as seg
 from agent_bus_mcp import _write_admission as wa
+from agent_bus_mcp._errors import ManagedError
 
 
 def recover(spec):
@@ -382,6 +383,18 @@ def test_recover_wrapped_crash(spec):
             assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5
 
 
+def read_while_replaced(path):
+    """Read a file that the server replaces; retry only when a replacement got in between."""
+    for _ in range(20):
+        try:
+            return private.read(path)
+        except ManagedError as exc:
+            if exc.code not in ("unstable read", "unstable handle"):
+                raise
+        time.sleep(0.005)
+    return private.read(path)
+
+
 def test_health_refresh_and_alarm_loss(spec, monkeypatch, capsys):
     initialized(spec)
     assert _audit.PROOF_INTERVAL == 60
@@ -389,16 +402,16 @@ def test_health_refresh_and_alarm_loss(spec, monkeypatch, capsys):
     with serve(spec, admission=SimpleNamespace(by_peer={1: 1})) as bus:
         policy = bus.write_admission
         path = spec.root / "health/proof.json"
-        start = private.read(path)
+        start = read_while_replaced(path)
         assert start["generation"] >= 1 and start["active_connections"] == 1
         policy.proof_drops.record("rate")
         policy.proof_drops("internal")
         policy.admission.by_peer.clear()
-        base = private.read(path)["generation"]
+        base = read_while_replaced(path)["generation"]
         end = time.monotonic() + 3
         while time.monotonic() < end:
             time.sleep(0.02)
-            data = private.read(path)
+            data = read_while_replaced(path)
             if data["generation"] >= base + 2:
                 break
         assert (
