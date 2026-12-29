@@ -5,6 +5,7 @@
 *.toml text eol=lf
 *.json text eol=lf
 *.jsonl text eol=lf
+*.cast text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.cff text eol=lf
@@ -24,6 +25,7 @@ SHA256SUMS text eol=lf
 *.tgz binary
 *.png binary
 *.jpg binary
+*.gif binary
 *.ico binary
 *.db binary
 *.sqlite binary
