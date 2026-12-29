@@ -61,9 +61,10 @@ def envelope(action, state="unavailable", *, error=None, epoch=None, **fields):
 
 
 def _backend_failure(action, profile, opts):
-    name = opts.get("profile") or "local"
+    from . import _local
+
     return 1, envelope(action, error="service_backend_unavailable", epoch=profile.get("bus_epoch"),
-                       foreground_command=f"agent-bus-server serve --profile {name}")
+                       foreground_command=_local.command(["agent-bus-server", "serve", *_local.selector(opts)]))
 
 
 def _read(path):

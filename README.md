@@ -130,6 +130,30 @@ AGENT_BUS_SEAT=grok uvx --from agent-bus-server agent-bus-server agents --json
 uvx --from agent-bus-server agent-bus-server service stop --background --json
 ```
 
+### Profiles and automation
+
+All public managed commands use `--profile default` when you omit the selector.
+This includes `quickstart`, `status`, `mcp-config`, `init`, `setup`, `serve`, `service`,
+`proxy`, `doctor`, `admin`, `agents`, `ping`, `send`, `read`, `ack`, `complete`,
+`poller`, `watch`, `exit-wake`, `hook`, `spool` and `web`. To change the selector,
+use `--profile NAME` or `--state-root ABSOLUTE_PATH`. Legacy `--` passthrough commands
+have separate options.
+
+`status` inspects the profile and listener without making changes. It reports the
+next step even on a fresh machine. A seat always requires an explicit choice.
+Print a copyable MCP configuration for an enrolled seat with `mcp-config`. The
+configuration sets `AGENT_BUS_SEAT` in the server process and contains no credentials.
+
+```sh
+agent-bus-server status --json
+agent-bus-server mcp-config --seat grok
+agent-bus-server mcp-config --seat reviewer --uvx
+AGENT_BUS_SEAT=grok agent-bus-server proxy --check --json
+```
+
+See the [JSON and exit code reference](docs/cli-json.md) for status transitions,
+error codes and command-specific fields.
+
 ### Manual setup and foreground operation
 
 > **Install `agent-bus-server==0.3.1`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`

@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,7 +65,9 @@ class Installed:
         if b"agentbus_" in run.stdout + run.stderr:
             pytest.fail("credential marker in installer or CLI output")
         if run.returncode != expected:
-            pytest.fail(f"{Path(argv[0]).name} exited {run.returncode}, expected {expected}")
+            code = re.search(rb'"error":"([a-z_]{1,64})"', run.stdout)
+            reason = code[1].decode("ascii") if code else "no error code"
+            pytest.fail(f"{Path(argv[0]).name} exited {run.returncode}, expected {expected} ({reason})")
         return run.stdout
 
     def cli(self, *args, **kwargs):
@@ -81,6 +84,9 @@ def app(request):
 def test_installed_quickstart(app):
     address = port()
     setup = ["quickstart", "--seats", "grok,reviewer"]
+    fresh = app.cli("status")
+    assert fresh["state"] == "missing" and fresh["next_action"] == "quickstart"
+    assert fresh["profile"] == "default" and not fresh["profile_exists"] and not app.root.exists()
     plan = app.cli(*setup, "--bus", address, "--dry-run")
     assert plan["planned"] and not plan["changed"] and not app.root.exists()
     start = app.cli(*setup, "--bus", address, "--apply")
@@ -92,11 +98,33 @@ def test_installed_quickstart(app):
         assert auth == {p: _digest(p) for p in (app.root / "auth").rglob("*") if p.is_file()}
         status = app.cli("service", "status", "--background")
         assert status["state"] == "running"
+        assert app.cli("status")["next_action"] == "choose_seat"
+        assert app.cli("proxy", "--check", expected=2)["error"] == "anchor_mismatch"
+        assert not app.cli("service", "start", "--background")["changed"]
         for seat in ("grok", "reviewer"):
+            live = app.cli("status", seat=seat)
+            assert live["running"] and live["background"] and live["seat_enrolled"]
+            assert live["seat"] == seat and live["next_action"] == "check"
+            assert app.cli("proxy", "--check", seat=seat) == dict(
+                v=1, ok=True, ready=True, changed=False, seat=seat,
+            )
             assert app.execute([*app.program, "proxy", "--check"], seat=seat) == b""
-            roundtrip(app.execute([*app.program, "proxy", "--profile", "default"],
-                                  seat=seat, data=frames()), seat)
+            use_uvx = app.program[0] == "uvx"
+            config = [*app.program, "mcp-config", "--seat", seat]
+            if use_uvx:
+                config.append("--uvx")
+            server = json.loads(app.execute(config))["mcpServers"]["agent-bus"]
+            assert server["command"] == ("uvx" if use_uvx else NAME)
+            assert server["args"] == [*app.program[1:], "proxy", "--profile", "default"]
+            assert server["env"] == {"AGENT_BUS_SEAT": seat}
+            roundtrip(app.execute([app.program[0], *server["args"]],
+                                  seat=server["env"]["AGENT_BUS_SEAT"], data=frames()), seat)
     finally:
         stop = app.cli("service", "stop", "--background")
     assert stop["clean_stop"] and stop["serve_instance_id"] == status["serve_instance_id"]
+    assert not (app.root / "health/serve.stop.request").exists()
     assert app.cli("service", "status", "--background")["state"] == "stopped"
+    stopped = app.cli("status", seat="grok")
+    assert stopped["state"] == "stopped" and stopped["next_action"] == "start"
+    assert not app.cli("service", "stop", "--background")["changed"]
+    assert app.cli("proxy", "--check", seat="grok", expected=2)["error"] == "listener_unverified"
