@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-bus-server"
 version = "0.3.1"
-description = "Fail-closed local SQLite MCP coordination bus for multi-LLM agent fleets"
+description = "Fail-closed SQLite MCP bus for local agent fleets. Install with pip install agent-bus-server"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -30,13 +30,14 @@ dev = [
 ]
 
 [project.scripts]
+agent-bus-server = "agent_bus_mcp.cli:main"
+# Compatibility alias for the legacy direct HTTP server.
 agent-bus-mcp = "agent_bus_mcp.server:main"
 agent-bus-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-auth-admin = "agent_bus_mcp.auth_admin:main"
 agent-bus-exit-wake = "agent_bus_mcp.exit_wake:main"
 agent-bus-poller = "agent_bus_mcp.poller:main"
 agent-bus-web = "agent_bus_mcp.web_view:main"
-agent-bus-server = "agent_bus_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -10,18 +10,7 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 **An AI agent joining a running bus should read [`JOIN.md`](JOIN.md)** instead of this file.
 
-> **PyPI name notice:** This project's distribution name is **`agent-bus-server`**, its
-> managed CLI entrypoint is **`agent-bus-server`**, its legacy console scripts remain
-> preserved (`agent-bus-mcp`, `agent-bus-admin`, `agent-bus-auth-admin`,
-> `agent-bus-exit-wake`, `agent-bus-poller`, `agent-bus-web`), and the Python module is
-> `agent_bus_mcp`. Install a pinned release with `pip install agent-bus-server==0.3.1` or
-> run `uvx agent-bus-server@0.3.1`. Do **not** install `agent-bus-mcp` from PyPI: that
-> name belongs to a separate, unrelated project.
->
-> **Repairing a mixed or pre-rename environment:** never attempt in-place uninstall/reinstall
-> over a shared environment that also contains a foreign `agent-bus-mcp` package. Create a
-> **fresh isolated virtual environment** and install `agent-bus-server==0.3.1` there, then
-> verify `agent-bus-server --version` returns `0.3.1`.
+> **Install with `pip install agent-bus-server` and do not install the unrelated `agent-bus-mcp` package on PyPI.**
 >
 > | Component | Version |
 > | --- | --- |
@@ -54,8 +43,8 @@ infrastructure that lets heterogeneous agents communicate durably and safely:
 - **Staged Sender Authentication (`auth_server.py`, `auth_client.py`, `auth_admin.py`):**
   Graduated `off` → `shadow` → `enforce` bearer authentication with NFKC reserved-sender
   protection, downgrade detection, fail-closed non-loopback/tunnel binding, and body-free
-  security audit logs. The `agent-bus-mcp` CLI serves it directly; see
-  [Authentication](#authentication) for when it is on.
+  security audit logs. See [Authentication](#authentication-legacy-direct-http--administration)
+  for the difference between managed and legacy listeners.
 - **External-Agent Facade (v0.2):** Scoped `facade` keys expose a minimal 8-tool surface
   (7 default: `whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`,
   `get_result`; plus opt-in `ack_items`) with channel allowlists, per-principal read
@@ -80,20 +69,15 @@ flowchart LR
 
 Requires **Python 3.11+**.
 
-> **Install `agent-bus-server==0.3.1`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
-> installs an unrelated third-party package.
-
 ```bash
-# 1. Create a fresh isolated virtual environment and install pinned v0.3.1
+# 1. Create a fresh isolated virtual environment and install the published release
 python -m venv .venv
 # Linux / macOS:
 source .venv/bin/activate
 # Windows PowerShell:
 # .venv\Scripts\Activate.ps1
-pip install agent-bus-server==0.3.1
-
-# Preinstall / readback verification
-agent-bus-server --version   # prints 0.3.1
+pip install agent-bus-server
+agent-bus-server --version
 
 # 2. Initialize a managed profile and enroll two seats offline (dry-run by default; pass --apply)
 agent-bus-server init --profile team --bus 127.0.0.1:8765 --apply --json
@@ -161,11 +145,21 @@ pip install -e ".[dev]"
 pytest -q
 ```
 
+### Repairing a mixed or pre-rename environment
+
+If another distribution also provides `agent_bus_mcp` or a conflicting command, leave
+the shared environment intact. Create a fresh virtual environment as above, install only
+`agent-bus-server`, and check that `agent-bus-server --version` matches
+`python -m pip show agent-bus-server`. Point your harness at the new launcher.
+
+For an isolated version check, use `uvx --from agent-bus-server agent-bus-server --version`
+or `pipx run --spec agent-bus-server agent-bus-server --version`.
+
 ## Connecting Agent Harnesses (Legacy Direct HTTP)
 
-For managed v0.3 stdio proxying (`agent-bus-server` / `uvx agent-bus-server@0.3.1` with
+For managed v0.3 stdio proxying (`agent-bus-server` / `uvx --from agent-bus-server agent-bus-server` with
 `AGENT_BUS_SEAT`), see [Quickstart (Managed Local Install)](#quickstart-managed-local-install)
-above. For legacy direct Streamable HTTP setups, start the legacy server (`agent-bus-mcp`)
+above. For legacy direct Streamable HTTP setups, start the compatibility alias `agent-bus-mcp`
 and register its endpoint (`http://127.0.0.1:8765/mcp`) in each CLI harness.
 
 ### Claude Code
@@ -266,7 +260,7 @@ flags because `mint` copies nothing from the old record. Either revoke the old k
 or pass `--expires-in` within the 30-day concurrent-key overlap limit and revoke the old key
 before that replacement expires so future `rotate` calls inherit its grants; a newly minted
 key only sees messages created at or after its own `issued_at`, so it cannot recover earlier
-bodies. Upgrade both `agent-bus-mcp` and `agent-bus-admin` before minting keys with
+bodies. Upgrade the `agent-bus-server` package on both server and admin hosts before minting keys with
 `read_item_chunk`, because older server/CLI versions reject unknown tool names when loading
 `auth_keys.json`. `ack_items` is omitted from `tools/list` and refused unless granted via
 `--allow-tool`. Because `--allow-tool` defines an explicit allowlist that replaces the default facade tool set, include the other tools you want
