@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/ParaProServices/agent-bus-mcp/blob/main/SECURITY.md#reporting-a-vulnerability
+    about: Follow SECURITY.md before disclosing any security issue.
+  - name: Ask a setup or usage question
+    url: https://github.com/ParaProServices/agent-bus-mcp/discussions
+    about: Get help or discuss a design before proposing a change.

@@ -448,6 +448,10 @@ Client library (`auth_client.py`, for Python clients that send a bearer token):
 - **Auth modes (`off` / `shadow` / `enforce`):** `off` accepts loopback requests without bearer tokens (when no active keys exist); `shadow` logs what `enforce` would reject; `enforce` requires a valid `Authorization: Bearer` token on every MCP request and binds sender/inbox identity to the key's seat.
 - **Facade (`--scope facade`):** The v0.2 restricted external-agent toolset (`whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`, `get_result`, plus opt-in `ack_items`) isolated by explicit channel and recipient allowlists.
 
+## Community
+
+[Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Discussions](https://github.com/ParaProServices/agent-bus-mcp/discussions) · [Contributor guide](CONTRIBUTING.md)
+
 ## Security & Attribution
 
 - See [`SECURITY.md`](SECURITY.md) for the threat model and scope boundaries.
