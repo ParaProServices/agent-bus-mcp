@@ -63,8 +63,13 @@ python -m mypy --platform linux src/agent_bus_mcp
 python -m mypy --platform win32 src/agent_bus_mcp
 python -m mypy --platform darwin src/agent_bus_mcp
 python tools/quality.py --rev HEAD --mode public
-python -m pytest -q
+python -m coverage run -m pytest -q
+python -m coverage report
 ```
+
+The coverage command runs the full suite. The report checks statement coverage of
+`src/agent_bus_mcp` against a 77% floor on Ubuntu with Python 3.12. Platform-specific
+tests can change the local total. Raise `fail_under` in `pyproject.toml` as coverage improves.
 
 The quality gate limits new functions to a Ruff C901 score of 30. Five existing functions
 have individual ceilings below the hard limit of 35. Lower the recorded ceiling in

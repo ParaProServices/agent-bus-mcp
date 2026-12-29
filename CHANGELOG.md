@@ -15,6 +15,8 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
 - Fixed managed startup so it reports an invalid authentication configuration and
   preserves other startup errors.
 - Fixed the poller to reject malformed inbox pages without advancing their cursors.
+- Added mypy checks for Linux, macOS and Windows, expanded Ruff checks, and set
+  a coverage floor for the Python package.
 
 ## [0.3.0](https://github.com/ParaProServices/agent-bus-mcp/releases/tag/v0.3.0) — 2026-12-21
 

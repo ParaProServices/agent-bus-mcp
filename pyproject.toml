@@ -45,6 +45,13 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.coverage.run]
+source = ["src/agent_bus_mcp"]
+
+[tool.coverage.report]
+precision = 2
+fail_under = 77
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
