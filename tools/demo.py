@@ -223,14 +223,9 @@ def play(bus: Bus, screen: Screen) -> None:
         f"{GREY}# Replies are shortened; --profile demo --json is left out.{RESET}", hold=1.6
     )
 
-    # The watcher looks for mail and belongs to this script: it ends when the script ends.
-    watcher = bus.start_command(
-        "beta", "watch", "--seat", "beta", "--owner-pid", str(os.getpid()),
-        "--owner-start", str(own_birth()), "--interval", "1",
-    )  # fmt: skip
+    watcher = start_watcher(bus, own_birth())
     waiter = None
     try:
-        wait_for_watcher(bus, watcher)
         waiter = bus.start_command(
             "beta", "exit-wake", "--seat", "beta", "--managed", "--timeout", "60"
         )
@@ -286,34 +281,45 @@ def own_birth() -> int:
     return birth
 
 
-def probe_error(raw: bytes) -> str:
-    """The error code in the JSON reply of a waiter, or "no JSON reply"."""
+def reply_error(raw: bytes) -> str:
+    """The error code in a JSON reply, or "no JSON reply"."""
     try:
         return str(json.loads(raw)["error"])
     except (ValueError, KeyError, TypeError):
         return "no JSON reply"
 
 
-def wait_for_watcher(bus: Bus, watcher: subprocess.Popen[bytes]) -> None:
-    """Return when a short test wait finds a living watcher with a stored position, but no mail.
+def start_watcher(bus: Bus, birth: int) -> subprocess.Popen[bytes]:
+    """Start the watcher for beta. Return it when a short test wait finds it alive, but no mail.
 
-    Only then does the wait end with ``wait_timeout``. Every other error can occur while the watcher starts.
+    Only then does the test wait end with ``wait_timeout``. Every other error can occur while the watcher
+    starts. The watcher itself has half a second to start and gives up with ``preflight_timeout`` on a busy
+    computer; then it is started again. It belongs to this script and ends when the script ends.
     """
-    deadline = time.monotonic() + 30
+    args = ("watch", "--seat", "beta", "--owner-pid", str(os.getpid()), "--owner-start", str(birth))
+    deadline = time.monotonic() + 60
     error = "no answer"
-    while time.monotonic() < deadline:
-        if watcher.poll() is not None:
-            bus.finish(watcher, "watch")
-            break
-        probe = bus.start_command(
-            "beta", "exit-wake", "--seat", "beta", "--managed", "--timeout", "1"
-        )
-        out, err = probe.communicate(timeout=60)
-        error = probe_error(out or err)
-        if error == "wait_timeout":
-            return
-        time.sleep(0.2)
-    raise DemoError(f"the watcher was not ready in 30 seconds: {error}")
+    watcher = bus.start_command("beta", *args, "--interval", "1")
+    try:
+        while time.monotonic() < deadline:
+            if watcher.poll() is not None:
+                out, err = watcher.communicate()
+                error = reply_error(out or err)
+                if error != "preflight_timeout":
+                    break
+                watcher = bus.start_command("beta", *args, "--interval", "1")
+            probe = bus.start_command(
+                "beta", "exit-wake", "--seat", "beta", "--managed", "--timeout", "1"
+            )
+            out, err = probe.communicate(timeout=60)
+            error = reply_error(out or err)
+            if error == "wait_timeout":
+                return watcher
+            time.sleep(0.2)
+        raise DemoError(f"the watcher did not start: {error}")
+    except BaseException:
+        stop_tree(watcher)
+        raise
 
 
 def message_id(reply: dict[str, object]) -> int:

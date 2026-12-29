@@ -80,30 +80,41 @@ def test_a_line_with_a_credential_or_path_is_not_shown(
     assert (capsys.readouterr().out, screen.events) == ("", [])
 
 
+class FakeProcess:
+    def __init__(self, error: str, code: int | None) -> None:
+        self.reply = b'{"error":"%s","ok":false}' % error.encode()
+        self.code = code
+
+    def poll(self) -> int | None:
+        return self.code
+
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+        return self.reply, b""
+
+
+class FakeBus:
+    def __init__(self, watchers: list[FakeProcess], waits: list[str]) -> None:
+        self.watchers, self.waits = watchers, waits
+
+    def start_command(self, _seat: str, command: str, *_args: str) -> FakeProcess:
+        return self.watchers.pop(0) if command == "watch" else FakeProcess(self.waits.pop(0), 1)
+
+
 def test_the_demo_goes_on_only_after_a_quiet_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    replies = [
-        b'{"error":"cursor_missing","ok":false}',
-        b'{"error":"epoch_barrier_busy","ok":false}',
-        b'{"error":"watcher_status_unknown","ok":false}',
-        b"",
-        b'{"error":"wait_timeout","ok":false}',
-        b"not read",
-    ]
-
-    class Watcher:
-        def poll(self) -> None: ...
-
-    class Probe:
-        def communicate(self, timeout: float) -> tuple[bytes, bytes]:
-            return replies.pop(0), b""
-
-    class Bus:
-        def start_command(self, *_args: str) -> Probe:
-            return Probe()
-
     monkeypatch.setattr(demo.time, "sleep", lambda _seconds: None)
-    demo.wait_for_watcher(Bus(), Watcher())
-    assert replies == [b"not read"]
+    waits = ["cursor_missing", "epoch_barrier_busy", "watcher_status_unknown", "wait_timeout", "left"]
+    alive = FakeProcess("", None)
+    bus = FakeBus([FakeProcess("preflight_timeout", 1), alive], waits)
+    assert demo.start_watcher(bus, 1) is alive
+    assert waits == ["left"]
+
+
+def test_a_watcher_that_is_refused_is_not_started_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(demo.time, "sleep", lambda _seconds: None)
+    bus = FakeBus([FakeProcess("owner_refused", 1), FakeProcess("", None)], [])
+    with pytest.raises(demo.DemoError, match="owner_refused"):
+        demo.start_watcher(bus, 1)
+    assert len(bus.watchers) == 1
 
 
 def test_the_committed_recording_is_clean_fits_and_names_its_seats_scripted() -> None:
