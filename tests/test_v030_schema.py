@@ -14,7 +14,7 @@ from agent_bus_mcp import auth_server
 from agent_bus_mcp._errors import ManagedError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import receipts  # noqa: E402
+import receipts
 
 
 def legacy(spec):

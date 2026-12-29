@@ -15,7 +15,7 @@ import venv
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import receipts  # noqa: E402
+import receipts
 
 ROOT = Path(__file__).resolve().parents[1]
 ORDERS = ("auth-first", "server-first")
