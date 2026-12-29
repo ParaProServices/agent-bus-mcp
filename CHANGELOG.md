@@ -11,7 +11,7 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
 - A seat enrolled before the upgrade works as before but cannot claim tasks. Remove the seat and enroll it again.
 - **Going back to 1.0.0:** version 1.0.0 refuses the whole key file if any key in it, also a revoked one, lists the
   new tools. [Remove the three names from the key file](docs/managed-setup.md#going-back-to-100) first. Version 1.0.0
-  opens the store, but it does not enforce claims and lists them as file reservations.
+  opens the store only if 1.0.0 made or upgraded it. It does not enforce claims and lists them as file reservations.
 
 ### Added
 

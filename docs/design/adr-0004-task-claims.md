@@ -73,7 +73,7 @@ other messages share. Compare two epochs with "greater than" and never expect th
 | Directed, never claimed, or claim ended | as in 1.0.0 | `claim_not_held` |
 | Directed, live claim | `claim_required` | completes if they match, else `claim_not_held` |
 | Broadcast or channel | as in 1.0.0 (refused under `enforce`); `claim_required` if 1.0.0 would complete it and a claim is live | completes if they match a live claim, else `claim_not_held` |
-| Already done | as in 1.0.0 | `already_done` for the recipient or the claim that they match, else `claim_not_held` |
+| Already done | as in 1.0.0 | `already_done` if they match the claim that completed it, else `claim_not_held` |
 
 **Expired, not taken over:** the right ends with the time, not with the takeover. The former holder can claim
 again, which succeeds if nobody was faster, and then complete. A directed message is then unclaimed, so its
@@ -125,7 +125,7 @@ Version 1.0.0 was run against changed copies of its own store. An added table or
 | Own table, store format 3 | Every user stops the bus and all `watch` processes and runs `init --apply` once. 1.0.0 cannot open the store again. The only way back is an old backup, without the messages since then. |
 | Own table, still format 2 | 1.0.0 refuses the store as damaged. |
 | Second database file | One transaction cannot cover both files after a crash, and backup and restore need new rules. |
-| **Rows in `file_leases`** | **One table with two meanings. Users do nothing, and 1.0.0 can open the store.** |
+| **Rows in `file_leases`** | **One table with two meanings. Users do nothing, and 1.0.0 can still open its own stores.** |
 
 ### 3.1 `file_leases` has two meanings
 
@@ -178,13 +178,14 @@ within one store.
 
 ### 3.4 Going back to 1.0.0
 
-1.0.0 opens a store that contains claims. It does not enforce them. `list_leases` shows them as reservations with the
+1.0.0 opens a store that contains claims, if 1.0.0 made or upgraded the store. A store records the version that made,
+upgraded or restored it last, and 1.0.0 knows no later version. 1.0.0 does not enforce claims. `list_leases` shows them as reservations with the
 message number, the holder and the reason, to every `bus` key, also for messages that this key may not read. The
 holder's seat can renew or end them there without the token.
 
 A key made by the new version lists the new tools. 1.0.0 refuses the whole key file if it contains such a key.
 Removing the seats does not help: the revoked key stays in the file, and 1.0.0 checks it too. The names have to be
-deleted from the key file. The setup guide says how.
+deleted from the key file, without a change of its permissions. The setup guide has a script for it.
 
 ### 3.5 Existing keys
 

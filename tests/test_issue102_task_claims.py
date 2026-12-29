@@ -8,6 +8,9 @@ import json
 import multiprocessing
 import re
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -430,6 +433,24 @@ def test_a_live_claim_must_be_shown_to_complete(bus, clock):
     assert bus.sql("SELECT result FROM messages WHERE id=?", mid) == [{"result": "r"}]
 
 
+@pytest.mark.parametrize("to", ["seat-a", "fleet-primary"])
+def test_a_former_holder_is_not_told_that_it_completed_the_task(bus, clock, to):
+    mid = bus.send(to)
+    first = bus.call("seat-a", "claim_message", message_id=mid, lease_seconds=30)
+    clock.now += 30
+    second = bus.call("seat-a", "claim_message", message_id=mid)
+    released = bus.call("seat-a", "release_claim", message_id=mid, **held(second))
+    assert released["ok"]
+    third = bus.call("seat-a", "claim_message", message_id=mid)
+    assert bus.call("seat-a", "complete_message", message_id=mid, **held(third))["completed"]
+    for former in (first, second, {**held(third), "claim_token": "abclaim_" + "x" * 43}):
+        late = bus.call("seat-a", "complete_message", message_id=mid, **held(former))
+        assert late == {"ok": False, "error": "claim_not_held"}
+    # Only the session that completed it gets the answer for a repeated call.
+    assert bus.call("seat-a", "complete_message", message_id=mid, **held(third))["already_done"]
+    assert bus.outcomes("complete_message") == ["ok", *["claim_not_held"] * 3, "ok"]
+
+
 def test_a_slow_former_holder_can_complete_a_directed_message(bus, clock):
     mid = bus.send()
     claim = bus.call("seat-a", "claim_message", message_id=mid, lease_seconds=30)
@@ -750,13 +771,15 @@ def in_1_0_0(old, spec, *calls):
 
 
 def test_version_1_0_0_opens_a_store_with_claims(spec, tmp_path):
-    initialized(spec)
+    # A store keeps the version that made it, and 1.0.0 refuses a store made by a later one.
+    old = Historical(tmp_path, V1_0_0)
+    in_1_0_0(old, spec)
     with serve(spec) as bus:
         for _ in range(2):
             call(bus, caller="seat-b", to_agent="seat-a")
         claims = [call(bus, "claim_message", message_id=mid, reason="mine") for mid in (1, 2)]
     replies = in_1_0_0(
-        Historical(tmp_path, V1_0_0), spec,
+        old, spec,
         ("list_leases", {}), ("get_message", {}), ("complete_message", {}), ("send_message", {}),
     )
     assert all(reply["ok"] for reply in replies)
@@ -796,7 +819,7 @@ def test_a_store_from_1_0_0_takes_claims_without_a_change(spec, tmp_path):
 
 
 def test_version_1_0_0_refuses_a_key_file_with_the_new_tool_names(bus, tmp_path):
-    """The way back that the setup guide describes: delete the names, also from revoked keys."""
+    """The way back: the script in the setup guide deletes the names, also from revoked keys."""
     old = Historical(tmp_path, V1_0_0)
     code = """
 import sys
@@ -814,9 +837,10 @@ print(store.verify_bearer("Bearer " + sys.argv[2])[1])
         write_auth_keys_file(bus.keys, records)
         refused = sign_in("seat-old")
         assert refused.returncode and "tools outside bus scope" in refused.stderr
-    for record in bus.records:
-        record["allowed_tools"] = [name for name in record["allowed_tools"] if name not in CLAIM_TOOLS]
     write_auth_keys_file(bus.keys, bus.records)
+    guide = (Path(__file__).parents[1] / "docs/managed-setup.md").read_text(encoding="utf-8")
+    [script] = re.findall(r"^   ```python\n(.*?)^   ```", guide, re.M | re.S)
+    subprocess.run([sys.executable, "-c", textwrap.dedent(script), bus.keys], check=True, timeout=40)
     for seat in ("seat-a", "seat-old"):
         assert sign_in(seat).stdout.strip() == "ok"
 

@@ -126,7 +126,9 @@ def completion_claim(
     shown = bool(token or epoch)
     claimable = may_claim(inst, principal, seat, message["to_agent"])
     claim = shown_claim(c, message_id, seat, token, epoch) if shown and claimable else None
-    if message["done"] and (allowed or claim is not None):
+    if message["done"] and (
+        claim["release_reason"] == "completed" if claim is not None else allowed and not shown
+    ):
         return "already_done", None
     if shown and (allowed or claimable):
         return (None, claim) if is_live(claim, now) else ("claim_not_held", None)
