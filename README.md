@@ -114,6 +114,7 @@ Compared with 0.3.0:
 - **The bus can run as a service** of your own user account: `agent-bus-server service install --user`.
 - **File reservations:** an agent can say which file or folder it is working on (`acquire_lease`,
   `renew_lease`, `release_lease`, `list_leases`). They are advice, not locks on the disk, and end by themselves.
+  They reserve a path, not a task: [who works on a task](docs/tools.md#who-works-on-a-task).
 - **Message search:** the tool `search_messages` and the command `agent-bus-server search --query "parser"`.
 - **A plugin** for Claude Code, Codex and Grok, with six skills.
 - **A read-only page** to look at the bus: `agent-bus-server web`.

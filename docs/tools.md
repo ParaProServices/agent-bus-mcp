@@ -28,6 +28,19 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 Facade keys and wake pollers cannot use the search and reservation tools. A key keeps the list of tools it was
 made with, so a key from version 0.3 has to be replaced to use them.
 
+### Who works on a task
+
+No tool in this version gives a task to exactly one agent. If several agents can read the same task, agree on
+one owner first, or send the task to one seat only.
+
+- `ack_message` says that a message was read. It does not say who does the work.
+- An `idempotency_key` stops one sender from storing the same message twice. It is unique for each sender, so two
+  seats that use the same key store two messages. It does not decide who owns a task.
+- `acquire_lease` reserves a path, not a task. Only one seat can hold a path at a time, but other agents can still
+  change the file. A second session with the same seat name gets `already_held: true`, not a refusal.
+
+Claims for tasks are planned in [#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102).
+
 ## External-agent facade tools (`facade` scope — 7 default + 1 opt-in tool, v0.2)
 
 Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
