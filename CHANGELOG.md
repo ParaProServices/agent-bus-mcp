@@ -41,6 +41,7 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
   Before, many invalid calls of `send_message`, `ack_message`, `complete_message`, `ping`, `get_message`, the inbox and
   broadcast tools, `publish`, `send_task` and `ack_items` ended with an internal error
   ([#118](https://github.com/ParaProServices/agent-bus-mcp/issues/118)).
+- Opening a seat's local wake-up state no longer fails when another process finishes a write at the same moment.
 
 ## [1.0.0](https://github.com/ParaProServices/agent-bus-mcp/releases/tag/v1.0.0) — 2026-12-29
 

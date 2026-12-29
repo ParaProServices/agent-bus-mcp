@@ -166,8 +166,11 @@ def private(path):
         return path
 
 
-def identity(path):
+def identity(path, *, may_vanish=False):
     info = path.lstat()
+    if may_vanish and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+        # Linux can still show a file for a moment while another process deletes it.
+        raise FileNotFoundError(errno.ENOENT, "file is being deleted", str(path))
     check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "file type or links")
     if path == _host.get() and sys.platform != "win32":
         check(info.st_uid == os.geteuid() and not info.st_mode & 0o7022, "unsafe_host_config")
@@ -396,13 +399,17 @@ def stream_shared_ro(path, *, sqlite_journal=False):
     safe(path)
     check(not sqlite_journal or path.name == "coordinator.sqlite3-journal")
     with pinned(path.parent) as parent:
-        identity(path)
+        identity(path, may_vanish=sqlite_journal)
         if sys.platform == "win32":
             fd = win.descriptor_shared_ro(path, sqlite_journal=sqlite_journal)
         else:
             fd = os.open(path.name, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, dir_fd=parent)
         try:
-            check(os.path.samestat(os.fstat(fd), identity(path)), "unstable handle")
+            same = os.path.samestat(os.fstat(fd), identity(path, may_vanish=sqlite_journal))
+            if sqlite_journal and not same:
+                # SQLite deletes its journal after each write and makes a new one for the next.
+                raise FileNotFoundError(errno.ENOENT, "journal was replaced", str(path))
+            check(same, "unstable handle")
             return os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
