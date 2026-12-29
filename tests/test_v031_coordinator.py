@@ -240,6 +240,11 @@ def test_clear_result_checks_nonce_and_budget(spec, monkeypatch):
     def clean(ack, **kw):
         # The clear has 0.2 s. A busy machine can exceed it, and "uncertain" is then correct.
         for _ in range(20):
+            # An attempt that ran out of time still works in its own thread.
+            for thread in threading.enumerate():
+                if thread.name.endswith(" (clear)"):
+                    thread.join(10)
+                    assert not thread.is_alive()
             lease_row(NONCE)
             result = clear(ack, **kw)
             if result.status == "clean":
