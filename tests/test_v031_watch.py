@@ -364,7 +364,7 @@ def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
     )
     with live_bus(spec, monkeypatch):
         args = cli_args(spec.root, "watch", "--once", "--timeout", "3")
-        args[2] = LATE_WRITER + larger_than_any_pipe + args[2]
+        args[2] = LATE_WRITER.replace("0.05", "0.15") + larger_than_any_pipe + args[2]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
                 assert proc.wait(8) == 1

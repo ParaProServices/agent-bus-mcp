@@ -233,10 +233,13 @@ def _once(root, opts, meta, launch, wd):
     except BaseException:
         _result(wd.disarm(gen))
         raise
+    # Keep time to report a failed write: half a second when the result came early.
+    latest = effective - 0.03 - min(0.10, timeout * 0.05)
+    early = max(time.perf_counter() + 0.12, effective - min(0.50, timeout * 0.15))
     written = tether.bounded_raw_write(
         "stdout",
         io.canonical(payload),
-        effective - 0.03 - min(0.10, timeout * 0.05),  # Keep time to report a failed write.
+        min(latest, early),
         governing_deadline=effective,
         cancel_cap_s=0.02,
     )
