@@ -27,9 +27,10 @@ def pytest_configure(config):
         config.option.basetemp = str(Path(local) / f"abm-pytest-{os.getpid()}")
 
 
-def pytest_collection_modifyitems(items):
+def pytest_collection_modifyitems(config, items):
     """Temporary: run the macOS measurement only."""
-    items[:] = [item for item in items if item.name.startswith("test_probe")]
+    if not config.option.collectonly:
+        items[:] = [item for item in items if item.name.startswith("test_probe")]
 
 
 @pytest.fixture(autouse=True)
