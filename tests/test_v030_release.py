@@ -475,12 +475,14 @@ def test_write_jobs_refuse_a_rerun():
     release_jobs = jobs("publish.yml")
     guard = '      - name: Refuse a re-run of a write job\n        run: test "$GITHUB_RUN_ATTEMPT" = 1\n'
     writers = {name for name, body in release_jobs.items() if ": write" in body.split("steps:\n")[0]}
-    assert {"draft", "pypi", "registry", "promote"} <= writers
+    assert writers == {"publish-pypi", "publish-registry"}
     for name in sorted(writers):
         steps = release_jobs[name].split("    steps:\n", 1)[1]
         assert steps.startswith(guard), name
-    for name in ("attest", "draft", "pypi", "registry", "promote", "stage", "registry-staging"):
         assert release_jobs[name].count(guard) == 1, name
+    # id-token: write is granted ONLY to the publish jobs.
+    id_token_jobs = {name for name, body in release_jobs.items() if "id-token: write" in body}
+    assert id_token_jobs == {"publish-pypi", "publish-registry"}
 
 
 def test_workflow_network_and_ordering_controls():
@@ -490,20 +492,20 @@ def test_workflow_network_and_ordering_controls():
         for line in text.splitlines():
             if "curl " in line:
                 assert "curl --max-time 30 " in line, (name, line.strip())
+    publish_text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
+    assert "types: [published]" in publish_text
+    # Release text must never be interpolated directly into a shell run block.
+    for job_body in jobs("publish.yml").values():
+        for chunk in job_body.split("run:")[1:]:
+            assert "${{ github.event.release." not in chunk
     release_jobs = jobs("publish.yml")
-    qualify = release_jobs["qualify"]
-    # L-20: the ledger says previous == "qualified", so the matrix runs before it is read.
-    assert qualify.index("tools/run_matrix.py") < qualify.index("Check signed authorization ledger")
-    assert 'mv ledger.json' not in qualify and "LEDGER: ${{ runner.temp }}/ledger.json" in qualify
-    for name in ("qualify", "promote"):
-        body = release_jobs[name]
-        assert body.index("--name signed-evidence") < body.index("Check signed authorization ledger"), name
-        assert "GATE_EVIDENCE: ${{ runner.temp }}/gate" in body, name
-    # L-17: the draft is checked to be the v0.3.1 draft for this source before it is published.
-    promote = release_jobs["promote"]
-    check = """jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.1" and .target_commitish==$sha'"""
-    assert promote.index(check) < promote.index("--method PATCH")
-    assert "--dir bundle/payload --observations" in release_jobs["reconcile"]
+    validate = release_jobs["validate-and-build"]
+    assert "git merge-base --is-ancestor" in validate
+    assert "tools/verify_release_version.py" in validate
+    assert "tools/verify_distribution.py" in validate
+    assert "tools/privacy_guard.py" in validate
+    verify_install = release_jobs["verify-install"]
+    assert "agent-bus-server --version" in verify_install
     oracle = jobs("protected-gate.yml")["oracle-isolated"]
     assert 'tools/receipts.py schema-rows --work "$T03_WORK" --out raw/t03-schema-rows.json' in oracle
     assert "raw/*.json" in oracle
