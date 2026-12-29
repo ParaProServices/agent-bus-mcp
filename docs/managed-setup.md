@@ -1,0 +1,123 @@
+# Managed setup
+
+The details behind the [quickstart](../README.md#quickstart). "Managed" means: `agent-bus-server` creates the
+keys, stores them in files that only your account can read, and proves to each client that it talks to the
+right server.
+
+## Start in the background
+
+`agent-bus-server quickstart --seats alice,bob --apply` creates the `default` profile, enrolls the seats and
+starts a background listener on `127.0.0.1:8765` with authentication enforced. Omit `--apply` or use
+`--dry-run` to preview. If the port is busy, choose a free loopback port with `--bus 127.0.0.1:8766` before
+creating the profile. An existing profile keeps its address, messages and credentials. Rerunning the command
+verifies the listener and adds only missing seats.
+
+```bash
+agent-bus-server status --json
+agent-bus-server service status --background --json
+agent-bus-server service stop --background --json
+agent-bus-server service start --background --json
+```
+
+Background mode works with or without systemd. It runs once without installing a login service. Stop it with
+`service stop --background` so it can write the shutdown certificate. Check `clean_stop` on a changed stop.
+For a service that your account starts at login, use `service install --user` and the `service` commands
+without `--background`.
+
+`status` changes nothing. It reports the next step even on a fresh machine. The
+[JSON and exit code reference](cli-json.md) describes its fields.
+
+## Start by hand, in the foreground
+
+```bash
+agent-bus-server init --bus 127.0.0.1:8765 --apply
+agent-bus-server setup --seat alice --offline --apply
+agent-bus-server setup --seat bob --offline --apply
+agent-bus-server serve                # keeps running; stop it with Ctrl+C
+```
+
+`serve` drops inherited `AGENT_BUS_*` and proxy variables from its environment before it starts.
+
+## Where the state is
+
+| System | Folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\agent-bus-server\profiles\<profile>` |
+| Linux, macOS | `$XDG_STATE_HOME/agent-bus-server/profiles/<profile>`, or `~/.local/state/agent-bus-server/profiles/<profile>` if that variable is not set |
+
+The profile is `default` unless you pass `--profile <name>`. `--state-root <folder>` names a folder directly
+and cannot be combined with `--profile`. Other accounts must not be able to write to the folder or to one
+above it.
+
+Managed profiles are isolated to one operating system account per state folder, and enforce launcher and
+wheel `RECORD` identity checks before parsing actionable flags or loading secrets.
+
+## Seats
+
+A seat is the name and the mailbox of one agent. Enroll each once. This also works while the server runs:
+
+```bash
+agent-bus-server setup --seat alice --offline --apply --json
+```
+
+Without `--apply` the command shows only what it would do. Every agent that runs at the same time needs its own
+seat, and `AGENT_BUS_SEAT` tells the commands which one they act for. In PowerShell:
+
+```powershell
+$env:AGENT_BUS_SEAT = 'alice'
+"Please review parser.py." | agent-bus-server send --to bob --subject "Review" --body-stdin --json
+```
+
+## Check a connection
+
+```bash
+AGENT_BUS_SEAT=alice agent-bus-server doctor --seat alice --json
+AGENT_BUS_SEAT=alice agent-bus-server proxy --seat alice --check
+```
+
+## Send again safely
+
+A send with an `--idempotency-key` can be repeated. The second call stores nothing and returns the first
+`message_id` with `"duplicate": true`:
+
+```bash
+printf 'Verify release notes' | AGENT_BUS_SEAT=alice agent-bus-server send \
+  --to bob --subject "check-notes" --idempotency-key rel-notes-1 --notify-on-complete --body-stdin --json
+```
+
+## Clean stop and recovery
+
+Stop `agent-bus-server serve` cleanly with `SIGTERM`
+or `SIGINT` on POSIX, or `CTRL_BREAK_EVENT` / `CTRL_C_EVENT` on Windows, so the shutdown
+certificate is written. After any unclean stop (power loss or forced kill), writes remain
+blocked until offline audit reconciliation completes:
+
+```bash
+agent-bus-server admin verify-audit --profile default --resume --apply --json
+```
+
+## Host JSON files, and removing a seat
+
+Host JSON config files must be owner-only
+(`0600` on POSIX; protected non-inherited owner DACL on Windows). To wire a closed MCP
+host JSON file safely without overwriting concurrent host edits, pass
+`--harness json --host-config <ABS_PATH> --confirm-host-closed --expected-host-sha256 <SHA256>`
+to `setup --seat <S> --apply` (use `--host-replan` with a fresh expected digest if the
+file changed). To revoke a seat offline and clean up its credentials and host entry, pass
+the matching host options with `--remove`:
+
+```bash
+agent-bus-server setup --profile default --seat beta --remove \
+  --harness json --host-config <ABS_PATH> --confirm-host-closed \
+  --expected-host-sha256 <SHA256> --apply --json
+```
+
+## Security notes
+
+- **Token-first risk:** never place bearer tokens on command lines, in shared shell
+  history, or inside uncommitted host JSON files; managed `setup` writes owner-only token
+  files under the profile root and `proxy` authenticates over loopback using verified
+  listener proof.
+- **Unauthenticated waiter checks:** optional health/readiness probes that omit bearer
+  credentials are non-authoritative; treat `doctor` / `proxy --check` with a seat token
+  and listener proof pin as the authoritative check.
