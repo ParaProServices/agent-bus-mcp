@@ -26,6 +26,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 OLD = "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd"
 MANAGED_BASELINE = "a4bbb6178745525d17128495c64da2b6964ed6f1"
+# The old versions call PureWindowsPath.is_reserved, which Python 3.15 no longer has.
+OLD_PRELUDE = """
+import ntpath, pathlib
+if not hasattr(pathlib.PureWindowsPath, "is_reserved"):
+    pathlib.PureWindowsPath.is_reserved = lambda self: ntpath.isreserved(str(self))
+"""
 
 
 class Historical:
@@ -41,7 +47,7 @@ class Historical:
 
     def run(self, code, *args, check=True):
         return subprocess.run(
-            [sys.executable, "-c", code, *map(str, args)], capture_output=True, text=True,
+            [sys.executable, "-c", OLD_PRELUDE + code, *map(str, args)], capture_output=True, text=True,
             cwd=self.source, env=dict(os.environ, PYTHONPATH=str(self.source / "src")),
             timeout=40, check=check,
         )
