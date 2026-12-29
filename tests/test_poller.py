@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -214,6 +215,36 @@ def test_load_bearer_token_fails_closed(tmp_path: Path, monkeypatch: pytest.Monk
     assert poller.load_bearer_token(good) == "agentbus_test1.abcdefghijklmnopqrstuvwxyz1234"
 
 
+def _only_timed_out(exc: BaseException) -> bool:
+    """True for a query that ran out of time, also when poll_once sums up several errors."""
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, TimeoutError)
+    if isinstance(exc, RuntimeError):
+        names = re.findall(r": (\w+)(?=[;)])", str(exc))
+        return bool(names) and set(names) == {"TimeoutError"}
+    return isinstance(exc, TimeoutError)
+
+
+def test_only_timed_out_queries_are_excused() -> None:
+    def summary(first: str, second: str) -> RuntimeError:
+        return RuntimeError(f"poll_once encountered 2 errors (a: {first}; b: {second})")
+
+    timeout = TimeoutError("bus poll deadline passed")
+    assert _only_timed_out(timeout)
+    assert _only_timed_out(urllib.error.URLError(timeout))
+    assert _only_timed_out(summary("TimeoutError", "TimeoutError"))
+    for other in (
+        ValueError("bad answer"),
+        KeyError("id"),
+        PermissionError("log"),
+        urllib.error.URLError(ConnectionRefusedError()),
+        RuntimeError("other"),
+        summary("ValueError", "ValueError"),
+        summary("TimeoutError", "ValueError"),
+    ):
+        assert not _only_timed_out(other), other
+
+
 @pytest.mark.parametrize("first_poll_fails", [False, True])
 def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(
     tmp_path: Path, first_poll_fails: bool
@@ -325,8 +356,8 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(
             stop_event.set()
             t.join(timeout=3.0)
 
-        # A slow machine may cost a query its time limit. A malformed answer is never fine.
-        assert not any(isinstance(exc, ValueError) for exc in poller_errors), poller_errors
+        # A slow machine may cost a query its time limit. No other error is fine.
+        assert all(_only_timed_out(exc) for exc in poller_errors), poller_errors
 
         # Verify both message IDs were surfaced and ZERO message text leaked into disk files.
         log_text = log_path.read_text(encoding="utf-8")

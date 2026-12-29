@@ -105,7 +105,7 @@ reviewer = "public-baseline-v030"
 rule = "credential_shipped_shape"
 token_sha256 = "6e5c1c47593aff70844f85963a2d44c9bb044a20b55b5a6d55b311213859af05"
 scope = "tests/test_poller.py"
-fixture_sha256 = "9de9c679ad77cc3c9b85db4f8cec8e5e677e1692cbd084130baf104f121e74db"
+fixture_sha256 = "ddbfbd781104e42d763493cea7f457506fb2dcd9a471fac6643b3febd31c00c8"
 reason = "Reviewed synthetic alphabet-secret bus token in the bearer-file loader test"
 reviewer = "public-baseline-v030-r1"
 
