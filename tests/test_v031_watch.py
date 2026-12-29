@@ -333,20 +333,22 @@ def test_once_stdout_or_timeout_is_terminal(spec, monkeypatch):
             assert json.loads(proc.stderr.readline())["error"] == "stdout_write_failed"
 
 
+LATE_WRITER = (
+    "import threading, time\n"
+    "from types import SimpleNamespace\n"
+    "from agent_bus_mcp import _tether\n"
+    "class Late(threading.Thread):\n"
+    "    def run(self):\n"
+    "        time.sleep(0.05)\n"
+    "        super().run()\n"
+    "_tether.threading = SimpleNamespace(**{**vars(threading), 'Thread': Late})\n"
+)
+
+
 def test_once_reports_its_error_when_the_writer_starts_late(spec, monkeypatch):
-    slow_writer = (
-        "import threading, time\n"
-        "from types import SimpleNamespace\n"
-        "from agent_bus_mcp import _tether\n"
-        "class Late(threading.Thread):\n"
-        "    def run(self):\n"
-        "        time.sleep(0.05)\n"
-        "        super().run()\n"
-        "_tether.threading = SimpleNamespace(**{**vars(threading), 'Thread': Late})\n"
-    )
     with live_bus(spec, monkeypatch):
         args = cli_args(spec.root, "watch", "--once")
-        args[2] = slow_writer + args[2]
+        args[2] = LATE_WRITER + args[2]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             proc.stdout.close()
             assert proc.wait(8) == 1
@@ -362,7 +364,7 @@ def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
     )
     with live_bus(spec, monkeypatch):
         args = cli_args(spec.root, "watch", "--once", "--timeout", "3")
-        args[2] = larger_than_any_pipe + args[2]
+        args[2] = LATE_WRITER + larger_than_any_pipe + args[2]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
                 assert proc.wait(8) == 1
