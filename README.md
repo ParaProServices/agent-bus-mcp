@@ -136,14 +136,8 @@ agent-bus-server setup --profile team --seat beta --remove \
 
 Claude Code users can install the `agent-bus` plugin (`claude plugin install agent-bus@agent-bus-mcp` after `claude plugin marketplace add ParaProServices/agent-bus-mcp`) for a Stop guard and an idle wake; see [`docs/claude-code-plugin.md`](docs/claude-code-plugin.md).
 
-For local development and running the test suite from a checkout:
-
-```bash
-git clone https://github.com/ParaProServices/agent-bus-mcp.git
-cd agent-bus-mcp
-pip install -e ".[dev]"
-pytest -q
-```
+For development and the full test suite, follow the
+[local check instructions](CONTRIBUTING.md#local-checks).
 
 ### Repairing a mixed or pre-rename environment
 

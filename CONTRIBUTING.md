@@ -25,13 +25,18 @@ Thank you for helping improve agent-bus-mcp. Bug reports, fixes and design feedb
 
 ## Local checks
 
-From a fresh Python 3.12 virtual environment in the repository root, install the locked
-dependencies and the checkout. Use synthetic data for tests and diagnostic reports.
+Use Python 3.12 and Git. From the repository root, run `python -m venv .venv` and
+activate it with `source .venv/bin/activate` on Linux or macOS, or
+`.\.venv\Scripts\Activate.ps1` in PowerShell. Use synthetic data for tests and reports.
+
+Install both hash-locked dependency sets and the checkout. The compatibility lock supplies
+the runtime and build tools. The quality lock pins pytest, Ruff, Vulture, mypy and coverage.py.
+`tools/quality.py` runs Ruff and Vulture with the active Python interpreter.
 
 ```bash
-python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+python -m pip install --require-hashes -r tools/requirements-uv0580.lock -r tools/requirements.lock
 python -m pip install --no-build-isolation --no-deps -e .
-python -m pytest -q
+python -m pip check
 ```
 
 Stage your intended changes first. The generator reads Git's index, so repeat these steps
@@ -54,8 +59,24 @@ python tools/verify_hygiene.py action-pins
 python tools/gen_sha256sums.py --check
 python tools/privacy_guard.py tree --rev HEAD
 python -m ruff check src tests plugins tools
+python -m mypy --platform linux src/agent_bus_mcp
+python -m mypy --platform win32 src/agent_bus_mcp
+python -m mypy --platform darwin src/agent_bus_mcp
 python tools/quality.py --rev HEAD --mode public
+python -m pytest -q
 ```
+
+Three test files contain synthetic fixtures whose exact bytes have privacy approval.
+The four Ruff style exceptions in `pyproject.toml` apply only to those file hashes.
+Add new tests in separate files. When updating an approved fixture, arrange a privacy
+review, fix the style findings and remove its entries from `pyproject.toml` and
+`tools/verify_hygiene.py`.
+
+Mypy checks all source modules, including bodies without type annotations, against
+Python 3.11, the minimum supported version. Run all three targets on any host.
+The only temporary override is in `agent_bus_mcp.cli`. Remove it **by 2027-01-31**
+when the CLI update resolves the import aliases in `_legacy_passthrough` (`no-redef`)
+and types the deferred identity callback in `_dispatch` (`operator`).
 
 ## Contributor License Agreement
 

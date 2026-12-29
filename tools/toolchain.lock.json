@@ -66,6 +66,8 @@
     "bytes": 22090
   },
   "quality_tools": {
+    "coverage": "7.18.1",
+    "mypy": "2.5.0",
     "ruff": "0.15.20",
     "vulture": "2.16",
     "pytest": "9.0.2"
