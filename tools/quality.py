@@ -36,7 +36,6 @@ VULTURE_SCOPES = ("src/", "plugins/")
 BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {
     ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_send_message"): 32,
     ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_send_message.send_message"): 31,
-    ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_complete_message"): 31,
     ("src/agent_bus_mcp/auth_admin.py", "_validate_and_mint"): 32,
     ("src/agent_bus_mcp/poller.py", "main"): 32,
 }
