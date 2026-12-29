@@ -53,6 +53,7 @@ def validate(path, entry):
     match(entry.keys() >= BASE and entry["phase"] in PHASES)
     if entry["phase"] in RESTORE_COORDINATOR_PHASES:
         match(entry["kind"] == "restore")
+    match(entry["kind"] != "upgrade" or isinstance(entry.get("prior_bus_db_id"), str))
     match(
         type(entry["v"]) is int and entry["v"] == 1 and re.fullmatch("[0-9a-f]{32}", entry["op_id"])
     )

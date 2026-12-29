@@ -27,6 +27,7 @@ SEAT_GRAMMAR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEAD_BYTES = 4096
+_UNBOUND = {"coordinator_identity_mismatch", "coordinator_corrupt", "epoch_quarantined"}
 
 DDL_STATEMENTS: tuple[str, ...] = (
     """
@@ -148,7 +149,7 @@ def bus_db_identity(state_root: Path) -> str:
     """Checked-open canonical (st_dev, st_ino) identity of bus.db under pinned state_root."""
     db_path = io.safe(state_root / "bus.db")
     with io.stream(db_path) as f:
-        check(schema.preflight(db_path) == 1, "coordinator_identity_mismatch")
+        check(schema.preflight(db_path) in schema.MANAGED_VERSIONS, "coordinator_identity_mismatch")
         st = os.fstat(f.fileno())
         check(os.path.samestat(st, io.identity(db_path)), "coordinator_identity_mismatch")
     return f"{st.st_dev}:{st.st_ino}"
@@ -336,6 +337,57 @@ def bump_state_rev(conn: sqlite3.Connection) -> int:
         (str(rev),),
     )
     return rev
+
+
+def rebind_bus_db(
+    state_root: Path, bus_epoch: str, seats: list[Path], prior: str
+) -> list[str]:
+    """Move seats bound to ``prior`` to the bus.db that replaced it; return those refused.
+
+    The caller holds the barrier and every seat lock. Repeating the call after an
+    interruption is safe: a seat which already names the current file is left alone.
+    """
+    current = bus_db_identity(state_root)
+    refused = []
+    for sdir in seats:
+        db_path = sdir / "coordinator.sqlite3"
+        if not db_path.exists() or db_path.stat().st_size == 0:
+            continue
+        try:
+            with closing(open_coordinator_rw(db_path, busy_timeout_ms=150)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='coordinator_meta'"
+                ).fetchone():
+                    continue
+                meta = dict(conn.execute("SELECT key, value FROM coordinator_meta"))
+                if not meta:
+                    continue
+                moved = meta.get("bus_db_id") == current
+                verify_coordinator_meta(
+                    meta,
+                    state_root=state_root,
+                    bus_epoch=bus_epoch,
+                    seat=sdir.name,
+                    bus_db_id=current if moved else prior,
+                )
+                if not moved:
+                    conn.execute(
+                        "UPDATE coordinator_meta SET value=? WHERE key='bus_db_id'", (current,)
+                    )
+                    bump_state_rev(conn)
+                    conn.commit()
+        except sqlite3.Error as exc:
+            error = classify_sqlite_error(exc)
+            if error.code != "coordinator_corrupt":
+                raise error from exc
+            refused.append(sdir.name)
+        except ManagedError as exc:
+            # These records were unusable before the swap and stay refused, unchanged.
+            if exc.code not in _UNBOUND:
+                raise
+            refused.append(sdir.name)
+    return refused
 
 
 def ensure_first_arm_rows(conn: sqlite3.Connection, *, now: float) -> None:

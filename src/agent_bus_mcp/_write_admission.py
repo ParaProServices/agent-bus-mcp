@@ -35,7 +35,7 @@ __all__ = ["WriteAdmission", "_managed_context", "non_db", "invoke"]
 MUTATING_TOOLS = frozenset((
     "send_message", "ack_message", "complete_message", "ping", "read_inbox", "read_inbox_ids",
     "read_inbox_status", "read_broadcast_headers", "read_broadcast_wake_ids", "get_message",
-    "publish", "send_task", "ack_items",
+    "publish", "send_task", "ack_items", "acquire_lease", "renew_lease", "release_lease",
 ))
 _CONSTRUCTION: contextvars.ContextVar[WriteAdmission | None] = contextvars.ContextVar(
     "managed_construction", default=None
@@ -71,7 +71,7 @@ def bind(bus, logs, facade_seat):
         policy.root = bus.db_path.parent / "health"
 
         root = policy.root.parent
-        check(_schema.preflight(bus.db_path) == 1)
+        check(_schema.preflight(bus.db_path) == _schema.SCHEMA_VERSION)
         policy.bus = bus
         policy.locations = {p: p.stat() for p in (root, policy.root, logs)}
         policy.pins.enter_context(io.pinned(root))

@@ -190,6 +190,23 @@ blocked until offline audit reconciliation completes:
 agent-bus-server admin verify-audit --profile team --resume --apply --json
 ```
 
+**Upgrading a schema v1 store to v2:** stop the server and every `watch` process for the
+profile, then run `init` once with the profile's existing listener address:
+
+```bash
+agent-bus-server init --profile team --bus 127.0.0.1:8765 --apply --json
+```
+
+- After an unclean stop, run the `verify-audit` recovery above first; it accepts schema v1
+  and v2 stores.
+- The sealed pre-upgrade copy is saved at `backups/pre-v2-*.db`.
+- The upgrade replaces `bus.db` and moves each seat's wake coordinator to the new file. If
+  it is interrupted, other commands refuse the profile until you run the same `init` again.
+- Seats listed under `coordinator_not_rebound` were not bound to this store before the
+  upgrade. They are left unchanged, and `watch` keeps refusing them.
+- Keys keep the tool grants recorded when they were minted, so a seat enrolled before the
+  upgrade must be removed and enrolled again to use the lease tools.
+
 **Host JSON config maintenance & cleanup:** host JSON config files must be owner-only
 (`0600` on POSIX; protected non-inherited owner DACL on Windows). To wire a closed MCP
 host JSON file safely without overwriting concurrent host edits, pass

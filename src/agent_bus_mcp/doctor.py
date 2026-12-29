@@ -181,8 +181,8 @@ def _local(add, root, seat, role, identity):
         profile = io.read(root / "profile.json")
         paths.validate(profile, root, profile["bus_epoch"])
     add("paths", "pass", "owner_verified")
-    check(schema.preflight(root / "bus.db") == 1)
-    add("schema", "pass", "schema_v1")
+    check(schema.preflight(root / "bus.db") == schema.SCHEMA_VERSION)
+    add("schema", "pass", f"schema_v{schema.SCHEMA_VERSION}")
     if identity is None:
         from ._identity import guard
 

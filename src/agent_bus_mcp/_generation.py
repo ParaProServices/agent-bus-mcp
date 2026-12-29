@@ -288,7 +288,7 @@ def _publication_boundary(root, locks):
 
 def _change(root, kind, g, apply, seat=None, role=None, force=False):
     if (root / "health/clean_shutdown.json").exists():
-        check(_schema.preflight(root / "bus.db") == 1)
+        check(_schema.preflight(root / "bus.db") == _schema.SCHEMA_VERSION)
     ticket = root / "journal/generation.json"
     with ExitStack() as locks:
         live = not (root / "health/clean_shutdown.json").exists()

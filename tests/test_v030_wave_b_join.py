@@ -352,7 +352,7 @@ def test_wal_wrap_new_connections(enrolled):
                 with (root / "bus.db-wal").open("rb") as wal:
                     salts.add(wal.read(24)[16:24])
         assert len(salts) > 1
-        assert _schema.preflight(root / "bus.db") == 1
+        assert _schema.preflight(root / "bus.db") == _schema.SCHEMA_VERSION
         for _ in range(10):
             with http.ManagedClient(root, SEAT) as client:
                 client.request()

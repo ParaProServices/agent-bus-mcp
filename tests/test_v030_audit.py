@@ -72,6 +72,81 @@ def test_latched_matrix(spec):
         assert before == snapshot(bus)
 
 
+@pytest.mark.parametrize("name", ["acquire_lease", "renew_lease", "release_lease"])
+def test_blocked_store_refuses_lease_writes(spec, name):
+    initialized(spec)
+    with serve(spec) as bus:
+        seed(bus)
+        bus.write_admission.fail("test", OSError())
+        before = snapshot(bus)
+        reply = call(bus, name)
+        assert snapshot(bus) == before
+        assert reply == BLOCKED
+
+
+def test_mutating_tools_match_observed_writes(spec):
+    """Classify every registered tool by what it writes, not by a hand-kept list."""
+
+    def state(bus):
+        return [line for line in snapshot(bus) if "auth_audit" not in line]
+
+    initialized(spec)
+    observed = set()
+    with serve(spec) as bus:
+        assert set(ARGS) | set(READS) == set(bus.tools), "a new tool needs fixture arguments"
+        seed(bus)
+        # An expired lease makes a read tool that sweeps as a side effect visible here.
+        call(bus, "acquire_lease", path="src/expired.py")
+        with bus._conn() as conn:
+            conn.execute("UPDATE file_leases SET expires_at=1 WHERE path_fold='src/expired.py'")
+        for name in [*READS, *ARGS]:
+            before = state(bus)
+            assert call(bus, name).get("ok", True), name
+            if state(bus) != before:
+                observed.add(name)
+    assert observed <= wa.MUTATING_TOOLS
+
+
+@pytest.mark.parametrize("name, overrides, error", [
+    ("acquire_lease", dict(path="../up"), "invalid_path"),
+    ("acquire_lease", dict(ttl_seconds=1), "invalid_ttl"),
+    ("acquire_lease", dict(reason="ghp_" + "A" * 36), "credential-shaped"),
+    ("acquire_lease", dict(path="src/", agent="seat-b", caller="seat-b"), "lease_conflict"),
+    ("renew_lease", dict(lease_id=0), "invalid_lease_id"),
+    ("renew_lease", dict(ttl_seconds=1), "invalid_ttl"),
+    ("renew_lease", dict(lease_id=99), "lease_not_found_or_expired"),
+    ("renew_lease", dict(agent="seat-b", caller="seat-b"), "forbidden_lease_renew"),
+    ("release_lease", dict(lease_id=None), "lease_id_or_path_required"),
+    ("release_lease", dict(lease_id=0), "invalid_lease_id"),
+    ("release_lease", dict(lease_id=None, path="/abs"), "invalid_path"),
+    ("release_lease", dict(lease_id=99), "lease_not_found_or_expired"),
+    ("release_lease", dict(reason="ghp_" + "A" * 36), "credential-shaped"),
+    ("release_lease", dict(agent="seat-b", caller="seat-b"), "forbidden_lease_release"),
+])
+def test_managed_lease_refusals_are_answered_and_audited(spec, name, overrides, error):
+    initialized(spec)
+    with serve(spec) as bus:
+        seed(bus)
+        with bus._conn() as conn:
+            floor = health.max_id(conn)
+        reply = call(bus, name, **overrides)
+        assert reply["ok"] is False and error in reply["error"]
+        with bus._conn() as conn:
+            rows = conn.execute("SELECT tool,auth_result FROM auth_audit WHERE id>?", (floor,)).fetchall()
+        assert [row[0] for row in rows] == [name] and rows[0][1] != "ok"
+        assert not bus.write_admission.stopped.is_set()
+
+
+def test_managed_lease_quota_refusal_is_answered_and_audited(spec, monkeypatch):
+    from agent_bus_mcp._bus.tools import leases
+
+    initialized(spec)
+    monkeypatch.setattr(leases, "LEASE_MAX_ACTIVE_PER_SEAT", 1)
+    with serve(spec) as bus:
+        seed(bus)
+        assert call(bus, "acquire_lease")["error"] == "lease_quota_exceeded"
+
+
 @pytest.mark.parametrize("name", ["read_inbox_ids", "read_inbox_status"])
 def test_dark_reader_savepoint(spec, name):
     initialized(spec)

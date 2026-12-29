@@ -129,7 +129,11 @@ def test_prefix_upgrade_and_downgrade_path_a(spec, tmp_path):
     old_meta = metadata(db)
     assert old_meta["created_by"] == old_meta["last_migrated_by"] == "agent-bus-server 0.3.0"
     _bootstrap.ensure_initialized(spec, True)
-    assert metadata(db) == old_meta
+    upgraded_meta = metadata(db)
+    assert upgraded_meta["bus_epoch"] == old_meta["bus_epoch"]
+    assert upgraded_meta["created_by"] == "agent-bus-server 0.3.0"
+    assert upgraded_meta["schema_version"] == str(_schema.SCHEMA_VERSION)
+    assert upgraded_meta["last_migrated_by"] == _schema.BUILD
 
     open_seat(spec)
     out = spec.root / "backups/exports"
@@ -139,8 +143,10 @@ def test_prefix_upgrade_and_downgrade_path_a(spec, tmp_path):
     assert io.read(last)["build"] == _schema.BUILD
     inventory = {p.parent.name: io.digest(p) for p in (first, last)}
     assert _restore.restore(spec.root, first, last, inventory, apply=True)["changed"]
-    assert metadata(db) == dict(old_meta, bus_epoch=io.read(spec.root / "profile.json")["bus_epoch"])
-    prior.run(BASE_OFFLINE, spec.root)
+    assert metadata(db) == dict(upgraded_meta, bus_epoch=io.read(spec.root / "profile.json")["bus_epoch"])
+    # Prior v0.3.0 build only knows schema v1 and must fail closed on schema v2;
+    # rollback to v0.3.0 uses pre-upgrade backups (Path B).
+    assert prior.run(BASE_OFFLINE, spec.root, check=False).returncode != 0
 
 
 def test_downgrade_path_b_same_root(spec, tmp_path):
