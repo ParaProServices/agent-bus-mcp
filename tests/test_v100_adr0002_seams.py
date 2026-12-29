@@ -37,6 +37,7 @@ REGISTRATION_ORDER = (
     "complete_message",
     "read_changelog",
     "list_agents",
+    "search_messages",
     "publish",
     "poll",
     "read_item_chunk",
@@ -44,7 +45,7 @@ REGISTRATION_ORDER = (
     "get_result",
     "ack_items",
 )
-FACADE_ORDER = ("whoami", "list_agents", *REGISTRATION_ORDER[13:])
+FACADE_ORDER = ("whoami", "list_agents", *REGISTRATION_ORDER[14:])
 POLLER_ORDER = (
     "whoami",
     "read_inbox_ids",
@@ -101,9 +102,9 @@ def test_registration_and_filtered_tool_order(tmp_path):
         mcp = inst._build_mcp()
         assert tuple(inst.tools) == REGISTRATION_ORDER
         assert tuple(t.name for t in await auth.FastMCP.list_tools(mcp)) == REGISTRATION_ORDER
-        assert tuple(t.name for t in await mcp.list_tools()) == REGISTRATION_ORDER[:13]
+        assert tuple(t.name for t in await mcp.list_tools()) == REGISTRATION_ORDER[:14]
         for scope, tools, expected in (
-            ("bus", auth.ALL_SEAT_TOOLS, REGISTRATION_ORDER[:13]),
+            ("bus", auth.ALL_SEAT_TOOLS, REGISTRATION_ORDER[:14]),
             ("facade", auth.FACADE_SCOPE_TOOLS, FACADE_ORDER),
             ("service", auth.POLLER_ALLOWED_TOOLS, POLLER_ORDER),
         ):

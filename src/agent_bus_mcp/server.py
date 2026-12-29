@@ -114,6 +114,7 @@ __all__ = [
     "read_inbox_ids",
     "read_inbox_status",
     "resolve_server_config",
+    "search_messages",
     "send_message",
     "validate_bare_hostname",
     "whoami",
@@ -885,6 +886,7 @@ ack_message = _make_lazy_tool("ack_message")
 complete_message = _make_lazy_tool("complete_message")
 read_changelog = _make_lazy_tool("read_changelog")
 list_agents = _make_lazy_tool("list_agents")
+search_messages = _make_lazy_tool("search_messages")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

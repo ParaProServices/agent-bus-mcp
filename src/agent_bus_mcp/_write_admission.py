@@ -62,7 +62,7 @@ def bind(bus, logs, facade_seat):
         policy.root = bus.db_path.parent / "health"
 
         root = policy.root.parent
-        check(_schema.preflight(bus.db_path) == 1)
+        check(_schema.is_managed_version(_schema.preflight(bus.db_path)))
         policy.bus = bus
         policy.locations = {p: p.stat() for p in (root, policy.root, logs)}
         policy.pins.enter_context(io.pinned(root))

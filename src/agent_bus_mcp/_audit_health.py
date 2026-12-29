@@ -306,13 +306,13 @@ def _sidecars(db, create):
 
 def _recover_wal(db):
     _sidecars(db, False)
-    check(schema.preflight(db) == 1)
+    check(schema.is_managed_version(schema.preflight(db)))
     _sidecars(db, True)
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
         check(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "bus_busy")
         _sidecars(db, False)
     _sidecars(db, True)
-    check(schema.preflight(db) == 1)
+    check(schema.is_managed_version(schema.preflight(db)))
 
 
 def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
@@ -323,7 +323,7 @@ def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
         from .auth_client import BusAuthConfigError
 
         try:
-            check(schema.preflight(db) == 1)
+            check(schema.is_managed_version(schema.preflight(db)))
         except BusAuthConfigError:
             if os.name != "nt":
                 raise

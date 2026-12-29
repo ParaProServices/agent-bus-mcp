@@ -355,7 +355,7 @@ def _component(path, key):
 def _quiescent(root):
     for name in ("maintenance", "repair", "rotation"):
         match(not (root / "journal" / (name + ".json")).exists())
-    check(schema.preflight(root / "bus.db") == 1)
+    check(schema.is_managed_version(schema.preflight(root / "bus.db")))
     with schema.inspect(root / "bus.db") as c:
         profile = paths.profile(root, schema.epoch_of(c))
     return profile
@@ -377,7 +377,7 @@ def backup(root, out, *, apply=False, allow_coordinator_device_drift=False):
         ids, report = verify_store(root, profile)
         io.private(out)
         check(not any(out.iterdir()))
-        schema.snapshot(root / "bus.db", out / "bus.db")
+        snap = schema.snapshot(root / "bus.db", out / "bus.db")
         files = [_component(out / "bus.db", "bus.db")]
         for key, path in _components(root, profile):
             dest = io.relative(out, key)
@@ -402,7 +402,7 @@ def backup(root, out, *, apply=False, allow_coordinator_device_drift=False):
                 utc=_now().isoformat(),
                 generation=profile["listener"],
                 bus_epoch=profile["bus_epoch"],
-                user_version=1,
+                user_version=snap["user_version"],
                 registry_revision=io.digest(out / "auth/auth_keys.json"),
                 checkpoint_head=report["head"],
                 ids=ids,
@@ -418,7 +418,11 @@ def _verify(root, path, inventory):
     check(path.name == "manifest.json" and folder.parent == root / "backups/exports")
     check(io.digest(path) == inventory.get(folder.name), "unattested export")
     m = io.read(path)
-    check(m["v"] == m["user_version"] == 1 and m["export_id"] == folder.name)
+    check(
+        m["v"] == 1
+        and schema.is_managed_version(m["user_version"])
+        and m["export_id"] == folder.name
+    )
     rows = m["files"]
     keys = [r["path"] for r in rows]
     check(keys == sorted(set(keys)))

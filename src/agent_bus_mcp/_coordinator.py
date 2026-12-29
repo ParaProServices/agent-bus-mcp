@@ -148,7 +148,7 @@ def bus_db_identity(state_root: Path) -> str:
     """Checked-open canonical (st_dev, st_ino) identity of bus.db under pinned state_root."""
     db_path = io.safe(state_root / "bus.db")
     with io.stream(db_path) as f:
-        check(schema.preflight(db_path) == 1, "coordinator_identity_mismatch")
+        check(schema.is_managed_version(schema.preflight(db_path)), "coordinator_identity_mismatch")
         st = os.fstat(f.fileno())
         check(os.path.samestat(st, io.identity(db_path)), "coordinator_identity_mismatch")
     return f"{st.st_dev}:{st.st_ino}"

@@ -33,8 +33,9 @@ __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scr
 _PROXY_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
 _REFUSALS = frozenset({
     "unauthorized", "forbidden", "forbidden_read", "forbidden_sender", "forbidden_tool",
-    "from_agent_mismatch", "invalid_seat", "invalid_agent", "credential_shape",
-    "malformed_identity", "reserved_sender", "invalid_params",
+    "forbidden_channel", "from_agent_mismatch", "agent_mismatch", "seat_mismatch", "invalid_seat",
+    "invalid_agent", "credential_shape", "malformed_identity", "reserved_sender",
+    "reserved_principal", "invalid_params",
 })
 
 
@@ -162,7 +163,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
     _configure_serve_logging()
     with _private_io.pinned(root):
         profile = _private_io.read(root / "profile.json")
-        if _schema.preflight(root / "bus.db") != 1:
+        if not _schema.is_managed_version(_schema.preflight(root / "bus.db")):
             raise ManagedError("schema_invalid", 2)
         with _schema.inspect(root / "bus.db") as conn:
             _paths.validate(profile, root, _schema.epoch_of(conn))
@@ -241,8 +242,11 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[str, str, dict[str, Any]]:
     for val in (
         opts.get("subject"),
+        opts.get("query"),
         text if cmd in ("send", "complete") else None,
         opts.get("thread"),
+        opts.get("from"),
+        opts.get("to"),
         opts.get("idempotency_key"),
         opts.get("status"),
     ):
@@ -258,6 +262,21 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
         return "seat", "get_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "read":
         return "seat", "read_inbox", {"agent": seat, "since_id": opts.get("since_id", 0), "limit": opts.get("limit", 50), "peek": bool(opts.get("peek"))}
+    if cmd == "search":
+        args = {"query": opts["query"], "agent": seat}
+        if opts.get("thread") is not None:
+            args["thread"] = opts["thread"]
+        if opts.get("from") is not None:
+            args["from_agent"] = opts["from"]
+        if opts.get("to") is not None:
+            args["to_agent"] = opts["to"]
+        if opts.get("unread_only"):
+            args["unread_only"] = True
+        if opts.get("headers_only"):
+            args["headers_only"] = True
+        if opts.get("limit") is not None:
+            args["limit"] = opts["limit"]
+        return "seat", "search_messages", args
     if cmd == "ack":
         return "seat", "ack_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "complete":
