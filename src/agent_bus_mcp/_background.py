@@ -22,7 +22,7 @@ def profile_at(root):
 
 def _launched_live(root, profile):
     """Return the live launched record if a detached child has not yet published serve.json."""
-    doc = service._read(root / "health/serve.starting.json")
+    doc = service._best_read(root / "health/serve.starting.json")
     if not doc:
         return None
     if (doc.get("bus_epoch") == profile["bus_epoch"]
@@ -38,7 +38,7 @@ def _cleanup_launched(root, launch_id=None):
     if not path.exists():
         return
     if launch_id is not None:
-        doc = service._read(path)
+        doc = service._best_read(path)
         if not doc or doc.get("background_id") != launch_id:
             return
     with suppress(OSError, ManagedError):

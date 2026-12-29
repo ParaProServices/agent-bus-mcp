@@ -421,6 +421,20 @@ def test_quickstart_timeout_reports_starting_and_next_status(spec, monkeypatch):
     assert payload["next_action"] == "status" and "status" in payload["next_command"]
 
 
+@pytest.mark.parametrize("damaged", [b"", b'{"v":', b"[]", b"null", b'{ "v": 1 }'])
+def test_damaged_start_record_never_blocks_the_bus(spec, damaged):
+    root = spec.root
+    _enrollment.setup(spec, seat="grok", apply=True, offline=True)
+    record = root / "health/serve.starting.json"
+    io.create(record, damaged)
+    status = run(root, "service", "status", "--background")
+    assert status["state"] == "stopped"
+    assert not _background.starting(root, _background.profile_at(root))
+    _background._cleanup_launched(root, "a" * 32)  # Never raises: the record is only a helper.
+    _background._cleanup_launched(root)
+    assert not record.exists()
+
+
 def test_startup_window_reports_starting_and_crash_reports_unclean_with_hint(spec, monkeypatch):
     root = spec.root
     _enrollment.setup(spec, seat="grok", apply=True, offline=True)
