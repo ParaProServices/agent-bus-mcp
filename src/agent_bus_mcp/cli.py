@@ -151,6 +151,11 @@ def _command_help(cmd: str, sub: str | None = None) -> str:
         help_text += "Pass --seat NAME for a copyable MCP configuration. --uvx selects the ephemeral launcher.\n"
     elif cmd == "proxy":
         help_text += "Set AGENT_BUS_SEAT in the launch environment. --json requires --check.\n"
+    elif cmd == "exit-wake":
+        help_text += (
+            "Use --timeout SECONDS --json with AGENT_BUS_SEAT to wait for unread IDs.\n"
+            "Use --managed with --seat for a watcher, or --status --ids with --seat for a status check.\n"
+        )
     return help_text
 
 
@@ -272,6 +277,25 @@ def _validate_v040(key: str, opts: dict[str, Any]) -> None:
             raise _UsageError
 
 
+def _validate_exit_wake(opts):
+    if "timeout" in opts and not opts.get("managed"):
+        if opts.keys() & {"status", "ids", "role", "owner_pid", "owner_start"} or opts.get("seat") == "":
+            raise _UsageError
+        return
+    if not opts.get("seat"):
+        raise _UsageError
+    if opts.get("managed"):
+        if ("status" in opts or "ids" in opts
+            or opts.get("role", "poller") not in ("poller", "wake-controller")
+            or ("owner_pid" in opts) != ("owner_start" in opts)
+            or "owner_start" in opts and not opts["owner_start"]):
+            raise _UsageError
+    elif not (opts.get("status") and opts.get("ids")) or opts.keys() & {
+        "role", "poll_ms", "owner_pid", "owner_start",
+    }:
+        raise _UsageError
+
+
 def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
     if key in ("hook", "spool", "web"):
         _validate_v040(key, opts)
@@ -294,18 +318,7 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         ):
             raise _UsageError
     elif key == "exit-wake":
-        if not opts.get("seat"):
-            raise _UsageError
-        if opts.get("managed"):
-            if ("status" in opts or "ids" in opts
-                or opts.get("role", "poller") not in ("poller", "wake-controller")
-                or ("owner_pid" in opts) != ("owner_start" in opts)
-                or "owner_start" in opts and not opts["owner_start"]):
-                raise _UsageError
-        elif not (opts.get("status") and opts.get("ids")) or opts.keys() & {
-            "role", "timeout", "poll_ms", "owner_pid", "owner_start",
-        }:
-            raise _UsageError
+        _validate_exit_wake(opts)
     elif (
         (key == "serve" and ("supervisor_pid" in opts) != ("supervisor_birth" in opts))
         or (key == "mcp-config" and not opts.get("seat"))
@@ -480,7 +493,8 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
     elif cmd == "admin":
         rc, payload = _operations.run_admin(root, sub or "", opts)
     else:
-        rc, payload = _operations.run_client(root, cmd, opts, stdin.read() if cmd in ("send", "complete") else "")
+        body = stdin.read() if cmd in ("send", "complete") else ""
+        rc, payload = _operations.run_client(root, cmd, opts, body, launch=launch)
     _emit(payload, bool(opts.get("json")), stdout, stderr)
     return rc
 

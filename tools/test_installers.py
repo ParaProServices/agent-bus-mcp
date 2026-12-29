@@ -74,14 +74,16 @@ class Installed:
         return json.loads(self.execute([*self.program, *args, "--json"], **kwargs))
 
 
-@pytest.fixture(params=["pipx", "uv", "uvx"])
-def app(request):
+@pytest.fixture
+def install_root():
     parent = os.environ["LOCALAPPDATA"] if os.name == "nt" else None
     with tempfile.TemporaryDirectory(dir=parent) as base:
-        yield Installed(Path(base).resolve(), request.param)
+        yield Path(base).resolve()
 
 
-def test_installed_quickstart(app):
+@pytest.mark.parametrize("method", ["pipx", "uv", "uvx"])
+def test_installed_quickstart(install_root, method):
+    app = Installed(install_root, method)
     address = port()
     setup = ["quickstart", "--seats", "grok,reviewer"]
     fresh = app.cli("status")
@@ -128,3 +130,41 @@ def test_installed_quickstart(app):
     assert stopped["state"] == "stopped" and stopped["next_action"] == "start"
     assert not app.cli("service", "stop", "--background")["changed"]
     assert app.cli("proxy", "--check", seat="grok", expected=2)["error"] == "listener_unverified"
+
+
+@pytest.fixture
+def bus(install_root):
+    app = Installed(install_root, "uv")
+    start = app.cli("quickstart", "--seats", "grok,reviewer", "--bus", port(), "--apply")
+    assert start["running"]
+    try:
+        yield app
+    finally:
+        assert app.cli("service", "stop", "--background")["clean_stop"]
+
+
+def test_installed_cli_exchange(bus):
+    for seat in ("grok", "reviewer"):
+        assert bus.cli("ping", seat=seat)["ok"]
+    assert {row["agent"] for row in bus.cli("agents", seat="grok")["agents"]} >= {"grok", "reviewer"}
+    task = bus.cli("send", "--to", "reviewer", "--subject", "Review", "--notify-on-complete",
+                   "--body-stdin", seat="grok", data=b"Check the empty list case.")
+    mid = task["message_id"]
+    assert bus.cli("read", "--ids-only", seat="reviewer")["ids"] == [mid]
+    row = bus.cli("read", "--id", str(mid), seat="reviewer")["message"]
+    assert row["body"] == "Check the empty list case." and row["from_agent"] == "grok"
+    assert bus.cli("ack", "--id", str(mid), seat="reviewer")["newly_acked"]
+    completed = bus.cli("complete", "--id", str(mid), "--result-stdin", seat="reviewer", data=b"Covered")
+    notice = completed["completion_notice_id"]
+    assert completed["completed"] and completed["notified"]
+    wake = bus.cli("exit-wake", "--timeout", "30", seat="grok")
+    assert wake == dict(v=1, ok=True, changed=False, ids=[notice], seat="grok")
+    assert bus.cli("read", "--ids-only", seat="grok")["ids"] == [notice]
+    row = bus.cli("read", "--id", str(mid), seat="grok")["message"]
+    assert row["done"] and row["done_by"] == "reviewer" and row["completion_notice_id"] == notice
+    assert bus.cli("ack", "--id", str(notice), seat="grok")["newly_acked"]
+    assert bus.cli("exit-wake", "--timeout", "2", seat="grok", expected=1)["error"] == "wait_timeout"
+    assert bus.cli("service", "stop", "--background")["clean_stop"]
+    again = bus.cli("quickstart", "--seats", "grok,reviewer", "--apply")
+    assert again["running"] and not again["enroll"]
+    assert bus.cli("read", "--id", str(mid), seat="grok")["message"]["result"] == "Covered"

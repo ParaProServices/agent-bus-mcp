@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,8 @@ from . import (
     _schema,
     _write_admission,
 )
-from ._errors import ManagedError
+from ._errors import Exit, ManagedError
+from ._wire import PerfDeadline
 from ._wire import unwrap_tool_response as _unwrap
 
 __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scrub_serve_env"]
@@ -277,12 +279,42 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     raise ManagedError("unknown_command", 2)
 
 
-def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str) -> tuple[int, dict[str, Any]]:
+def _wait_for_ids(root, seat, opts, launch):
+    """Bounded interactive wait, without a watcher log, extra role or acknowledgement."""
+    from . import _watch_worker
+
+    deadline = PerfDeadline((launch if launch is not None else time.perf_counter()) + opts["timeout"])
+    args = dict(agent=seat, since_id=-1, limit=200)
+    interval = opts.get("poll_ms", 1000) / 1000
+    try:
+        with _managed_http.ManagedClient(
+            root, seat, required={"read_inbox_ids"}, verify_registry_snapshot=True,
+        ) as client:
+            while True:
+                deadline.remaining()
+                reply = _watch_worker.rpc(client, "read_inbox_ids", args, deadline, None)
+                ids, _, _, _ = _watch_worker._page(reply, seat, -1, False)
+                if ids:
+                    return 0, dict(v=1, ok=True, changed=False, ids=ids, seat=seat)
+                time.sleep(min(interval, deadline.remaining()))
+    except TimeoutError:
+        raise ManagedError("wait_timeout", Exit.OPERATION) from None
+    except ManagedError as exc:
+        if exc.code == "request_timeout" and time.perf_counter() >= deadline.end:
+            raise ManagedError("wait_timeout", Exit.OPERATION) from None
+        raise
+
+
+def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str, *, launch=None) -> tuple[int, dict[str, Any]]:
     env_seat = os.environ.get("AGENT_BUS_SEAT")
     seat = str(opts.get("seat") or env_seat or "")
     if not env_seat or seat != env_seat:
         raise ManagedError("anchor_mismatch", 2)
     _paths.seat_name(seat)
+    if cmd == "exit-wake" and "timeout" in opts:
+        if _credentials.credential_shape(seat):
+            raise ManagedError("credential_shape", Exit.REFUSED)
+        return _wait_for_ids(root, seat, opts, launch)
     role, tool, args = _tool_spec(cmd, seat, opts, stdin_text)
     with _managed_http.ManagedClient(root, seat, role=role) as client:
         raw = client.request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
