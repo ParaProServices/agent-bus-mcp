@@ -3,12 +3,23 @@
 
 import json
 import os
+import signal
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from test_v030_operations import _free_port, _run_cli
 
-from agent_bus_mcp import _background, _bootstrap, _enrollment, _identity, _listener, _service
+from agent_bus_mcp import (
+    _background,
+    _bootstrap,
+    _enrollment,
+    _identity,
+    _listener,
+    _service,
+    _service_process,
+)
 from agent_bus_mcp import _private_io as io
 from agent_bus_mcp._errors import ManagedError
 
@@ -107,6 +118,39 @@ def test_background_stop_refuses_unproven_receipt(spec, monkeypatch):
         failure = run(spec.root, "service", action, "--background", expected=2)
         assert failure["error"] == "running_probe_failed"
     assert not (spec.root / "health/serve.stop.request").exists()
+
+
+def test_fast_shutdown_during_stop_request_publication(spec, monkeypatch):
+    """Hold the final publication check until the listener has consumed the request."""
+    _enrollment.setup(spec, seat="grok", apply=True, offline=True)
+    root = spec.root
+    request = root / "health/serve.stop.request"
+    receipt = {"background_id": "a" * 32, "instance_id": "b" * 32}
+    io.persist(root / "health/serve.json", receipt)
+    exited = threading.Event()
+    digest = io.digest
+
+    def verify_after_signal(path):
+        if path == request:
+            assert exited.wait(5)
+        return digest(path)
+
+    def signal_self(pid, signum):
+        assert (pid, signum) == (os.getpid(), signal.SIGTERM)
+        io.remove(root / "health/serve.json")
+        exited.set()
+
+    server = SimpleNamespace(started=True, handle_exit=lambda sig, frame: signal_self(os.getpid(), sig))
+    process = SimpleNamespace(name=os.name, kill=signal_self, getpid=os.getpid)
+    monkeypatch.setattr(_service_process, "os", process)
+    monkeypatch.setattr(io, "digest", verify_after_signal)
+    monkeypatch.setattr(_background, "observe", lambda *_: receipt)
+    monkeypatch.setattr(_service, "_process", lambda _: "dead" if exited.is_set() else "live")
+    monkeypatch.setattr(_service, "_instance_evidence", lambda *args: True)
+    budget = _service.StopBudget(time.perf_counter() + 10, 10)
+    with _service_process.child_stop_monitor(root, receipt, server):
+        rc, result = _background.stop(root, _background.profile_at(root), budget)
+    assert rc == 0 and result["clean_stop"] and not request.exists()
 
 
 def test_pipx_requires_receipt_and_exact_launcher_bytes(tmp_path, monkeypatch):

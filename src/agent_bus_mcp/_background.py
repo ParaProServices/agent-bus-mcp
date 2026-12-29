@@ -102,7 +102,8 @@ def stop(root, profile, budget):
     require_background(receipt)
     match(receipt == service._read(root / "health/serve.json"))
     budget.observed("running")
-    budget.mutate(io.persist, root / "health/serve.stop.request", receipt)
+    request = root / "health/serve.stop.request"
+    budget.mutate(io.persist, request, receipt)
     while time.perf_counter() < budget.cutoff:
         if service._process(receipt) == "dead":
             budget.confirm()
@@ -110,6 +111,8 @@ def stop(root, profile, budget):
             if (service._instance_evidence(root, epoch, instance)
                     and service._valid_report(root, profile)
                     and not (root / "health/serve.json").exists()):
+                match(service._read(request) == receipt)
+                budget.mutate(io.remove, request)
                 return 0, service.envelope(
                     "stop", "stopped", epoch=epoch, changed=True, committed=True,
                     clean_stop=True, serve_instance_id=instance,

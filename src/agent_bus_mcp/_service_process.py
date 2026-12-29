@@ -293,8 +293,7 @@ def _background_monitor(root, receipt, server):
         while not finished.wait(0.1):
             if not server.started or not path.exists() or service._best_read(path) != receipt:
                 continue
-            with suppress(OSError, ManagedError):
-                service._unlink(path)
+            # The publisher may still be verifying the atomic write. It owns cleanup.
             # Never signal a PID obtained from disk. Only the matching server can
             # stop itself. On Windows SIGTERM would bypass lifespan shutdown.
             if os.name == "nt":
