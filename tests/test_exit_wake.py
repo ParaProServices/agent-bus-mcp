@@ -177,6 +177,13 @@ def _broadcast_line(ids, judged_clock):
     return f"2026-12-11T00:00:00Z [pid 1] worklist: {json.dumps(row)}"
 
 
+@pytest.mark.parametrize("line", ["no worklist", "worklist: {", "worklist: []"])
+def test_invalid_worklist_record_has_no_ids_or_trusted_clock(line):
+    assert ew.worklist_ids(line) is None
+    assert ew.broadcast_ids(line) is None
+    assert ew.broadcast_judged_clock(line) is ew._BAD_JUDGED_CLOCK
+
+
 def test_broadcast_id_1_gets_a_header_lookup(monkeypatch):
     """The first row of a new bus is id 1; its header lookup is since_id 0."""
     now = 1_000_000.0
@@ -433,6 +440,25 @@ def test_poll_sleep_is_capped_to_the_remaining_wait(tmp_path, monkeypatch):
     assert rc == ew.EXIT_MAX_WAIT
     assert fake.sleeps and max(fake.sleeps) <= 2.5
     assert fake.t <= 1000.0 + 2.5
+
+
+def test_legacy_lock_liveness_uses_numeric_pid(tmp_path, monkeypatch):
+    lock = tmp_path / "watch.lock"
+    lock.write_text("42\n", encoding="utf-8")
+    monkeypatch.setattr(ew, "_proc_ctime", lambda pid: 123 if pid == 42 else None)
+    assert ew.watcher_live(str(lock), "seat-a") == (True, "legacy lock pid 42")
+    lock.write_text("43\n", encoding="utf-8")
+    assert ew.watcher_live(str(lock), "seat-a") == (False, "legacy lock pid 43")
+
+
+def test_main_reports_handover_without_claiming_heartbeat(tmp_path, monkeypatch):
+    summaries = []
+    monkeypatch.setattr(ew, "acquire_instance_lock", lambda path: (False, None))
+    monkeypatch.setattr(ew, "_await_handover", lambda args, path: ew.EXIT_HANDOVER)
+    monkeypatch.setattr(ew, "print_exit_summary", lambda a, rc, rows: summaries.append((a.seat, rc, rows)))
+    assert ew.main(["--seat", "seat-a", "--bus-dir", str(tmp_path)]) == ew.EXIT_HANDOVER
+    assert summaries == [("seat-a", ew.EXIT_HANDOVER, [])]
+    assert not list(tmp_path.iterdir())
 
 
 def test_handover_sleep_is_capped_to_the_remaining_wait(tmp_path, monkeypatch):

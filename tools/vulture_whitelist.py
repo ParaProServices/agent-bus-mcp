@@ -50,7 +50,7 @@ BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
     ("src/agent_bus_mcp/exit_wake.py", "function", "wake_status", 60, "4e20cb4fa9fae9bf8b90948082b2cafa50150e73a21f5709e1bbb202a7043425"),
     ("src/agent_bus_mcp/exit_wake.py", "method", "_local_opener._NoRedirect.redirect_request", 60, "094ffe323bf27cdb2272c6981f5d714d9e7f1a05b72c8e8fdefed32c1c313660"),
     ("src/agent_bus_mcp/exit_wake.py", "variable", "_local_opener._NoRedirect.redirect_request.newurl", 100, "094ffe323bf27cdb2272c6981f5d714d9e7f1a05b72c8e8fdefed32c1c313660"),
-    ("src/agent_bus_mcp/exit_wake.py", "attribute", "_local_opener._DeadlineConnection.connect._create_connection", 60, "19593a202774f4f7dd5d3761ebc1049add2b290d62d7bca3d8cd5cfebbb68e52"),
+    ("src/agent_bus_mcp/exit_wake.py", "attribute", "_local_opener._DeadlineConnection.connect._create_connection", 60, "50f4cc899e5c850236a8164a07cb5b570c37da4b6be6d8735b13b1587b9cd3ae"),
     ("src/agent_bus_mcp/exit_wake.py", "method", "_local_opener._DeadlineHandler.http_open", 60, "da9c4c8fa8713c9efc73d52ef3ded65dc36b4dd40d407528ba4061c8aef135d3"),
     ("src/agent_bus_mcp/server.py", "function", "_probe_has_active_keys", 60, "c79f7777e66ff137793df8c7a72a713151697843aa716d0831eecfc1800e7932"),
     ("src/agent_bus_mcp/server.py", "function", "__getattr__", 60, "1e0d5cf1cd9a094fdaa2420769262ab2f50944d65375b530cd4adf334a54821d"),
