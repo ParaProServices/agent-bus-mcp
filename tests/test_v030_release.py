@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read-only release controls and operator-only staging and publication evidence."""
 
+import ast
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -139,7 +141,7 @@ def test_uncertain():
 def test_stale_version_and_wrong_argv():
     info = dict(
         name=release.PROJECT,
-        version="0.3.1",
+        version=release.VERSION,
         description="mcp-name: " + release.NAME,
         project_urls={"Repository": "https://github.com/" + release.REPO},
     )
@@ -153,7 +155,7 @@ def test_stale_version_and_wrong_argv():
     with pytest.raises(ValueError):
         release.project(doc, expected)
     case = dict(
-        argv=["uvx", "agent-bus-server@0.3.1"],
+        argv=["uvx", f"agent-bus-server@{release.VERSION}"],
         initialized=True,
         listed=True,
         seat="seat-a",
@@ -371,8 +373,8 @@ def test_release_is_bound_to_signed_gate_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: real_tree + "\n")
     dist_dir = tmp_path / "dist"
     dist_dir.mkdir()
-    whl_path = dist_dir / "agent_bus_server-0.3.1-py3-none-any.whl"
-    sdist_path = dist_dir / "agent_bus_server-0.3.1.tar.gz"
+    whl_path = dist_dir / release.WHEEL
+    sdist_path = dist_dir / release.SDIST
     whl_path.write_bytes(b"wheel-bytes")
     sdist_path.write_bytes(b"sdist-bytes")
     (dist_dir / "server.json").write_bytes((Path(release.__file__).resolve().parents[1] / "server.json").read_bytes())
@@ -473,23 +475,78 @@ def jobs(name):
     return found
 
 
+def run_scripts(text):
+    """The shell text of every `run:` step: its own line plus the more deeply indented block."""
+    scripts, key = [], None
+    for line in text.splitlines():
+        indent = len(line) - len(line.lstrip())
+        if key is not None and (not line.strip() or indent > key):
+            scripts[-1] += "\n" + line
+            continue
+        key = None
+        bare = line.lstrip()
+        if bare.startswith(("run: ", "- run: ")):
+            key = indent + bare.index("run: ")
+            scripts.append(bare.split("run: ", 1)[1])
+    return scripts
+
+
 def have_workflows():
     if not WORKFLOWS.is_dir():
         pytest.skip("workflows are checked from the source tree")
 
 
-def test_write_jobs_refuse_a_rerun():
-    """M-12: every job holding a write permission checks the run attempt before anything else."""
+def create_environment():
+    """Every environment variable read by `release_verify.py --create`, followed through its calls."""
+    main = ast.parse(inspect.getsource(release.main))
+    branch, = [n for n in ast.walk(main) if isinstance(n, ast.If) and ast.unparse(n.test) == "args.create"]
+    pending, seen, reads = [(node, release.main) for node in branch.body], set(), set()
+    while pending:
+        tree, owner = pending.pop()
+        for node in ast.walk(tree):
+            text = ast.unparse(node) if isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)) else ""
+            if isinstance(node, ast.Subscript) and text.startswith("os.environ["):
+                reads.add(ast.literal_eval(node.slice))
+            elif isinstance(node, ast.Call) and text.startswith(("os.environ.get(", "os.getenv(")):
+                reads.add(ast.literal_eval(node.args[0]))
+            elif isinstance(node, ast.Name):
+                called = owner.__globals__.get(node.id)
+                if inspect.isfunction(called) and called not in seen:
+                    seen.add(called)
+                    # Only this repository's own helpers; the standard library is out of scope.
+                    if Path(inspect.getsourcefile(called)).parent == Path(release.__file__).parent:
+                        pending.append((ast.parse(inspect.getsource(called)), called))
+    assert {release.manifest, release.inventory, release.sbom} <= seen
+    return reads
+
+
+def test_build_job_sets_what_the_manifest_step_reads():
+    have_workflows()
+    reads = create_environment()
+    assert {"SOURCE_SHA", "GITHUB_RUN_ID"} <= reads
+    header = jobs("publish.yml")["validate-and-build"].split("    steps:\n", 1)[0]
+    block = header.split("    env:\n", 1)[1]
+    provided = {line.split(":")[0].strip() for line in block.splitlines() if line.startswith("      ")}
+    # The runner sets GITHUB_* itself; everything else must come from the job.
+    assert {name for name in reads if not name.startswith("GITHUB_")} <= provided
+    assert "      SOURCE_SHA: ${{ github.sha }}\n" in block
+
+
+def test_pypi_upload_refuses_a_rerun_and_registry_can_repeat():
+    """M-12: a PyPI upload runs once. Registry publication accepts an identical version instead."""
     have_workflows()
     release_jobs = jobs("publish.yml")
     guard = '      - name: Refuse a re-run of a write job\n        run: test "$GITHUB_RUN_ATTEMPT" = 1\n'
     writers = {name for name, body in release_jobs.items() if ": write" in body.split("steps:\n")[0]}
-    assert {"draft", "pypi", "registry", "promote"} <= writers
-    for name in sorted(writers):
-        steps = release_jobs[name].split("    steps:\n", 1)[1]
-        assert steps.startswith(guard), name
-    for name in ("attest", "draft", "pypi", "registry", "promote", "stage", "registry-staging"):
-        assert release_jobs[name].count(guard) == 1, name
+    assert writers == {"publish-pypi", "publish-registry"}
+    steps = release_jobs["publish-pypi"].split("    steps:\n", 1)[1]
+    assert steps.startswith(guard) and steps.count(guard) == 1
+    registry = release_jobs["publish-registry"]
+    assert "GITHUB_RUN_ATTEMPT" not in registry
+    assert "mcp-publisher publish --skip-existing\n" in registry
+    # id-token: write is granted ONLY to the publish jobs.
+    id_token_jobs = {name for name, body in release_jobs.items() if "id-token: write" in body}
+    assert id_token_jobs == {"publish-pypi", "publish-registry"}
 
 
 def test_workflow_network_and_ordering_controls():
@@ -499,20 +556,24 @@ def test_workflow_network_and_ordering_controls():
         for line in text.splitlines():
             if "curl " in line:
                 assert "curl --max-time 30 " in line, (name, line.strip())
+    publish_text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
+    assert "types: [published]" in publish_text
+    # Release text reaches a shell only through the environment, so no script has an expression.
+    scripts = run_scripts(publish_text)
+    assert len(scripts) == publish_text.count(" run: ") and any("mcp-publisher publish" in s for s in scripts)
+    assert not [script for script in scripts if "${{" in script]
     release_jobs = jobs("publish.yml")
-    qualify = release_jobs["qualify"]
-    # L-20: the ledger says previous == "qualified", so the matrix runs before it is read.
-    assert qualify.index("tools/run_matrix.py") < qualify.index("Check signed authorization ledger")
-    assert 'mv ledger.json' not in qualify and "LEDGER: ${{ runner.temp }}/ledger.json" in qualify
-    for name in ("qualify", "promote"):
-        body = release_jobs[name]
-        assert body.index("--name signed-evidence") < body.index("Check signed authorization ledger"), name
-        assert "GATE_EVIDENCE: ${{ runner.temp }}/gate" in body, name
-    # L-17: the draft is checked to be the v0.3.1 draft for this source before it is published.
-    promote = release_jobs["promote"]
-    check = """jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.1" and .target_commitish==$sha'"""
-    assert promote.index(check) < promote.index("--method PATCH")
-    assert "--dir bundle/payload --observations" in release_jobs["reconcile"]
+    validate = release_jobs["validate-and-build"]
+    assert "git merge-base --is-ancestor" in validate
+    assert "tools/verify_release_version.py" in validate
+    assert "tools/verify_distribution.py" in validate
+    assert "tools/privacy_guard.py" in validate
+    verify_install = release_jobs["verify-install"]
+    assert '"$RUNNER_TEMP/cold/bin/agent-bus-server" --version' in verify_install
+    assert "WHEEL_SHA256: ${{ needs.validate-and-build.outputs.wheel_sha256 }}" in verify_install
+    compared = verify_install.index('test "$published" = "$WHEEL_SHA256"')
+    assert ".digests.sha256" in verify_install[:compared]
+    assert compared < verify_install.index("/cold/bin/pip")
     oracle = jobs("protected-gate.yml")["oracle-isolated"]
     assert 'tools/receipts.py schema-rows --work "$T03_WORK" --out raw/t03-schema-rows.json' in oracle
     assert "raw/*.json" in oracle

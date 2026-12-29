@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from importlib import metadata
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -19,12 +20,14 @@ from verify_distribution import wheel_record_projection_sha256
 REPO = "ParaProServices/agent-bus-mcp"
 PROJECT = "agent-bus-server"
 NAME = "io.github.ParaProServices/agent-bus-server"
-VERSION = "0.3.1"
+VERSION = tomllib.loads(
+    (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+)["project"]["version"]
 TAG = "v" + VERSION
 WORKFLOW = REPO + "/.github/workflows/publish.yml"
 CODEQL_WORKFLOW = REPO + "/.github/workflows/codeql.yml"
-WHEEL = "agent_bus_server-0.3.1-py3-none-any.whl"
-SDIST = "agent_bus_server-0.3.1.tar.gz"
+WHEEL = f"agent_bus_server-{VERSION}-py3-none-any.whl"
+SDIST = f"agent_bus_server-{VERSION}.tar.gz"
 DISTS = {WHEEL, SDIST}
 PHASES = ("stage", "prepare", "pypi", "registry", "promote", "reconcile")
 PRIOR = {
