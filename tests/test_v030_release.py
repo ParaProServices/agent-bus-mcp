@@ -559,6 +559,9 @@ def test_workflow_network_and_ordering_controls():
     assert "tools/verify_release_version.py" in validate
     assert "tools/verify_distribution.py" in validate
     assert "tools/privacy_guard.py" in validate
+    # A package that cannot start never reaches the upload job.
+    assert '"$RUNNER_TEMP/smoke/bin/agent-bus-server" --version' in validate
+    assert '"$RUNNER_TEMP/smoke/bin/agent-bus-mcp" --help' in validate
     verify_install = release_jobs["verify-install"]
     assert '"$RUNNER_TEMP/cold/bin/agent-bus-server" --version' in verify_install
     assert "WHEEL_SHA256: ${{ needs.validate-and-build.outputs.wheel_sha256 }}" in verify_install
@@ -583,3 +586,32 @@ def test_codeowners_protect_the_gate_paths():
     owned = {row[0] for row in rows}
     assert {"/.github/", "/tools/", "/tests/contracts/"} <= owned
     assert all(len(row) >= 2 and all(owner.startswith("@") for owner in row[1:]) for row in rows)
+
+
+def test_version_is_the_same_on_every_surface(tmp_path):
+    """A pull request that changes the version in one place only fails here, before any tag exists."""
+    import verify_release_version as parity
+
+    root = Path(release.__file__).resolve().parents[1]
+    # The installed test layout has no src; the matrix runner accepts only known skip reasons.
+    if not (root / "src").is_dir():
+        pytest.skip("workflows are checked from the source tree")
+    assert parity.verify_release_version(root, release.TAG) == []
+    assert parity.main(["--tag", "v99.0.0", "--repo-root", str(root)]) == 1
+    for tag in (release.VERSION, release.TAG + "rc1", release.TAG + ";id"):
+        assert parity.verify_release_version(root, tag), tag
+    surfaces = ("pyproject.toml", "src/agent_bus_mcp/__init__.py", "server.json", "CITATION.cff", "README.md")
+    for name in surfaces:
+        copy = tmp_path / name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes((root / name).read_bytes())
+    assert parity.verify_release_version(tmp_path, release.TAG) == []
+    for name in surfaces:
+        copy = tmp_path / name
+        original = copy.read_text(encoding="utf-8")
+        copy.write_text(original.replace(release.VERSION, "98.7.6", 1), encoding="utf-8")
+        assert parity.verify_release_version(tmp_path, release.TAG), name
+        copy.write_text(original, encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8") + "\nuvx agent-bus-server@98.7.6\n", encoding="utf-8")
+    assert "98.7.6" in parity.verify_release_version(tmp_path, release.TAG)[0]
