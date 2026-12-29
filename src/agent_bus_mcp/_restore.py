@@ -355,7 +355,7 @@ def _component(path, key):
 def _quiescent(root):
     for name in ("maintenance", "repair", "rotation"):
         match(not (root / "journal" / (name + ".json")).exists())
-    check(schema.preflight(root / "bus.db") == schema.SCHEMA_VERSION)
+    check(schema.preflight(root / "bus.db") in schema.MANAGED_VERSIONS)
     with schema.inspect(root / "bus.db") as c:
         profile = paths.profile(root, schema.epoch_of(c))
     return profile
@@ -377,7 +377,7 @@ def backup(root, out, *, apply=False, allow_coordinator_device_drift=False):
         ids, report = verify_store(root, profile)
         io.private(out)
         check(not any(out.iterdir()))
-        schema.snapshot(root / "bus.db", out / "bus.db")
+        image = schema.snapshot(root / "bus.db", out / "bus.db")
         files = [_component(out / "bus.db", "bus.db")]
         for key, path in _components(root, profile):
             dest = io.relative(out, key)
@@ -402,7 +402,7 @@ def backup(root, out, *, apply=False, allow_coordinator_device_drift=False):
                 utc=_now().isoformat(),
                 generation=profile["listener"],
                 bus_epoch=profile["bus_epoch"],
-                user_version=schema.SCHEMA_VERSION,
+                user_version=image["user_version"],
                 registry_revision=io.digest(out / "auth/auth_keys.json"),
                 checkpoint_head=report["head"],
                 ids=ids,
@@ -420,7 +420,7 @@ def _verify(root, path, inventory):
     m = io.read(path)
     check(
         m["v"] == 1
-        and m["user_version"] in (schema.LEGACY_MANAGED_VERSION, schema.SCHEMA_VERSION)
+        and m["user_version"] in schema.MANAGED_VERSIONS
         and m["export_id"] == folder.name
     )
     rows = m["files"]
@@ -572,7 +572,7 @@ def _seat_dirs(epoch_dir):
         return seats
 
 
-def _lock_old_coordinator(locks, root, epoch_dir):
+def lock_coordinator(locks, root, epoch_dir):
     barrier = coord.barrier_lock_path(root)
     if barrier.exists():
         locks.enter_context(io.lease_retry(barrier, deadline=time.perf_counter() + 0.15, create_file=False))
@@ -1022,7 +1022,7 @@ def _restore_coordinator(root, folder, ticket, entry, disposition):
     epoch_dir = coord.coordinator_root(root) / coord.epoch16(old) if old else None
     archive_dir = io.relative(root, f"archives/{entry['archive_id']}")
     with ExitStack() as locks:
-        seats = _lock_old_coordinator(locks, root, epoch_dir)
+        seats = lock_coordinator(locks, root, epoch_dir)
         if entry["phase"] == "quarantining_coordinator":
             _run_quarantine(root, ticket, entry, seats)
         if entry["phase"] == "awaiting_disposition":

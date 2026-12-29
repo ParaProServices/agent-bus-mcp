@@ -15,6 +15,7 @@ from ._errors import Evidence, Exit, ManagedError, check
 BUILD = f"agent-bus-server {__version__}"
 SCHEMA_VERSION = 2
 LEGACY_MANAGED_VERSION = 1
+MANAGED_VERSIONS = (LEGACY_MANAGED_VERSION, SCHEMA_VERSION)
 ALLOWED_BUILDS_RE = re.compile(r"^agent-bus-server (\d+)\.(\d+)\.(\d+)$")
 _ALLOWED_VERSION_TUPLES = frozenset({(0, 3, 0), (0, 3, 1), (0, 4, 0), (1, 0, 0)})
 _META = "CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -222,7 +223,7 @@ def metadata(epoch, *, version=SCHEMA_VERSION):
 
 def epoch_of(conn):
     uv = conn.execute("PRAGMA user_version").fetchone()[0]
-    check(uv in (LEGACY_MANAGED_VERSION, SCHEMA_VERSION))
+    check(uv in MANAGED_VERSIONS)
     meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
     epoch = meta.get("bus_epoch", "")
     created = build_version(meta.get("created_by"))

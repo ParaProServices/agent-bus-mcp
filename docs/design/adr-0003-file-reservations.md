@@ -82,6 +82,8 @@ Four MCP tools are registered in `ALL_SEAT_TOOLS` (`_bus/registry.py`) and there
 - `release_lease(agent, lease_id=None, path="", workspace="default", is_prefix=None, reason="")` — holder or `bus`-scoped principal with `admin` or `operator` role; unauthorized callers receive `forbidden_lease_release` and record an `auth_audit` alarm.
 - `list_leases(agent="", workspace="", holder_seat="", path_prefix="", include_expired=False, limit=100)` — bounded by `AGENT_BUS_READ_BYTE_BUDGET` and `limit <= 200`.
 
+**Audit and storage admission:** `acquire_lease`, `renew_lease` and `release_lease` are in `_write_admission.MUTATING_TOOLS`. They are refused with `storage_blocked` while the store is latched, and every authenticated call records an `auth_audit` row, including invalid, not-found and quota refusals.
+
 **Strict scope exclusions:**
 - **Excluded from `FACADE_SCOPE_TOOLS`** (`_bus/registry.py`): external `facade` keys (`ext-*`) cannot mint or call any lease tool.
 - **Excluded from `POLLER_ALLOWED_TOOLS`**: wake pollers cannot read or mutate leases.
@@ -93,7 +95,13 @@ Four MCP tools are registered in `ALL_SEAT_TOOLS` (`_bus/registry.py`) and there
 1. `SCHEMA_VERSION` advances from `1` to `2` (`PRAGMA user_version = 2`, `bus_meta.schema_version = "2"`).
 2. **Legacy v0 and v1 upgrades:** `_schema.migrate()` upgrades both unmanaged v0 (`user_version = 0`) and v0.3.x managed v1 (`user_version = 1`) databases to v2 in a staged atomic swap, creating `file_leases` and its indexes while preserving `bus_epoch`, `created_by`, and all existing messages, receipts, presence, `auth_audit`, and `auth_alerts` rows.
 3. **Fail-closed future guard:** Databases with `PRAGMA user_version > 2` continue to fail closed with `Evidence.SCHEMA_TOO_NEW`.
-4. **Backup & restore:**
-   - `_restore.backup()` records the live `user_version` (`2`) in `manifest.json`.
+4. **Recovery before upgrade:** Offline recovery (`admin verify-audit --resume --apply`), backup and restore accept managed v1 and v2 stores, so a v1 store that was not stopped cleanly can be recovered and then upgraded. Any other version is refused.
+5. **Wake coordinators:** The swap gives `bus.db` a new file identity, which every seat coordinator records as `coordinator_meta.bus_db_id`. The upgrade therefore:
+   - takes `.maintenance.lock`, `.generation.lock`, the epoch barrier and each seat's writer and waiter locks first, and refuses with a conflict while a wake process is live;
+   - writes an `upgrade` ticket to `journal/maintenance.json` with the identity of the file about to be replaced, and removes it again if the migration fails before the swap;
+   - after the swap, moves only coordinators whose complete identity matches the replaced file. Foreign, tampered, quarantined or corrupt records stay unchanged and refused, and are reported as `coordinator_not_rebound`;
+   - removes the ticket last. While it exists, other commands refuse the store, and repeating `init --apply` resumes from either side of the swap.
+6. **Backup & restore:**
+   - `_restore.backup()` records the live `user_version` (`1` or `2`) in `manifest.json`.
    - `_restore._verify()` accepts both legacy v1 (`user_version = 1`) and v2 (`user_version = 2`) manifests so pre-upgrade backups remain restorable.
    - Restoring any backup upgrades the staged database to v2 and marks any un-released `file_leases` rows as `released_at = now, release_reason = 'restore_invalidated'` so historical snapshots never wedge active seats.
