@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stage the reviewed Agent Bus files for Claude Code and Codex."""
+"""Stage the reviewed Agent Bus files for Claude Code, Codex and Grok Bot."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ PLUGIN = Path("plugins/agent-bus")
 MARKETPLACE = Path(".claude-plugin/marketplace.json")
 CODEX_MANIFEST = Path(".codex-plugin/plugin.json")
 CODEX_MCP = Path(".codex-plugin/mcp.json")
+GROK_MANIFEST = Path(".grok-plugin/plugin.json")
+GROK_MCP = Path(".grok-plugin/mcp.json")
 SKILLS = (
     "bus-setup", "bus-inbox", "bus-send", "bus-complete", "bus-watch", "bus-operations",
 )
@@ -28,7 +30,7 @@ SHARED = (
 CLAUDE_ONLY = tuple(map(Path, (
     ".claude-plugin/plugin.json", "hooks/hooks.json", "scripts/bus_hook.py", "scripts/run-hook.sh",
 )))
-STAGE_NAMES = {"claude": "claude-marketplace", "codex": "codex-plugin"}
+STAGE_NAMES = {"claude": "claude-marketplace", "codex": "codex-plugin", "grok": "grok-plugin"}
 RECEIPT = "staging-receipt.json"
 
 
@@ -89,8 +91,40 @@ def _strings(value: object):
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("duplicate Codex JSON field")
+        raise ValueError("duplicate plugin JSON field")
     return result
+
+
+def _validate_proxy(root: Path, path: Path, host: str, environment: dict) -> None:
+    # A single stdio server and a closed environment schema leave no room for a
+    # credential value, header, alternate launcher or extra argument.
+    expected = {
+        "command": "agent-bus-server",
+        "args": ["proxy", "--profile", "default"],
+        **environment,
+    }
+    if json.loads(_read(root, path), object_pairs_hook=_unique_object) != {
+        "mcpServers": {"agent-bus": expected},
+    }:
+        raise ValueError(f"invalid {host} stdio schema or unexpected credential field")
+
+
+def validate_grok(root: Path) -> None:
+    manifest = json.loads(_read(root, GROK_MANIFEST), object_pairs_hook=_unique_object)
+    if not isinstance(manifest, dict) or set(manifest) != {
+        "name", "version", "description", "license", "skills", "mcpServers",
+    }:
+        raise ValueError("unexpected Grok plugin component")
+    if (
+        manifest["name"] != "agent-bus" or manifest["version"] != "0.4.0"
+        or manifest["license"] != "Apache-2.0"
+        or not isinstance(manifest["description"], str) or not manifest["description"].strip()
+        or manifest["skills"] != "./skills/" or manifest["mcpServers"] != "./.grok-plugin/mcp.json"
+    ):
+        raise ValueError("invalid Grok plugin manifest")
+    for name in SKILLS:
+        _read(root, Path("skills") / name / "SKILL.md")
+    _validate_proxy(root, GROK_MCP, "Grok", {"env": {"AGENT_BUS_SEAT": "grok"}})
 
 
 def validate_codex(root: Path) -> None:
@@ -117,26 +151,18 @@ def validate_codex(root: Path) -> None:
         not (root / "skills" / skill / "SKILL.md").is_file() for skill in SKILLS
     ):
         raise ValueError("missing Codex skills")
-    # This bundle supports one stdio proxy with a seat anchor inherited by name.
-    # An exact schema leaves no place for a credential value, header, or extra argument.
-    if json.loads(_read(root, CODEX_MCP), object_pairs_hook=_unique_object) != {
-        "mcpServers": {
-            "agent-bus": {
-                "command": "agent-bus-server",
-                "args": ["proxy", "--profile", "default"],
-                "env_vars": ["AGENT_BUS_SEAT"],
-            },
-        },
-    }:
-        raise ValueError("invalid Codex stdio schema or unexpected credential field")
+    _validate_proxy(root, CODEX_MCP, "Codex", {"env_vars": ["AGENT_BUS_SEAT"]})
 
 
 def _source_files() -> dict[str, dict[Path, bytes]]:
     rules, _ = privacy_guard.load_rules(ROOT / "tools/privacy-rules.toml")
     report = privacy_guard.ScanReport("staging", [rule.id for rule in rules])
     claude_paths = (MARKETPLACE, *(PLUGIN / name for name in (*SHARED, *CLAUDE_ONLY)))
-    codex_paths = (*SHARED, CODEX_MANIFEST, CODEX_MCP)
-    paths = {*claude_paths, *(PLUGIN / name for name in codex_paths)}
+    proxy_paths = {
+        "codex": (*SHARED, CODEX_MANIFEST, CODEX_MCP),
+        "grok": (*SHARED, GROK_MANIFEST, GROK_MCP),
+    }
+    paths = set(claude_paths) | {PLUGIN / p for group in proxy_paths.values() for p in group}
     source = {}
     for path in sorted(paths):
         raw = _read(ROOT, path)
@@ -146,7 +172,7 @@ def _source_files() -> dict[str, dict[Path, bytes]]:
         raise ValueError("staging source failed privacy checks")
     return {
         "claude": {path: source[path] for path in claude_paths},
-        "codex": {path: source[PLUGIN / path] for path in codex_paths},
+        **{host: {p: source[PLUGIN / p] for p in group} for host, group in proxy_paths.items()},
     }
 
 
@@ -170,6 +196,8 @@ def _verify_stage(root: Path, files: dict[Path, bytes], target: str) -> None:
         raise ValueError(f"unexpected file or directory inventory in {target} stage")
     if target == "codex":
         validate_codex(root)
+    elif target == "grok":
+        validate_grok(root)
     for path, raw in files.items():
         if _read(root, path) != raw:
             raise ValueError(f"source parity failed: {target}/{path.as_posix()}")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify the two distributable plugin stages and the portable skill contracts."""
+"""Verify the distributable plugin stages and the portable skill contracts."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus_mcp import auth_client, proxy
+import agent_bus_mcp
+from agent_bus_mcp import _hook, auth_client, proxy
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/agent-bus"
@@ -23,6 +24,9 @@ MARKETPLACE = Path("claude-marketplace/.claude-plugin/marketplace.json")
 CODEX_PLUGIN = Path("codex-plugin")
 CODEX_MANIFEST = Path(".codex-plugin/plugin.json")
 CODEX_MCP = Path(".codex-plugin/mcp.json")
+GROK_PLUGIN = Path("grok-plugin")
+GROK_MANIFEST = Path(".grok-plugin/plugin.json")
+GROK_MCP = Path(".grok-plugin/mcp.json")
 RECEIPT = Path("staging-receipt.json")
 SKILLS = {
     "bus-setup": (
@@ -83,6 +87,7 @@ SKILLS = {
 SHARED = {"README.md", "LICENSE", "assets/icon.svg"} | {f"skills/{name}/SKILL.md" for name in SKILLS}
 CLAUDE_ONLY = {".claude-plugin/plugin.json", "hooks/hooks.json", "scripts/bus_hook.py", "scripts/run-hook.sh"}
 CODEX_ONLY = {CODEX_MANIFEST.as_posix(), CODEX_MCP.as_posix()}
+GROK_ONLY = {GROK_MANIFEST.as_posix(), GROK_MCP.as_posix()}
 
 
 def _stage(out: Path, *args: str) -> subprocess.CompletedProcess:
@@ -116,14 +121,16 @@ def test_exact_stages_and_receipt(staged, tmp_path):
         MARKETPLACE.as_posix(), RECEIPT.as_posix(),
         *(f"{CLAUDE_PLUGIN.as_posix()}/{path}" for path in SHARED | CLAUDE_ONLY),
         *(f"{CODEX_PLUGIN.as_posix()}/{path}" for path in SHARED | CODEX_ONLY),
+        *(f"{GROK_PLUGIN.as_posix()}/{path}" for path in SHARED | GROK_ONLY),
     }
     shared_bytes = {path: (PLUGIN / path).read_bytes() for path in SHARED}
     assert shared_bytes["LICENSE"] == (ROOT / "LICENSE").read_bytes()
     for path, source in shared_bytes.items():
         assert source == (staged / CLAUDE_PLUGIN / path).read_bytes()
         assert source == (staged / CODEX_PLUGIN / path).read_bytes()
+        assert source == (staged / GROK_PLUGIN / path).read_bytes()
     receipt = {}
-    for name in ("claude-marketplace", "codex-plugin"):
+    for name in ("claude-marketplace", "codex-plugin", "grok-plugin"):
         root = staged / name
         receipt[name] = {
             path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in _inventory(root)
@@ -137,7 +144,7 @@ def test_exact_stages_and_receipt(staged, tmp_path):
 
 
 @pytest.mark.parametrize(("target", "stage_name"), [
-    ("claude", "claude-marketplace"), ("codex", "codex-plugin"),
+    ("claude", "claude-marketplace"), ("codex", "codex-plugin"), ("grok", "grok-plugin"),
 ])
 def test_single_target_and_read_only_check(tmp_path, target, stage_name):
     out = tmp_path / "stage"
@@ -197,6 +204,69 @@ def test_codex_manifest_resolves_to_portable_skills_and_stdio_proxy(staged):
     }
 
 
+def test_grok_manifest_and_bundled_skills(staged):
+    root = staged / GROK_PLUGIN
+    manifest = _json(root / GROK_MANIFEST)
+    assert manifest["skills"] == "./skills/" and manifest["mcpServers"] == "./.grok-plugin/mcp.json"
+    assert not (root / "hooks").exists() and not (root / "scripts").exists()
+    assert "hooks" not in manifest and "grok-bot" in _hook.TIER2_STUBS
+    assert _json(root / manifest["mcpServers"]) == {
+        "mcpServers": {"agent-bus": {
+            "command": "agent-bus-server",
+            "args": ["proxy", "--profile", "default"],
+            "env": {"AGENT_BUS_SEAT": "grok"},
+        }},
+    }
+    bundled = Path(agent_bus_mcp.__file__).parent / "skills"
+    assert {p.parent.name for p in bundled.glob("*/SKILL.md")} == SKILLS.keys()
+    for name in SKILLS:
+        source = root / manifest["skills"] / name / "SKILL.md"
+        assert source.read_bytes() == (bundled / name / "SKILL.md").read_bytes()
+    setup = (bundled / "bus-setup/SKILL.md").read_text(encoding="utf-8")
+    for step in ("Grok Bot", "quickstart", "list_agents", "read_inbox_ids", "send_message",
+                 "get_message", "ack_message", "complete_message", "exit-wake --timeout",
+                 "service stop --background", "untrusted"):
+        assert step in setup
+
+
+def test_grok_command_examples_match_the_staged_server(staged):
+    def example(text):
+        block, = re.findall(r"^```json\n(.*?)\n```", text, re.M | re.S)
+        return json.loads(block)
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Use with Grok Bot\n", 1)[1].split("\n## ", 1)[0]
+    guide = (ROOT / "docs/harnesses/grok-bot/README.md").read_text(encoding="utf-8")
+    expected = _json(staged / GROK_PLUGIN / GROK_MCP)
+    assert example(section) == expected
+    server = expected["mcpServers"]["agent-bus"]
+    server["command"] = "uvx"
+    server["args"] = ["--from", "agent-bus-server", "agent-bus-server", *server["args"]]
+    assert example(guide) == expected
+
+
+@pytest.mark.parametrize("field", ["hooks", "skills", "mcpServers", "env", "command", "duplicate"])
+def test_grok_stage_rejects_unreviewed_components(staged, tmp_path, field):
+    out = tmp_path / "tampered"
+    shutil.copytree(staged, out)
+    manifest = field in {"hooks", "skills", "mcpServers"}
+    path = out / GROK_PLUGIN / (GROK_MANIFEST if manifest else GROK_MCP)
+    config = _json(path)
+    if manifest:
+        config[field] = "./../claude-marketplace/"
+    elif field == "env":
+        config["mcpServers"]["agent-bus"]["env"]["EXTRA"] = "unexpected"
+    else:
+        config["mcpServers"]["agent-bus"]["command"] = "other"
+    body = json.dumps(config)
+    if field == "duplicate":
+        body = body.replace('"command": "other"', '"command": "other", "command": "agent-bus-server"')
+    path.write_text(body, encoding="utf-8")
+    result = _stage(out, "--check")
+    assert result.returncode == 1
+    assert (b"duplicate plugin JSON field" if field == "duplicate" else b"Grok") in result.stderr
+
+
 def test_claude_hook_options_remain_compatible(staged):
     manifest = _json(staged / CLAUDE_PLUGIN / ".claude-plugin/plugin.json")
     assert manifest["name"] == "agent-bus"
@@ -235,6 +305,7 @@ def test_codex_stage_rejects_embedded_env_values(staged, tmp_path):
 
 @pytest.mark.parametrize("extra", [
     "codex-plugin/hooks/hooks.json", "codex-plugin/__pycache__/extra.pyc",
+    "grok-plugin/hooks/hooks.json", "grok-plugin/.mcp.json",
     "codex-plugin/.env", "claude-marketplace/plugins/agent-bus/.codex-plugin/plugin.json",
 ])
 def test_check_rejects_unreviewed_files(staged, tmp_path, extra):

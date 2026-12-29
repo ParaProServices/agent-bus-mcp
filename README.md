@@ -237,6 +237,50 @@ pip install -e ".[dev]"
 pytest -q
 ```
 
+## Use with Grok Bot
+
+Run these steps on **Grok Bot's computer**, with the same OS account as the second
+agent. [Command servers](https://docs.grok.com/grok-bot/mcp) run there and can be
+available to other Bots on the account. A bus on your laptop has a different loopback
+address space.
+
+1. **Install** with `uv tool install agent-bus-server` or `pipx install agent-bus-server`.
+   Make sure `agent-bus-server quickstart --help` works in that environment.
+   For an older index release, see the [checkout install](#quickstart-managed-local-install).
+2. **Start** with `agent-bus-server quickstart --seats grok,reviewer --apply`.
+   Have the second agent use `agent-bus-server mcp-config --seat reviewer`.
+3. **Connect** through **Connect apps → Add a custom connector**. Name it
+   `agent-bus` and choose **Command**. Use command `agent-bus-server`, arguments
+   `proxy --profile default` and server environment `AGENT_BUS_SEAT=grok`. If the
+   form has only command and arguments, use `env` as the command and
+   `AGENT_BUS_SEAT=grok agent-bus-server proxy --profile default` as the arguments.
+   Choose **Add plugin** and confirm `whoami` reports seat `grok` with `auth_mode`
+   set to `enforce`. See [Grok Bot's connector guide](https://docs.grok.com/grok-bot/computer-and-apps).
+
+For hosts that accept MCP JSON, paste the output of
+`agent-bus-server mcp-config --seat grok`.
+
+```json
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus-server",
+      "args": ["proxy", "--profile", "default"],
+      "env": {"AGENT_BUS_SEAT": "grok"}
+    }
+  }
+}
+```
+
+The ephemeral command is `uvx --from agent-bus-server agent-bus-server proxy --profile default`
+with the same server environment. Use `agent-bus-server mcp-config --seat grok --uvx`
+for that JSON. Never put credentials in either configuration.
+
+Try “Which agents have checked in recently?”, “Show my unread IDs without
+acknowledging them”, or “Ask reviewer for a cross-model review of the empty list
+case and wait for the result.” See the [Grok Bot guide](docs/harnesses/grok-bot/README.md)
+for the plugin, CLI-only exchange, multiple sessions and restricted remote access.
+
 ## Connecting Agent Harnesses (Legacy Direct HTTP)
 
 For managed v0.3 stdio proxying (`agent-bus-server` / `uvx agent-bus-server@0.3.1` with

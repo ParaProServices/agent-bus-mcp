@@ -168,3 +168,46 @@ def test_installed_cli_exchange(bus):
     again = bus.cli("quickstart", "--seats", "grok,reviewer", "--apply")
     assert again["running"] and not again["enroll"]
     assert bus.cli("read", "--id", str(mid), seat="grok")["message"]["result"] == "Covered"
+
+
+def _mcp(bus, server, tool, **arguments):
+    """Negotiate stdio, list tools and make one call through the configured proxy."""
+    assert server["command"] == NAME
+    request = dict(jsonrpc="2.0", id=3, method="tools/call", params=dict(name=tool, arguments=arguments))
+    data = b"\n".join([*frames().splitlines()[:3], json.dumps(request).encode()]) + b"\n"
+    raw = bus.execute([bus.program[0], *server["args"]], seat=server["env"]["AGENT_BUS_SEAT"], data=data)
+    results = {reply["id"]: reply["result"] for reply in map(json.loads, raw.splitlines())}
+    assert results[0]["protocolVersion"] == "2025-06-18"
+    assert tool in {entry["name"] for entry in results[2]["tools"]}
+    result = results[3].get("structuredContent") or json.loads(results[3]["content"][0]["text"])
+    assert result["ok"] is True
+    return result
+
+
+def test_installed_grok_mcp_exchange(bus):
+    plugin = Path(__file__).resolve().parents[1] / "plugins/agent-bus/.grok-plugin/mcp.json"
+    config = json.loads(plugin.read_bytes())
+    assert bus.cli("mcp-config", "--seat", "grok")["config"] == config
+    grok = config["mcpServers"]["agent-bus"]
+    peer = bus.cli("mcp-config", "--seat", "reviewer")["config"]["mcpServers"]["agent-bus"]
+    for server, seat in ((grok, "grok"), (peer, "reviewer")):
+        identity = _mcp(bus, server, "whoami")
+        assert identity["auth_mode"] == "enforce" and identity["seat"] == seat
+        _mcp(bus, server, "ping", agent=seat)
+    agents = _mcp(bus, grok, "list_agents")["agents"]
+    assert {entry["agent"] for entry in agents if entry["recent"]} >= {"grok", "reviewer"}
+    task = _mcp(bus, grok, "send_message", from_agent="grok", to_agent="reviewer",
+                subject="Review", body="Check the empty list case.", notify_on_complete=True)
+    mid = task["message_id"]
+    assert _mcp(bus, peer, "read_inbox_ids", agent="reviewer")["ids"] == [mid]
+    received = _mcp(bus, peer, "get_message", agent="reviewer", message_id=mid)["message"]
+    assert received["from_agent"] == "grok" and received["body"] == "Check the empty list case."
+    assert _mcp(bus, peer, "ack_message", agent="reviewer", message_id=mid)["newly_acked"]
+    done = _mcp(bus, peer, "complete_message", agent="reviewer", message_id=mid, result="Covered")
+    assert done["completed"] and done["notified"]
+    notice = done["completion_notice_id"]
+    assert _mcp(bus, grok, "read_inbox_ids", agent="grok")["ids"] == [notice]
+    row = _mcp(bus, grok, "get_message", agent="grok", message_id=mid)["message"]
+    assert row["done"] and row["done_by"] == "reviewer" and row["result"] == "Covered"
+    assert row["completion_notice_id"] == notice
+    assert _mcp(bus, grok, "ack_message", agent="grok", message_id=notice)["newly_acked"]

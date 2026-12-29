@@ -33,7 +33,7 @@ MAX_LISTED_IDS = 20
 TIER1_HARNESSES = frozenset(
     {"claude-code", "codex", "amp", "fx", "omp", "openclaw", "opencode"}
 )
-TIER2_STUBS = frozenset({"cursor", "windsurf", "cline", "aider", "gemini-cli"})
+TIER2_STUBS = frozenset({"cursor", "windsurf", "cline", "aider", "gemini-cli", "grok-bot"})
 KNOWN_HARNESSES = TIER1_HARNESSES | TIER2_STUBS
 
 _STOP_EVENTS = frozenset({"Stop", "TurnComplete"})
