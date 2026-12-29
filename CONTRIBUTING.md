@@ -59,9 +59,12 @@ python tools/verify_hygiene.py action-pins
 python tools/gen_sha256sums.py --check
 python tools/privacy_guard.py tree --rev HEAD
 python -m ruff check src tests plugins tools
-python -m mypy --platform linux src/agent_bus_mcp
-python -m mypy --platform win32 src/agent_bus_mcp
-python -m mypy --platform darwin src/agent_bus_mcp
+for version in 3.11 3.12 3.13 3.14; do
+  for platform in linux win32 darwin; do
+    echo "Checking Python $version on $platform"
+    python -m mypy --python-version "$version" --platform "$platform" src/agent_bus_mcp
+  done
+done
 python tools/quality.py --rev HEAD --mode public
 python -m coverage run -m pytest -q
 python -m coverage report
@@ -81,8 +84,21 @@ Add new tests in separate files. When updating an approved fixture, arrange a pr
 review, fix the style findings and remove its entries from `pyproject.toml` and
 `tools/verify_hygiene.py`.
 
-Mypy checks all source modules, including bodies without type annotations, against
-Python 3.11, the minimum supported version. Run all three targets on any host.
+Mypy checks all source modules, including bodies without type annotations. One
+Python 3.12 environment can check all 12 targets. For the default check against
+the minimum Python version on your current platform, run `python -m mypy`.
+
+In PowerShell, replace the Bash loop above with this equivalent.
+
+```powershell
+foreach ($version in '3.11', '3.12', '3.13', '3.14') {
+    foreach ($platform in 'linux', 'win32', 'darwin') {
+        python -m mypy --python-version $version --platform $platform src/agent_bus_mcp
+        if ($LASTEXITCODE) { throw "mypy failed for $version on $platform" }
+    }
+}
+```
+
 The only temporary override is in `agent_bus_mcp.cli`. Remove it **by 2027-01-31**
 when the CLI update resolves the import aliases in `_legacy_passthrough` (`no-redef`)
 and types the deferred identity callback in `_dispatch` (`operator`).
