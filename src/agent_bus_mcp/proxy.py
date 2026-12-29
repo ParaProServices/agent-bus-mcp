@@ -17,7 +17,7 @@ from ._credentials import credential_shape
 from ._errors import ManagedError
 from ._errors import check as require
 
-__all__ = ["run"]
+__all__ = ["check_ready", "run"]
 MANDATORY = http.PROXY_TOOLS | {"whoami"}
 SUPPORTED = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 INIT = "initialize"
@@ -367,19 +367,36 @@ class _Pool:
                 self.close_idle()
 
 
+def _connect(state_root, seat, identity):
+    if identity is None:
+        from ._identity import guard
+
+        identity = guard
+    require(identity() is not False, "identity_unverified")
+    anchor = os.environ.get("AGENT_BUS_SEAT")
+    if not anchor or seat not in (None, anchor):
+        raise ManagedError("anchor_mismatch")
+    _paths.seat_name(anchor)
+    require(not credential_shape(anchor), "credential_shape")
+    client = _Client(state_root, anchor, required=MANDATORY)
+    try:
+        client.request()
+    except Exception:
+        client.close()
+        raise
+    return client
+
+
+def check_ready(state_root, seat=None, *, identity=None):
+    """Keep startup evidence available to the CLI without touching the MCP stream."""
+    with _connect(state_root, seat, identity) as client:
+        return dict(v=1, ok=True, changed=False, ready=True, seat=client.seat)
+
+
 def run(state_root, seat=None, *, check=False, stdin=None, stdout=None, identity=None):
     """The CLI supplies its verified identity guard. Source tests use a fixture guard."""
     try:
-        if identity is None:
-            from ._identity import guard
-
-            identity = guard
-        require(identity() is not False)
-        anchor = os.environ.get("AGENT_BUS_SEAT")
-        require(anchor and seat in (None, anchor))
-        _paths.seat_name(anchor)
-        client = _Client(state_root, anchor, required=MANDATORY)
-        client.request()
+        client = _connect(state_root, seat, identity)
     except (ImportError, ManagedError, TypeError, ValueError) as exc:
         return 1 if getattr(exc, "exit_code", 2) == 1 else 2
     except OSError:

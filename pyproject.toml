@@ -42,6 +42,9 @@ agent-bus-web = "agent_bus_mcp.web_view:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+agent_bus_mcp = ["skills/*/SKILL.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

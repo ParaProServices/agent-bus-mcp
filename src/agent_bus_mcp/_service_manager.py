@@ -40,6 +40,25 @@ def _posix_uid() -> int:
     return os.getuid()
 
 
+def launch_background(root, launch_id):
+    """Run this installation once, detached from the caller and its stdio."""
+    keep = {
+        "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT",
+        "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+    }
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NO_WINDOW
+    return subprocess.Popen(
+        [sys.executable, "-I", "-m", "agent_bus_mcp.cli", "service", "_background",
+         "--state-root", str(root), "--launch-id", launch_id],
+        cwd=root, env=env, close_fds=True, start_new_session=os.name != "nt",
+        creationflags=flags,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def _unit_quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
 

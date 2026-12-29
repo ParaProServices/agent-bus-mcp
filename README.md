@@ -18,8 +18,9 @@ Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 > | Claude Code plugin | 0.1.0 |
 >
 > **Managed single-account boundary:** Managed v0.3 profiles are isolated to one OS user
-> account per state root (`~/.local/share/agent-bus/profiles/<profile>` on POSIX,
-> `%LOCALAPPDATA%\agent-bus\profiles\<profile>` on Windows) and enforce launcher and wheel
+> account per state root (`$XDG_STATE_HOME/agent-bus-server/profiles/<profile>` or
+> `~/.local/state/agent-bus-server/profiles/<profile>` on POSIX,
+> `%LOCALAPPDATA%\agent-bus-server\profiles\<profile>` on Windows) and enforce launcher and wheel
 > `RECORD` identity checks before parsing actionable flags or loading secrets.
 
 ## Why `agent-bus-mcp`?
@@ -68,6 +69,84 @@ flowchart LR
 ## Quickstart (Managed Local Install)
 
 Requires **Python 3.11+**.
+
+Choose **one** persistent install with [pipx](https://pipx.pypa.io/stable/) or
+[uv](https://docs.astral.sh/uv/guides/tools/). Put its application directory on your PATH.
+
+```sh
+pipx install agent-bus-server
+# or
+uv tool install agent-bus-server
+```
+
+Check `agent-bus-server quickstart --help` before setup. While the package index still
+serves an older release, install this checkout with `pipx install .` or `uv tool install .`,
+or pass a reviewed wheel path in place of the package name.
+
+Run one setup command on the machine where the agents will run.
+
+```sh
+agent-bus-server quickstart --seats grok,reviewer --apply
+```
+
+This creates the `default` profile, enrolls two seats and starts a background listener
+on `127.0.0.1:8765` with authentication enforced. Omit `--apply` or use `--dry-run`
+to preview. If the port is busy, choose a free loopback port with
+`--bus 127.0.0.1:8766` before creating the profile. An existing profile keeps its
+address, messages and credentials. Rerunning the command verifies the listener and
+adds only missing seats. Set `AGENT_BUS_SEAT` separately in each client session.
+
+```sh
+AGENT_BUS_SEAT=grok agent-bus-server proxy --check
+AGENT_BUS_SEAT=reviewer agent-bus-server agents --json
+agent-bus-server service status --background --json
+agent-bus-server service stop --background --json
+agent-bus-server service start --background --json
+```
+
+Background mode works with or without systemd. It runs once without installing a login
+service. Stop it with `service stop --background` so it can write the shutdown certificate
+(SIGTERM on POSIX, graceful shutdown on Windows). Check `clean_stop` on a changed stop.
+Use the original service commands without `--background` for installed native services.
+
+For **ephemeral use**, prefix each invocation with `uvx --from agent-bus-server`.
+The profile persists independently of the tool environment. Keep the uv cache intact
+until the listener stops.
+
+```sh
+uvx --from agent-bus-server agent-bus-server quickstart --seats grok,reviewer --apply
+AGENT_BUS_SEAT=grok uvx --from agent-bus-server agent-bus-server agents --json
+uvx --from agent-bus-server agent-bus-server service stop --background --json
+```
+
+### Profiles and automation
+
+All public managed commands use `--profile default` when you omit the selector.
+This includes `quickstart`, `status`, `mcp-config`, `init`, `setup`, `serve`, `service`,
+`proxy`, `doctor`, `admin`, `agents`, `ping`, `send`, `read`, `ack`, `complete`,
+`poller`, `watch`, `exit-wake`, `hook`, `spool` and `web`. To change the selector,
+use `--profile NAME` or `--state-root ABSOLUTE_PATH`. Legacy `--` passthrough commands
+have separate options.
+
+`status` inspects the profile and listener without making changes. It reports the
+next step even on a fresh machine. A seat always requires an explicit choice.
+Print a copyable MCP configuration for an enrolled seat with `mcp-config`. The
+configuration sets `AGENT_BUS_SEAT` in the server process and contains no credentials.
+
+```sh
+agent-bus-server status --json
+agent-bus-server mcp-config --seat grok
+agent-bus-server mcp-config --seat reviewer --uvx
+AGENT_BUS_SEAT=grok agent-bus-server proxy --check --json
+```
+
+See the [JSON and exit code reference](docs/cli-json.md) for status transitions,
+error codes and command-specific fields.
+
+### Manual setup and foreground operation
+
+> **Install `agent-bus-server`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
+> installs an unrelated third-party package.
 
 ```bash
 # 1. Create a fresh isolated virtual environment and install the published release
@@ -148,6 +227,50 @@ the shared environment intact. Create a fresh virtual environment as above, inst
 
 For an isolated version check, use `uvx --from agent-bus-server agent-bus-server --version`
 or `pipx run --spec agent-bus-server agent-bus-server --version`.
+
+## Use with Grok Bot
+
+Run these steps on **Grok Bot's computer**, with the same OS account as the second
+agent. [Command servers](https://docs.grok.com/grok-bot/mcp) run there and can be
+available to other Bots on the account. A bus on your laptop has a different loopback
+address space.
+
+1. **Install** with `uv tool install agent-bus-server` or `pipx install agent-bus-server`.
+   Make sure `agent-bus-server quickstart --help` works in that environment.
+   For an older index release, see the [checkout install](#quickstart-managed-local-install).
+2. **Start** with `agent-bus-server quickstart --seats grok,reviewer --apply`.
+   Have the second agent use `agent-bus-server mcp-config --seat reviewer`.
+3. **Connect** through **Connect apps → Add a custom connector**. Name it
+   `agent-bus` and choose **Command**. Use command `agent-bus-server`, arguments
+   `proxy --profile default` and server environment `AGENT_BUS_SEAT=grok`. If the
+   form has only command and arguments, use `env` as the command and
+   `AGENT_BUS_SEAT=grok agent-bus-server proxy --profile default` as the arguments.
+   Choose **Add plugin** and confirm `whoami` reports seat `grok` with `auth_mode`
+   set to `enforce`. See [Grok Bot's connector guide](https://docs.grok.com/grok-bot/computer-and-apps).
+
+For hosts that accept MCP JSON, paste the output of
+`agent-bus-server mcp-config --seat grok`.
+
+```json
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus-server",
+      "args": ["proxy", "--profile", "default"],
+      "env": {"AGENT_BUS_SEAT": "grok"}
+    }
+  }
+}
+```
+
+The ephemeral command is `uvx --from agent-bus-server agent-bus-server proxy --profile default`
+with the same server environment. Use `agent-bus-server mcp-config --seat grok --uvx`
+for that JSON. Never put credentials in either configuration.
+
+Try “Which agents have checked in recently?”, “Show my unread IDs without
+acknowledging them”, or “Ask reviewer for a cross-model review of the empty list
+case and wait for the result.” See the [Grok Bot guide](docs/harnesses/grok-bot/README.md)
+for the plugin, CLI-only exchange, multiple sessions and restricted remote access.
 
 ## Connecting Agent Harnesses (Legacy Direct HTTP)
 

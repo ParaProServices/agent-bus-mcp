@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,8 @@ from . import (
     _schema,
     _write_admission,
 )
-from ._errors import ManagedError
+from ._errors import Exit, ManagedError
+from ._wire import PerfDeadline
 from ._wire import unwrap_tool_response as _unwrap
 
 __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scrub_serve_env"]
@@ -155,8 +157,8 @@ def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str
     raise ManagedError("unknown_admin_command", 2)
 
 
-def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None) -> int:
-    from . import _tether
+def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None, launch_id=None) -> int:
+    from . import _background, _tether
 
     scrub_serve_env()
     _configure_serve_logging()
@@ -168,7 +170,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             _paths.validate(profile, root, _schema.epoch_of(conn))
         if not profile.get("seats"):
             raise ManagedError("no_live_keys", 2)
-    sock = _listener.bind_listener(profile["bus"], backlog=32)
+    sock = _background.bind(profile["bus"])
     bound = _listener.bound_authority(sock)
     host, port = _listener.parse_authority(bound)
     admission = _h11_admission.Admission(_h11_admission.AdmissionPolicy(expected_host=bound.encode("ascii")))
@@ -176,6 +178,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
     receipt_path = root / "health/serve.json"
     bus = None
     receipt_cleared = False
+    start_lock = None
 
     def clear_receipt():
         nonlocal receipt_cleared
@@ -184,6 +187,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         receipt_cleared = True
 
     try:
+        start_lock = _private_io.lease(root / ".serve_starting.lock")
         with _write_admission._managed_context(policy):
             from . import server as srv
             from .auth_client import BusAuthConfigError
@@ -218,7 +222,13 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             instance_id=policy.proof_drops.instance_id, supervisor_pid=supervisor_pid,
             supervisor_birth=supervisor_birth,
         )
+        if launch_id is not None:
+            receipt["background_id"] = launch_id
         _private_io.persist(receipt_path, receipt)
+        if launch_id is not None:
+            _background._cleanup_launched(root, launch_id)
+        start_lock.close()
+        start_lock = None
 
         def shutdown():
             clear_receipt()
@@ -226,9 +236,12 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 
         return _listener.serve_managed(
             app, admission, sock, timeout_keep_alive=30, backlog=32, on_lifespan_shutdown=shutdown,
-            stop_binding=(root, receipt) if os.name == "nt" and supervisor_pid is not None else None,
+            stop_binding=(root, receipt) if launch_id or (os.name == "nt" and supervisor_pid is not None) else None,
         )
     finally:
+        if start_lock is not None:
+            with suppress(OSError):
+                start_lock.close()
         if not receipt_cleared:
             if bus is not None:
                 clear_receipt()
@@ -276,12 +289,42 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     raise ManagedError("unknown_command", 2)
 
 
-def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str) -> tuple[int, dict[str, Any]]:
+def _wait_for_ids(root, seat, opts, launch):
+    """Bounded interactive wait, without a watcher log, extra role or acknowledgement."""
+    from . import _watch_worker
+
+    deadline = PerfDeadline((launch if launch is not None else time.perf_counter()) + opts["timeout"])
+    args = dict(agent=seat, since_id=-1, limit=200)
+    interval = opts.get("poll_ms", 1000) / 1000
+    try:
+        with _managed_http.ManagedClient(
+            root, seat, required={"read_inbox_ids"}, verify_registry_snapshot=True,
+        ) as client:
+            while True:
+                deadline.remaining()
+                reply = _watch_worker.rpc(client, "read_inbox_ids", args, deadline, None)
+                ids, _, _, _ = _watch_worker._page(reply, seat, -1, False)
+                if ids:
+                    return 0, dict(v=1, ok=True, changed=False, ids=ids, seat=seat)
+                time.sleep(min(interval, deadline.remaining()))
+    except TimeoutError:
+        raise ManagedError("wait_timeout", Exit.OPERATION) from None
+    except ManagedError as exc:
+        if exc.code == "request_timeout" and time.perf_counter() >= deadline.end:
+            raise ManagedError("wait_timeout", Exit.OPERATION) from None
+        raise
+
+
+def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str, *, launch=None) -> tuple[int, dict[str, Any]]:
     env_seat = os.environ.get("AGENT_BUS_SEAT")
     seat = str(opts.get("seat") or env_seat or "")
     if not env_seat or seat != env_seat:
         raise ManagedError("anchor_mismatch", 2)
     _paths.seat_name(seat)
+    if cmd == "exit-wake" and "timeout" in opts:
+        if _credentials.credential_shape(seat):
+            raise ManagedError("credential_shape", Exit.REFUSED)
+        return _wait_for_ids(root, seat, opts, launch)
     role, tool, args = _tool_spec(cmd, seat, opts, stdin_text)
     with _managed_http.ManagedClient(root, seat, role=role) as client:
         raw = client.request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})

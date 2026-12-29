@@ -471,7 +471,11 @@ def test_service_readiness_rollback_restore_handoff_and_xml(spec, monkeypatch, u
     assert pending["phase"] == "installed_unverified" and len(pending["objects"]) == 2
     assert run("install")[1]["changed"] is False
     assert service._live_key(root, profile) == profile["seats"][0]
-    assert service._signed_probe(root, profile, {"instance_id": "a" * 32}) == "running_probe_unavailable"
+    # The developer may already have an unrelated listener on the fixture's port.
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        offline = dict(profile, bus=f"127.0.0.1:{reserved.getsockname()[1]}")
+        assert service._signed_probe(root, offline, {"instance_id": "a" * 32}) == "running_probe_unavailable"
 
     main = mgr.objects[0]
     mgr.rows[main.object_id].running = True
