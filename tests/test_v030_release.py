@@ -173,7 +173,7 @@ def test_stale_version_and_wrong_argv():
 def test_changed_draft_and_missing_approval(tmp_path):
     path = tmp_path / "manifest.json"
     path.write_bytes(b"{}")
-    doc = dict(draft=True, tag_name="v0.3.1", target_commitish="c" * 40)
+    doc = dict(draft=True, tag_name="v1.0.0", target_commitish="c" * 40)
     manifest = dict(source="c" * 40, artifacts=[])
     assets = [dict(name=path.name, digest="sha256:" + release.digest(path))]
     release.draft_identity(doc, assets, path, manifest)

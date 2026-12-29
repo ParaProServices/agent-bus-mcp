@@ -1,6 +1,6 @@
 {
   "name": "agent-bus",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "description": "Work with a directed Agent Bus inbox through a local MCP proxy and six portable skills.",
   "author": {
     "name": "David O'Rourke"

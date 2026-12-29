@@ -58,7 +58,7 @@
       },
       "after": {
         "present": true,
-        "value": "0.3.1"
+        "value": "1.0.0"
       },
       "reason": "Release version",
       "requirement": "D1562",
@@ -76,7 +76,7 @@
       },
       "after": {
         "present": true,
-        "value": "0.3.1"
+        "value": "1.0.0"
       },
       "reason": "Release version",
       "requirement": "D1562",
@@ -94,7 +94,7 @@
       },
       "after": {
         "present": true,
-        "value": "0.3.1"
+        "value": "1.0.0"
       },
       "reason": "Release version",
       "requirement": "D1562",
@@ -197,7 +197,7 @@
       },
       "after": {
         "present": true,
-        "value": "505eb1e149f603b4549219851312a373d21715e0f5db34b92cc1779a63509a51"
+        "value": "6c3f684e42cd6b8838be5a9cc2722af001d1c6cc23a026b96807622709bc6325"
       },
       "reason": "Managed implementation or approved hygiene change",
       "requirement": "D1562",
@@ -282,7 +282,7 @@
       },
       "after": {
         "present": true,
-        "value": "b1d5db57dbe0e35f34d83cebd34f5f1c00f8f4b71a21e3dafbe2b77703be745e"
+        "value": "f0a913f18e9acd2828a0ff4c12cbad105daa28e3515b49057ed284d0ca4c80b8"
       },
       "reason": "Managed implementation or approved hygiene change",
       "requirement": "D1562",

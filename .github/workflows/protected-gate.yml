@@ -148,7 +148,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - name: Verify the v0.3.1 contract and native qualification
+      - name: Verify the v1.0.0 contract and native qualification
         shell: bash
         env:
           MATRIX_PROFILE: protected
