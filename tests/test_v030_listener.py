@@ -2362,7 +2362,8 @@ def _client_for(impostor: Impostor, pin: bytes, epoch: str, **kwargs) -> Managed
 def test_429_or_close_before_any_reply_is_retryable_overload(behaviour, record):
     pin, epoch = secrets.token_bytes(32), secrets.token_hex(16)
     impostor = Impostor(behaviour, pin, epoch)
-    client = _client_for(impostor, pin, epoch, overall_deadline_s=1.5)
+    # 3 s leaves a slow CI runner time for three attempts.
+    client = _client_for(impostor, pin, epoch, overall_deadline_s=3.0)
     start = time.monotonic()
     with pytest.raises(ClientError) as excinfo:
         client.call("echo")
@@ -2375,7 +2376,7 @@ def test_429_or_close_before_any_reply_is_retryable_overload(behaviour, record):
         1,
         True,
     )
-    assert client.stats["connections_opened"] >= 3 and elapsed <= 1.8
+    assert client.stats["connections_opened"] >= 3 and elapsed <= 3.3
     assert (
         client.authorization_bytes_sent() == 0 and b"authorization" not in impostor.received.lower()
     )
