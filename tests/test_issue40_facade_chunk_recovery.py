@@ -138,6 +138,16 @@ def test_facade_read_item_chunk_recovers_truncated_channel_and_task_reply_bodies
                 assert pub["ok"] is True
                 ch_mid = pub["message_id"]
 
+                # External facade seat first dispatches a task to seat-bridge so the reply is authorized.
+                task = await _call_tool(
+                    client,
+                    tok_ext,
+                    "send_task",
+                    {"to_agent": "seat-bridge", "task": "prepare chunked reply"},
+                    2,
+                )
+                assert task["ok"] is True
+
                 # Internal seat posts a large direct task reply + an empty-body channel message.
                 rep = await _call_tool(
                     client,
@@ -150,7 +160,7 @@ def test_facade_read_item_chunk_recovers_truncated_channel_and_task_reply_bodies
                         "body": reply_body,
                         "thread": "facade-task:ext-chunk",
                     },
-                    2,
+                    3,
                 )
                 assert rep["ok"] is True
                 rep_mid = rep["message_id"]

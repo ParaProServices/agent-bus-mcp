@@ -47,6 +47,7 @@ __all__ = [
 ]
 
 MAX_ACTIVE_REQUESTS = 32
+BODY_READ_TIMEOUT_S = 5.0
 MAX_SSE_STREAMS = 16
 MAX_BODY_BYTES = 1024
 REDEMPTION_TTL_S = 120.0
@@ -524,10 +525,21 @@ def _render_console_html(snapshot: dict[str, Any]) -> str:
     )
 
 
-async def _read_body(receive: Any, limit: int = MAX_BODY_BYTES) -> bytes | None:
+async def _read_body(
+    receive: Any,
+    limit: int = MAX_BODY_BYTES,
+    timeout_s: float = BODY_READ_TIMEOUT_S,
+) -> bytes | None:
     buf = bytearray()
+    deadline = time.monotonic() + timeout_s
     while True:
-        event = await receive()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            event = await asyncio.wait_for(receive(), timeout=remaining)
+        except TimeoutError:
+            return None
         if event["type"] != "http.request":
             return None
         chunk = event.get("body", b"")

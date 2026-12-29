@@ -455,7 +455,13 @@ def test_loop_window_zero_non_participant_isolation_and_facade_thread_exemption(
         )
         assert allowed_c["ok"] is True
 
-        # facade-task:* threads are exempt even beyond max_thread_turns=2.
+        # facade-task:* threads are exempt even beyond max_thread_turns=2 once a task exists.
+        with inst._conn() as c:
+            c.execute(
+                "INSERT INTO messages(ts, from_agent, to_agent, subject, body, thread) VALUES(?,?,?,?,?,?)",
+                (time.time(), "ext-client", "worker", "task", "run job", "facade-task:ext-client"),
+            )
+            c.commit()
         for i in range(4):
             res = inst.tools["send_message"](
                 from_agent="worker",

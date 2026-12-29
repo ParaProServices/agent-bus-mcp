@@ -448,6 +448,7 @@ def _address_family(host: str) -> socket.AddressFamily:
 class _Handler(BaseHTTPRequestHandler):
     server_version = "agent-bus-web"
     sys_version = ""
+    timeout = 5.0
 
     def _send(
         self, status: int, body: str, content_type: str = "text/plain; charset=utf-8"
@@ -528,7 +529,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _WebServer(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
     db_path: Path
     page_path: bytes
     recent_limit: int

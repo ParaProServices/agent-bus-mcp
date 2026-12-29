@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from agent_bus_mcp import _h11_admission, _identity, _restore, _tether
+    from agent_bus_mcp import _h11_admission, _identity, _restore, _tether, web_view
 
     # ctypes reads the Win32 fields through native pointers.
     # The restore callback is exercised by the Wave 1 service handoff test.
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
             _h11_admission.uvicorn.Server.should_exit,
             _tether._STARTUPINFOEXW.lpAttributeList,
             _tether._JOB_BASIC_LIMIT.LimitFlags,
+            web_view._WebServer.allow_reuse_address,
         )
 
 # (rel_path, kind, qualname, confidence, source_fragment_sha256)
@@ -45,7 +46,7 @@ BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
     ("src/agent_bus_mcp/_bus/limits.py", "property", "_AnonymousRejectionTracker.total_recorded", 60, "a717055860f8b1ee0be8473a1ff5f8282a2ee3044d04f477369fb0e2bfcb045f"),
     ("src/agent_bus_mcp/_bus/storage.py", "attribute", "BusStorage._conn.row_factory", 60, "7f036f39fce11d269be379436e906e1c7787e3fac347fc7e3aaf1a5dcd93c59e"),
     ("src/agent_bus_mcp/_bus/transport.py", "attribute", "BusAuthMiddleware.__init__.inner_call_count", 60, "89dd5fb42f18fffbe4b9258bbbfcfc39aa8d999401e976d071acd22215c54f70"),
-    ("src/agent_bus_mcp/_bus/transport.py", "attribute", "BusAuthMiddleware.__call__.inner_call_count", 60, "26def5161c29091eb7194ad62000787553710dc303aed063ffc29d5e0882f656"),
+    ("src/agent_bus_mcp/_bus/transport.py", "attribute", "BusAuthMiddleware.__call__.inner_call_count", 60, "f460590079f8aa0e289ff58505e20fe03c1465db8203944df27f8213d43e515b"),
     ("src/agent_bus_mcp/exit_wake.py", "function", "wake_status", 60, "4e20cb4fa9fae9bf8b90948082b2cafa50150e73a21f5709e1bbb202a7043425"),
     ("src/agent_bus_mcp/exit_wake.py", "method", "_local_opener._NoRedirect.redirect_request", 60, "094ffe323bf27cdb2272c6981f5d714d9e7f1a05b72c8e8fdefed32c1c313660"),
     ("src/agent_bus_mcp/exit_wake.py", "variable", "_local_opener._NoRedirect.redirect_request.newurl", 100, "094ffe323bf27cdb2272c6981f5d714d9e7f1a05b72c8e8fdefed32c1c313660"),
@@ -69,6 +70,18 @@ BASELINE_LEDGER: tuple[tuple[str, str, str, int, str], ...] = (
 )
 
 DISPOSITIONS: tuple[dict[str, str | int], ...] = (
+    {
+        "rel_path": "src/agent_bus_mcp/web_view.py",
+        "kind": "variable",
+        "qualname": "_WebServer.allow_reuse_address",
+        "confidence": 60,
+        "source_fragment_sha256": "1ec2d982696a1a6359bc7e78532753bf2cbf4fb0d5d0adca0ae4055e635ed6cb",
+        "owner": "maintainers",
+        "reason": "socketserver.TCPServer.server_bind reads this class attribute at bind time.",
+        "dynamic_consumer": "stdlib socketserver.TCPServer.server_bind",
+        "live_test_id": "tests/test_core_maintenance.py::test_5_web_view_timeout_and_windows_exclusive_bind",
+        "expiry": "2027-06-30",
+    },
     {
         "rel_path": "src/agent_bus_mcp/_identity.py",
         "kind": "function",

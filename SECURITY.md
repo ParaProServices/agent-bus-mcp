@@ -44,6 +44,12 @@ AI coding agents across multiple model families:
      server_header=False)`) supporting `off`, `shadow`, and `enforce` (constant-time SHA-256
      token verification, NFKC/control-character reserved-sender protection, scope-filtered
      `tools/list`, anonymous + per-key rate limits, and DNS-rebinding protection).
+   - Authenticated connections are capped at **32 connections per key** (excess connections
+     receive HTTP `429` with `connection_limit_exceeded`).
+   - `auth_admin.py` records secret-free key lifecycle events (`mint`, `mint-service`, `rotate`,
+     `revoke`) in a private `auth-admin-audit.jsonl` file beside `auth_keys.json`.
+   - `send_message` restricts `facade-task:*` threads and `ext-*` recipients to assigned task
+     replies, rejecting unsolicited or mismatched sends with `forbidden_facade_reply`.
    - Auto-defaults to `enforce` whenever `auth_keys.json` contains one or more active keys;
      downgrading to `off` or `shadow` while active keys exist requires an explicit
      loopback-only `--allow-insecure-override-until` UTC deadline (<= 24h) and snaps back
