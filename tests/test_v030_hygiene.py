@@ -1206,6 +1206,36 @@ def _spdx(body: str) -> str:
     return "# SPDX-License-Identifier: Apache-2.0\n" + body
 
 
+def test_quality_reports_missing_tools_before_running_checks(monkeypatch, capsys):
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert quality.main([]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"]
+    assert "ruff" in result["error"] and "vulture" in result["error"]
+    assert "python -m pip install --require-hashes" in result["error"]
+    assert "tools/requirements.lock" in result["error"]
+
+
+def test_new_functions_have_a_lower_complexity_limit(tmp_path: Path) -> None:
+    path = tmp_path / "new.py"
+    path.write_text(_make_branchy_func("new", 29), encoding="utf-8")
+    assert quality.check_c901_isolated(tmp_path, [path.name]) == []
+    path.write_text(_make_branchy_func("new", 30), encoding="utf-8")
+    assert quality.check_c901_isolated(tmp_path, [path.name]) == [
+        "c901:new.py:new: complexity 31 > 30"
+    ]
+    assert all(30 < score <= 35 for score in quality.BASELINE_C901_CEILINGS.values())
+
+
+def test_repository_cannot_raise_the_old_complexity_cap(tmp_path: Path, monkeypatch):
+    path = tmp_path / "new.py"
+    path.write_text(_make_branchy_func("new", 35), encoding="utf-8")
+    monkeypatch.setitem(quality.BASELINE_C901_CEILINGS, (path.name, "new"), 36)
+    assert quality.check_c901_isolated(tmp_path, [path.name]) == [
+        "c901: repository ceiling cannot exceed 35"
+    ]
+
+
 def test_c901_ceilings_are_exact_and_shrink(tmp_path: Path) -> None:
     case = tmp_path / "ceilings"
     (case / "src").mkdir(parents=True)

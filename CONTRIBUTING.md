@@ -66,6 +66,10 @@ python tools/quality.py --rev HEAD --mode public
 python -m pytest -q
 ```
 
+The quality gate limits new functions to a Ruff C901 score of 30. Five existing functions
+have individual ceilings below the hard limit of 35. Lower the recorded ceiling in
+`tools/quality.py` when refactoring one of them and remove it at 30 or below.
+
 Three test files contain synthetic fixtures whose exact bytes have privacy approval.
 The four Ruff style exceptions in `pyproject.toml` apply only to those file hashes.
 Add new tests in separate files. When updating an approved fixture, arrange a privacy
