@@ -6,8 +6,10 @@ import hmac
 import itertools
 import os
 import secrets
+import sys
 import time
 from dataclasses import replace
+from pathlib import PurePath
 
 import pytest
 
@@ -341,3 +343,14 @@ def test_warm_view_revalidates_key(spec, monkeypatch):
     io.replace(key, b"bad")
     with pytest.raises(ValueError):
         gen.load_generation_view(root)
+
+
+@pytest.mark.parametrize("name", ["CON", "nul", "com1.txt", "LPT9", "aux.log"])
+def test_reserved_windows_names_are_refused_everywhere(tmp_path, name, monkeypatch):
+    if sys.version_info >= (3, 13):
+        # Python 3.15 has no PurePath.is_reserved any more.
+        monkeypatch.delattr(PurePath, "is_reserved", raising=False)
+    with pytest.raises(ManagedError):
+        io.safe(tmp_path / name)
+    for allowed in ("console", "null", "com", "bus.db"):
+        assert io.safe(tmp_path / allowed) == tmp_path / allowed

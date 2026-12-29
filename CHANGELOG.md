@@ -81,6 +81,8 @@ since 0.3.0.
 
 ### Fixed
 
+- The server and all commands work on Python 3.15, which no longer has a `pathlib` function they used
+  ([#109](https://github.com/ParaProServices/agent-bus-mcp/pull/109)).
 - The first start of `watch` has up to 5 seconds instead of 2, so a busy computer no longer ends it with
   `preflight_timeout` ([#107](https://github.com/ParaProServices/agent-bus-mcp/issues/107)).
 - A reply to the poller that is not an inbox page is reported as such, not as an internal error. The poller

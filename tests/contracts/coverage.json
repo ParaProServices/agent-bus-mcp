@@ -480,7 +480,7 @@
     },
     {
       "group": "T15",
-      "test_id": "tests/test_v030_matrix.py::test_eleven_cells"
+      "test_id": "tests/test_v030_matrix.py::test_thirteen_cells"
     },
     {
       "group": "T15",

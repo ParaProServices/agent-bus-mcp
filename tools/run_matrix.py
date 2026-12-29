@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CELLS = {
     (os_name, f"3.{minor}")
     for os_name in ("Windows", "Linux", "Darwin")
-    for minor in range(11, 15)
-    if (os_name, minor) != ("Darwin", 14)
+    for minor in range(11, 16)
+    if (os_name, minor) not in {("Darwin", 14), ("Darwin", 15)}
 }
 CASES = read(ROOT / "tests/contracts/coverage.json")["cases"]
 SKIPS = {row["test_id"]: row["stage_or_profile"] for row in CASES if "stage_or_profile" in row}

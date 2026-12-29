@@ -4,6 +4,7 @@
 import errno
 import hashlib
 import json
+import ntpath
 import os
 import random
 import secrets
@@ -43,13 +44,20 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _windows_reserved(name):
+    """Whether Windows reserves this file name, on every platform. pathlib's own check is gone in Python 3.15."""
+    if sys.version_info >= (3, 13):
+        return ntpath.isreserved(name)
+    return PureWindowsPath(name).is_reserved()
+
+
 def safe(path):
     check(path.is_absolute() and not path.anchor.startswith("\\\\"), "absolute local path")
     for part in path.parts[1:]:
         check(
             part not in (".", "..")
             and part == part.rstrip(". ")
-            and not PureWindowsPath(part).is_reserved()
+            and not _windows_reserved(part)
             and not any(c in part for c in ':\\/*?"<>|\0'),
             "path component",
         )
