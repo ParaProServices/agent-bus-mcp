@@ -62,6 +62,7 @@ RELAY_FILES = (
     "tools/protected_gate.py",
     "tools/run_matrix.py",
     "tools/quality.py",
+    "tools/verify_hygiene.py",
     "tools/_archive.py",
     "tools/requirements-uv0580.lock",
     "tests/conftest.py",

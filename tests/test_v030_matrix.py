@@ -44,6 +44,17 @@ def test_installed_origins(tmp_path):
         matrix.skip_reason("unreviewed", "anything")
 
 
+def test_isolated_job_can_import_relay_tools(tmp_path):
+    """The protected runner gets the relay files without a source checkout."""
+    matrix.installed(tmp_path, [*gate.RELAY_FILES, gate.DELTA])
+    probe = (
+        "import sys; sys.path.insert(0, 'tools'); "
+        "from run_matrix import installed_origin; "
+        "from protected_gate import SELECT_BY_MODE"
+    )
+    subprocess.run([sys.executable, "-I", "-c", probe], cwd=tmp_path, check=True)
+
+
 def test_digest_required(tmp_path, monkeypatch):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
