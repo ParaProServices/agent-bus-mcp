@@ -14,6 +14,9 @@ import tempfile
 import venv
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import receipts
+
 ROOT = Path(__file__).resolve().parents[1]
 ORDERS = ("auth-first", "server-first")
 OLD = "agent_bus_server-0.2.2-py3-none-any.whl"
@@ -33,10 +36,11 @@ AUDIT = [
     "test_corrupt_chain_halts",
     "test_postcommit_sink_failure",
 ]
-COLUMNS = set(
-    "id collector json_pointer before after reason requirement test_id author reviewer".split()
-)
-SCHEMA = "ace75b907f9db5cb36949de99492ea78042cec4a570d5f4ac943d361b4b3ad1c"
+COLUMNS = {
+    "id", "collector", "json_pointer", "before", "after", "reason", "requirement", "test_id",
+    "author", "reviewer",
+}
+SCHEMA = "b4b8110858fe2ce512eb95e398b032dc04032d878412b241e5f9401ea0991299"
 
 
 def require(condition, reason):
@@ -250,8 +254,11 @@ Path(sys.argv[2]).write_text(json.dumps(rows))
 
 def verify_schema(out):
     before = read(out / "schema-before.json")
-    after = read(out / "schema-after.json")
-    require(after[:-2] == before and after[-2][1] == "bus_meta", "migration rows")
+    after, index_ok = receipts.split_index_rows(read(out / "schema-after.json"))
+    require(index_ok, "search index rows")
+    leases, meta = after[len(before) : -2], after[-2:]
+    require(after[: len(before)] == before and meta[0][1] == "bus_meta", "migration rows")
+    require(len(leases) == 4 and all(row[2] == "file_leases" for row in leases), "lease rows")
     require(hashlib.sha256(canonical(after)).hexdigest() == SCHEMA, "schema mismatch")
     return True
 

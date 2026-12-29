@@ -598,7 +598,7 @@ def test_i9_complete_message_preserves_anonymous_ack_provenance(
 
         # 3. Also test the non-enforce (shadow) branch of complete_message
         override_iso = (
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+            datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
         ).isoformat()
         inst_shadow = auth_server.AuthenticatedBusInstance(
             db_path=tmp_path / "i9_shadow.db",

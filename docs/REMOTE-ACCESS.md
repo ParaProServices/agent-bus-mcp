@@ -5,7 +5,7 @@ every remote or tunnel configuration. This guide documents the supported, implem
 workflow for exposing a bus over HTTPS via an edge tunnel and connecting remote or
 turn-based external agents.
 
-> **Relationship to `agent-bus-server serve` (v0.3 managed profiles):**
+> **Relationship to `agent-bus-server serve` (managed profiles):**
 > `agent-bus-server serve` binds strictly to a loopback literal (`127.0.0.1:PORT` or
 > `[::1]:PORT`) with local listener-proof verification and scrubs inherited
 > `AGENT_BUS_*` / proxy environment variables for single-host stdio proxying

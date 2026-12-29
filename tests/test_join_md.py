@@ -15,9 +15,11 @@ inboxes, the waiter's exit codes and seat rule) to the code that implements them
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,20 @@ _IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
 
 def _join_md_text() -> str:
     return JOIN_MD.read_text(encoding="utf-8")
+
+
+def test_installer_names_match_the_published_distribution() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    package = "agent-bus-server"
+    assert project["name"] == server["packages"][0]["identifier"] == package
+    assert project["scripts"][package] == "agent_bus_mcp.cli:main"
+    for metadata in (project, server):
+        assert package in metadata["description"]
+    for guide in (JOIN_MD, ROOT / "README.md"):
+        text = guide.read_text(encoding="utf-8")
+        assert f"pip install {package}" in text
+        assert not re.search(r"\b(?:pipx? install|uvx)\s+agent-bus-mcp\b", text)
 
 
 def _join_md_prose() -> str:

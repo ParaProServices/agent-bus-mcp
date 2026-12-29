@@ -39,8 +39,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Callable, Mapping, Optional
 
 DEFAULT_BUS_URL = "http://127.0.0.1:8765/mcp"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -89,15 +89,15 @@ class BusReplyError(Exception):
 class Config:
     seat: str
     bus_url: str
-    token: Optional[str]
-    bus_dir: Optional[str]
+    token: str | None
+    bus_dir: str | None
     auth_mode: str = AUTH_MODE_LEGACY
-    managed_kid: Optional[str] = None
-    managed_gen: Optional[int] = None
-    managed_pin: Optional[bytes] = None
-    managed_epoch: Optional[str] = None
-    managed_bound: Optional[str] = None
-    deprecation_warning: Optional[str] = None
+    managed_kid: str | None = None
+    managed_gen: int | None = None
+    managed_pin: bytes | None = None
+    managed_epoch: str | None = None
+    managed_bound: str | None = None
+    deprecation_warning: str | None = None
 
 
 def _get(env: Mapping[str, str], *names: str) -> str:
@@ -259,7 +259,7 @@ def _load_managed_config(env: Mapping[str, str], seat: str, state_root: str) -> 
     )
 
 
-def load_config(env: Mapping[str, str]) -> Optional[Config]:
+def load_config(env: Mapping[str, str]) -> Config | None:
     """The hook's settings, or None when no seat is configured.
 
     Prefers FR-0 managed credentials (``AGENT_BUS_STATE_ROOT`` or ``AGENT_BUS_PROFILE``)
@@ -286,7 +286,7 @@ def load_config(env: Mapping[str, str]) -> Optional[Config]:
     if parts.scheme != "http" or parts.hostname not in LOOPBACK_HOSTS:
         raise ConfigError("the bus URL must be http on a loopback host (127.0.0.1, ::1)")
     token = None
-    deprecation: Optional[str] = None
+    deprecation: str | None = None
     token_env = _get(env, "AGENT_BUS_HOOK_TOKEN_ENV", "CLAUDE_PLUGIN_OPTION_TOKEN_ENV")
     if token_env:
         if not ENV_NAME_RE.fullmatch(token_env):
@@ -369,7 +369,7 @@ def _deadline_connection_class(deadline: float) -> type[http.client.HTTPConnecti
         ]
         if not infos:
             raise OSError(f"{host!r} resolved to no loopback address; refusing to connect")
-        err: Optional[OSError] = None
+        err: OSError | None = None
         for family, type_, proto, _canon, sockaddr in infos:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -528,7 +528,7 @@ def _call_tool_managed(cfg: Config, name: str, arguments: dict, timeout: float) 
     if left <= 0:
         raise BusUnavailable("timed out")
     conn = _deadline_connection_class(deadline)(host, port, timeout=left)
-    session: Optional[str] = None
+    session: str | None = None
     try:
         nonce = secrets.token_bytes(32)
         proof_req = json.dumps(
@@ -568,7 +568,7 @@ def _call_tool_managed(cfg: Config, name: str, arguments: dict, timeout: float) 
             expected_bound=cfg.managed_bound,
         )
 
-        def post(payload: dict) -> Optional[dict]:
+        def post(payload: dict) -> dict | None:
             nonlocal session
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -639,7 +639,7 @@ def _call_tool_managed(cfg: Config, name: str, arguments: dict, timeout: float) 
     return _unwrap_mcp_result(result)
 
 
-def _unwrap_mcp_result(result: Optional[dict]) -> dict:
+def _unwrap_mcp_result(result: dict | None) -> dict:
     assert result is not None
     if result.get("isError"):
         raise BusReplyError("the tool call failed")
@@ -667,9 +667,9 @@ def call_tool(cfg: Config, name: str, arguments: dict, timeout: float = BUS_TIME
         return _call_tool_managed(cfg, name, arguments, timeout)
     deadline = time.monotonic() + timeout
     opener = _opener(deadline)
-    session: Optional[str] = None
+    session: str | None = None
 
-    def post(payload: dict) -> Optional[dict]:
+    def post(payload: dict) -> dict | None:
         nonlocal session
         left = deadline - time.monotonic()
         if left <= 0:
@@ -792,7 +792,7 @@ def _note(text: str) -> dict:
 Fetch = Callable[..., "tuple[list[int], bool]"]
 
 
-def stop_guard(raw: bytes, env: Mapping[str, str], fetch: Fetch = unread_ids) -> Optional[dict]:
+def stop_guard(raw: bytes, env: Mapping[str, str], fetch: Fetch = unread_ids) -> dict | None:
     """The JSON object to print for a Stop event, or None to allow the stop silently.
 
     Blocks at most once per stop chain: when ``stop_hook_active`` is true this stop is
@@ -872,7 +872,7 @@ def record_told(path: str, ids: list[int]) -> None:
         pass
 
 
-def try_lock(path: str) -> tuple[bool, Optional[int]]:
+def try_lock(path: str) -> tuple[bool, int | None]:
     """Take an exclusive OS lock on ``path`` without waiting. The OS drops it on exit.
 
     (False, None) means another process holds it. Raises OSError when the lock file
@@ -895,7 +895,7 @@ def try_lock(path: str) -> tuple[bool, Optional[int]]:
     return True, fd
 
 
-def release_lock(fd: Optional[int]) -> None:
+def release_lock(fd: int | None) -> None:
     if fd is None:
         return
     try:
@@ -949,7 +949,7 @@ def _confirm_unread(
     clock: Callable[[], float],
     end: float,
     read_mark: Callable[[], int] = lambda: 0,
-) -> Optional[tuple[list[int], bool]]:
+) -> tuple[list[int], bool] | None:
     """The unread check after a wake, retried with backoff while the bus fails it.
 
     The waiter saved its cursor past the line that woke it before exiting 0, and a waiter
@@ -1124,7 +1124,7 @@ def _stdin_bytes() -> bytes:
     return data if isinstance(data, bytes) else data.encode("utf-8")
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         raw = _stdin_bytes()

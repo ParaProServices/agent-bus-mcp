@@ -21,11 +21,16 @@ ARGS = {
     "publish": dict(channel="partner-updates", body="body"),
     "send_task": dict(to_agent="seat-b", task="task"),
     "ack_items": dict(message_ids=[2]),
+    "acquire_lease": dict(agent="seat-a", path="src/new.py"),
+    "renew_lease": dict(agent="seat-a", lease_id=1),
+    "release_lease": dict(agent="seat-a", lease_id=1),
 }
 READS = {
     "whoami": {},
     "list_agents": {},
     "read_changelog": {},
+    "list_leases": {},
+    "search_messages": {"query": "task"},
     "poll": {},
     "read_item_chunk": {"message_id": 2},
     "get_result": {"task_id": 3},
@@ -69,6 +74,7 @@ def seed(bus):
             ],
         )
     call(bus, "send_task")
+    call(bus, "acquire_lease", path="src/held.py")
 
 
 def call(bus, name="send_message", *, caller="seat-a", **overrides):

@@ -333,21 +333,63 @@ def test_once_stdout_or_timeout_is_terminal(spec, monkeypatch):
             assert json.loads(proc.stderr.readline())["error"] == "stdout_write_failed"
 
 
+LATE_WRITER = (
+    "import threading, time\n"
+    "from types import SimpleNamespace\n"
+    "from agent_bus_mcp import _tether\n"
+    "class Late(threading.Thread):\n"
+    "    def run(self):\n"
+    "        time.sleep(0.05)\n"
+    "        super().run()\n"
+    "_tether.threading = SimpleNamespace(**{**vars(threading), 'Thread': Late})\n"
+)
+
+
+def test_once_reports_its_error_when_the_writer_starts_late(spec, monkeypatch):
+    with live_bus(spec, monkeypatch):
+        args = cli_args(spec.root, "watch", "--once")
+        args[2] = LATE_WRITER + args[2]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            proc.stdout.close()
+            assert proc.wait(8) == 1
+            assert json.loads(proc.stderr.read() or b"{}").get("error") == "stdout_write_failed"
+
+
+def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
+    larger_than_any_pipe = (
+        "from agent_bus_mcp import _tether\n"
+        "write = _tether.bounded_raw_write\n"
+        "_tether.bounded_raw_write = lambda target, data, *a, **k: write(\n"
+        "    target, data + b' ' * (1 << 21) * (target == 'stdout'), *a, **k)\n"
+    )
+    with live_bus(spec, monkeypatch):
+        args = cli_args(spec.root, "watch", "--once", "--timeout", "4")
+        args[2] = LATE_WRITER.replace("0.05", "0.15") + larger_than_any_pipe + args[2]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                assert proc.wait(8) == 1
+                assert json.loads(proc.stderr.read() or b"{}").get("error") == "stdout_write_failed"
+            finally:
+                proc.kill()
+
+
 @pytest.mark.skipif(sys.platform == "darwin", reason="Daemon is unavailable on Darwin")
 def test_daemon_graceful_exit_clears_active_lease(spec, monkeypatch):
     from agent_bus_mcp._watch_worker import request_graceful_stop
 
-    with live_bus(spec, monkeypatch):
-        with daemon(spec.root, type("Owner", (), {"pid": os.getpid()})()) as proc:
-            frame = readframe(proc.stdout)
-            assert frame.get("armed"), frame
-            if os.name == "nt":
-                request_graceful_stop(frame["worker_pid"])
-            else:
-                with suppress(ProcessLookupError):
-                    proc.send_signal(signal.SIGTERM)
-            assert proc.wait(4) == 0, proc.communicate()
-            assert json.loads(cli(spec.root, "watch", "--status").stdout)["state"] == "idle"
+    with (
+        live_bus(spec, monkeypatch),
+        daemon(spec.root, type("Owner", (), {"pid": os.getpid()})()) as proc,
+    ):
+        frame = readframe(proc.stdout)
+        assert frame.get("armed"), frame
+        if os.name == "nt":
+            request_graceful_stop(frame["worker_pid"])
+        else:
+            with suppress(ProcessLookupError):
+                proc.send_signal(signal.SIGTERM)
+        assert proc.wait(4) == 0, proc.communicate()
+        assert json.loads(cli(spec.root, "watch", "--status").stdout)["state"] == "idle"
 
 
 def test_once_watchdog_reserves_unwind_and_output(spec, monkeypatch):
@@ -366,3 +408,73 @@ def test_once_watchdog_reserves_unwind_and_output(spec, monkeypatch):
     assert result.returncode == 1 and not result.stdout
     assert json.loads(error)["error"] == "once_timeout"
     assert 1.6 <= time.perf_counter() - float(started) <= 2.4
+
+
+SLOW_START = {
+    "preflight": "ready = w._Supervisor._preflight\n"
+    "w._Supervisor._preflight = lambda *a: (time.sleep({delay}), ready(*a))[1]\n",
+    "worker": "ready = w._Supervisor._arguments\n"
+    "def slow(*a):\n"
+    "    args = ready(*a)\n"
+    "    args[1] = 'import time; time.sleep({delay}); ' + args[1]\n"
+    "    return args\n"
+    "w._Supervisor._arguments = slow\n",
+}
+
+
+def start_slowly(root, stage, delay):
+    owner = str(os.getpid()), str(tether.process_birth(os.getpid()))
+    args = cli_args(root, "watch", "--owner-pid", owner[0], "--owner-start", owner[1])
+    patch = SLOW_START[stage].format(delay=delay)
+    args[2] = "import time\nfrom agent_bus_mcp import _watch as w\n" + patch + args[2]
+    return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Daemon is unavailable on Darwin")
+@pytest.mark.parametrize(("stage", "delay"), [("preflight", 0.8), ("worker", 1.6)])
+def test_slow_first_start_still_arms(spec, monkeypatch, stage, delay):
+    with live_bus(spec, monkeypatch), start_slowly(spec.root, stage, delay) as proc:
+        try:
+            line = proc.stdout.readline()
+            assert line, proc.communicate(timeout=5)
+            assert json.loads(line).get("armed") is True, line
+        finally:
+            proc.kill()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Daemon is unavailable on Darwin")
+@pytest.mark.parametrize(
+    ("stage", "error"), [("preflight", "preflight_timeout"), ("worker", "arm_timeout")]
+)
+def test_first_start_that_never_finishes_reports_its_error(spec, monkeypatch, stage, error):
+    with live_bus(spec, monkeypatch), start_slowly(spec.root, stage, 60) as proc:
+        try:
+            out, err = proc.communicate(timeout=10)
+        finally:
+            proc.kill()
+    assert proc.returncode == 1
+    assert json.loads(out + err)["error"] == error
+
+
+def test_takeover_keeps_its_own_start_limit(tmp_path, monkeypatch):
+    sup = watch._Supervisor(tmp_path, {"seat": SEAT, "standby_timeout": 8}, {}, None)
+    sup.windows = False
+    sup.wd = SimpleNamespace(arm_phase=lambda _: ("ACCEPTED", 1))
+    limits = []
+
+    def spawn(ack_deadline, *, takeover):
+        limits.append((takeover, ack_deadline))
+        if takeover:
+            raise ManagedError("arm_timeout", Exit.OPERATION)
+        return {"armed": False, "state": "standby"}
+
+    monkeypatch.setattr(sup, "_preflight", lambda _: ("epoch", object()))
+    monkeypatch.setattr(sup, "_owner_live", lambda: True)
+    monkeypatch.setattr(sup, "_contain", lambda _: True)
+    monkeypatch.setattr(sup, "_standby", lambda _: 1000.0)
+    monkeypatch.setattr(sup, "_spawn", spawn)
+    monkeypatch.setattr(sup, "_finish", lambda _code, reason=None, **_: reason)
+    monkeypatch.setattr(watch, "_raw", lambda *_, **__: None)
+    assert sup.supervise(time.perf_counter()) == "arm_timeout"
+    assert [takeover for takeover, _ in limits] == [False, True]
+    assert limits[1][1] == 1000.0 + 1.35

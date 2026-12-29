@@ -109,6 +109,7 @@ its record, and it always exits 0.
 from __future__ import annotations
 
 import argparse
+import contextlib as _contextlib
 import hashlib
 import json
 import math
@@ -118,6 +119,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard as _TypeGuard
 
 # Default wake-line pattern shared with companion pollers. `pending-overflow` is the writer reporting
 # lines it had to discard, so it wakes the agent to read its inbox; `rotate-deferred` loses
@@ -287,10 +289,8 @@ def save_cursor(
 
 
 def _discard(path: str) -> None:
-    try:
+    with _contextlib.suppress(OSError):
         os.remove(path)
-    except OSError:
-        pass
 
 
 # ---------------------------------------------------------------- single instance
@@ -376,7 +376,7 @@ def open_shared(path: str):
     with READ|WRITE|DELETE sharing lets the rename proceed. Every read here is
     open-read-close, so no handle is held across polls.
     """
-    if os.name != "nt":
+    if sys.platform != "win32":
         return open(path, "rb")  # closed by the caller's with-block
     import ctypes
     import msvcrt
@@ -648,7 +648,7 @@ def _age(seconds: float) -> str:
 _MAX_RECORD_S = 32535215999.0
 
 
-def _num(v: object) -> bool:
+def _num(v: object) -> _TypeGuard[int | float]:
     """A finite JSON number in ``0.._MAX_RECORD_S`` (bool refused). A record number outside
     that range (NaN, an infinity, ``1e300``, an int beyond the float range, a negative) cannot
     be a time this waiter wrote, and converting or rendering it raised instead of reading as
@@ -968,8 +968,8 @@ def watcher_live(lock_path: str, seat: str) -> tuple[bool, str]:
             detail = f"{type(exc).__name__}: {exc}"
             continue
         if re.fullmatch(r"[0-9]+", text):
-            pid = int(text)
-            return (_proc_ctime(pid) is not None), f"legacy lock pid {pid}"
+            legacy_pid = int(text)
+            return (_proc_ctime(legacy_pid) is not None), f"legacy lock pid {legacy_pid}"
         try:
             rec = json.loads(text)
         except ValueError as exc:
@@ -1108,10 +1108,10 @@ def main(argv: list[str] | None = None) -> int:
     lock_path = cursor_path + ".lock"
     acquired, lock_fd = acquire_instance_lock(lock_path)
     if not acquired:
-        rc = _await_handover(a, lock_path)
+        handover_rc = _await_handover(a, lock_path)
         if a.seat and a.exit_summary:
-            print_exit_summary(a, rc, [])
-        return rc
+            print_exit_summary(a, handover_rc, [])
+        return handover_rc
     hb = (
         Heartbeat(heartbeat_path(a.bus_dir, a.seat), a.seat, a.heartbeat_every)
         if a.seat
@@ -1177,6 +1177,13 @@ def _await_handover(a: argparse.Namespace, lock_path: str) -> int:
 
 def worklist_ids(line: str) -> tuple[str, list[int]] | None:
     """(inbox, ids) for a well-formed ``worklist:`` line, else None (which always wakes)."""
+    row = _worklist_record(line)
+    if row is None:
+        return None
+    return _record_ids(row)
+
+
+def _worklist_record(line: str) -> dict | None:
     m = _WORKLIST.search(line)
     if not m:
         return None
@@ -1184,8 +1191,10 @@ def worklist_ids(line: str) -> tuple[str, list[int]] | None:
         row = json.loads(m.group(1))
     except ValueError:
         return None
-    if not isinstance(row, dict):
-        return None
+    return row if isinstance(row, dict) else None
+
+
+def _record_ids(row: dict) -> tuple[str, list[int]] | None:
     ids, inbox = row.get("message_ids"), row.get("inbox") or row.get("agent")
     if (
         not isinstance(ids, list)
@@ -1373,9 +1382,11 @@ def _local_opener(deadline: float | None = None, pin: dict | None = None):
             raise err
         raise OSError(f"getaddrinfo returned no address for {host!r}")
 
+    expires_at = deadline
+
     class _DeadlineConnection(http.client.HTTPConnection):
         def connect(self) -> None:
-            left = deadline - time.monotonic()
+            left = expires_at - time.monotonic()
             if left <= 0:
                 raise TimeoutError("bus call deadline passed")
             self.timeout = left
@@ -1580,7 +1591,7 @@ def finite_float(value: object) -> float | None:
     which aborted the wait loop. Anything else is None. It never raises; every caller
     here reads None as malformed: doubt, which wakes, or for the exit summary's id read
     a malformed row (ValueError), which the summary reports as a failed read."""
-    if type(value) not in (int, float):
+    if type(value) is not int and type(value) is not float:
         return None
     try:
         result = float(value)
@@ -1646,13 +1657,11 @@ _HEADERS_SPAN_MAX = 200  # read_broadcast_headers' limit cap, WAKE_PAGE_MAX
 
 def broadcast_ids(line: str) -> list[int] | None:
     """The ids of a well-formed machine-broadcast ``worklist:`` line, else None."""
-    parsed = worklist_ids(line)
-    if parsed is None or parsed[0] != MACHINE_INBOX:
+    row = _worklist_record(line)
+    if row is None or row.get("delivery") != "broadcast" or row.get("inbox") != MACHINE_INBOX:
         return None
-    row = json.loads(_WORKLIST.search(line).group(1))
-    if row.get("delivery") != "broadcast" or row.get("inbox") != MACHINE_INBOX:
-        return None
-    return parsed[1]
+    parsed = _record_ids(row)
+    return parsed[1] if parsed is not None else None
 
 
 #:  ``judged_clock`` on a broadcast worklist row is the bus clock the watcher
@@ -1672,7 +1681,9 @@ def broadcast_judged_clock(line: str) -> object:
     Only for a line `broadcast_ids` accepted, so the row is a JSON object. bool is refused
     (type(), not isinstance()), and so are NaN and both infinities, which Python's json reads,
     and an int beyond the float range, via `finite_float`."""
-    row = json.loads(_WORKLIST.search(line).group(1))
+    row = _worklist_record(line)
+    if row is None:
+        return _BAD_JUDGED_CLOCK
     if "judged_clock" not in row:
         return _NO_JUDGED_CLOCK
     value = row["judged_clock"]
@@ -1997,9 +2008,11 @@ def _wait(
                         file=sys.stderr,
                     )
                 return EXIT_WOKE
-            if cursor is not None and cursor != on_disk:
-                if save_cursor(cursor_path, cursor) is True:
-                    on_disk = cursor
+            if (
+                cursor is not None and cursor != on_disk
+                and save_cursor(cursor_path, cursor) is True
+            ):
+                on_disk = cursor
         if a.owner_pid is not None and not _pid_alive(a.owner_pid):
             return EXIT_OWNER_GONE
         if lock and time.monotonic() >= next_liveness:
@@ -2030,7 +2043,7 @@ def _wait(
 
 def run_managed(root, opts, launch):
     """Managed waiter entry point after the unified CLI has selected its mode."""
-    from contextlib import nullcontext
+    from contextlib import AbstractContextManager, nullcontext
 
     from . import _private_io as managed_io
     from . import _tether, _wake_log, _watch, _watch_worker
@@ -2042,7 +2055,7 @@ def run_managed(root, opts, launch):
     _watch.check_seat(seat, anchor=True)
     deadline = PerfDeadline(launch + opts.get("timeout", 3600))
     abort = _AbortController()
-    owner_context = nullcontext()
+    owner_context: AbstractContextManager[object] = nullcontext()
     waiter = None
     if "owner_pid" in opts:
         owner = _tether.resolve_explicit_owner(opts["owner_pid"], opts["owner_start"])

@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
-from agent_bus_mcp._bus.storage import _mkdir_private_ancestors
+from agent_bus_mcp._bus.storage import BusStorage, _mkdir_private_ancestors
 
 
-class BusSchema:
+class BusSchema(BusStorage):
     def _init_db(self) -> None:
         _mkdir_private_ancestors(self.db_path.parent)
         self._protect_db_files()
@@ -217,6 +217,39 @@ class BusSchema:
                 "ON auth_alerts(recipient, acknowledged)"
             )
             c.execute("CREATE INDEX IF NOT EXISTS idx_auth_alerts_ts ON auth_alerts(ts)")
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS file_leases (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace          TEXT    NOT NULL DEFAULT 'default',
+                    path_canonical     TEXT    NOT NULL,
+                    path_fold          TEXT    NOT NULL,
+                    is_prefix          INTEGER NOT NULL DEFAULT 0 CHECK (is_prefix IN (0, 1)),
+                    holder_seat        TEXT    NOT NULL,
+                    holder_principal   TEXT,
+                    holder_key_id      TEXT,
+                    reason             TEXT    NOT NULL DEFAULT '',
+                    acquired_at        REAL    NOT NULL,
+                    updated_at         REAL    NOT NULL,
+                    expires_at         REAL    NOT NULL,
+                    renew_count        INTEGER NOT NULL DEFAULT 0,
+                    released_at        REAL,
+                    release_reason     TEXT
+                )
+                """
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_file_leases_active_path "
+                "ON file_leases(workspace, path_fold, is_prefix) WHERE released_at IS NULL"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_file_leases_active_exp "
+                "ON file_leases(expires_at) WHERE released_at IS NULL"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_file_leases_holder "
+                "ON file_leases(holder_seat, workspace) WHERE released_at IS NULL"
+            )
             c.execute("COMMIT")
             self._anchor_wal()
             self._protect_db_files()

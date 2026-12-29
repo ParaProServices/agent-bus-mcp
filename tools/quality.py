@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import importlib.util
 import io
 import json
 import re
@@ -25,12 +26,20 @@ C901_MSG_RE = re.compile(r"`([^`]+)` is too complex \((\d+) > (\d+)\)")
 VULTURE_RE = re.compile(
     r"^(.+?):(\d+):\s+(.+?)\s+'([^']+)'(?:[^()]*)\((\d+)% confidence(?:, \d+ lines?)?\)$"
 )
-DEFAULT_MAX_C901 = 35
+DEFAULT_MAX_C901 = 30
+HARD_MAX_C901 = 35
 # The reviewed inputs a protected run takes from custody instead of from the candidate tree.
 POLICY_NAMES = ("privacy-allowlist.toml", "privacy-rules.toml", "quality.py", "vulture_whitelist.py")
 POLICY_LEDGER = "vulture-ledger.json"
 VULTURE_SCOPES = ("src/", "plugins/")
-BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {}
+# Existing functions above 30 can only shrink. Remove entries once they reach 30.
+BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {
+    ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_send_message"): 32,
+    ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_send_message.send_message"): 31,
+    ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_complete_message"): 31,
+    ("src/agent_bus_mcp/auth_admin.py", "_validate_and_mint"): 32,
+    ("src/agent_bus_mcp/poller.py", "main"): 32,
+}
 
 FindingKey = tuple[str, str, str, int, str]
 
@@ -189,6 +198,11 @@ def check_c901_isolated(
     if not rel_paths:
         return ["c901: no python files enumerated"]
     limits = BASELINE_C901_CEILINGS if ceilings is None else ceilings
+    if ceilings is None and max([max_complexity, *limits.values()]) > HARD_MAX_C901:
+        return [f"c901: repository ceiling cannot exceed {HARD_MAX_C901}"]
+    if ceilings is None and max_complexity > DEFAULT_MAX_C901:
+        # An optional local run at the old threshold cannot observe lower ceilings.
+        limits = {key: score for key, score in limits.items() if score > max_complexity}
     abs_paths = [str((root / rel).resolve()) for rel in rel_paths]
     with tempfile.TemporaryDirectory(prefix="abm_c901_") as empty_dir:
         proc = subprocess.run(
@@ -395,7 +409,7 @@ def run_quality_gate(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run v0.3.1 Ruff C901 + two-pass Vulture quality gate."
+        description="Run v1.0.0 Ruff C901 + two-pass Vulture quality gate."
     )
     parser.add_argument("--root", default=".", help="Repository root directory.")
     parser.add_argument("--whitelist", default=None, help="Path to vulture_whitelist.py.")
@@ -443,7 +457,7 @@ def _check_revision(args, root):
             args.no_git
             or args.whitelist
             or args.skip_configured_ruff
-            or args.max_c901 != 35
+            or args.max_c901 != DEFAULT_MAX_C901
             or args.today
         ):
             raise ValueError("gate mode must use tracked policy and defaults")
@@ -470,6 +484,13 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root).resolve()
     wl = Path(args.whitelist).resolve() if args.whitelist else None
     try:
+        missing = [name for name in ("ruff", "vulture") if importlib.util.find_spec(name) is None]
+        if missing:
+            raise RuntimeError(
+                f"Missing quality tools ({', '.join(missing)}). Install with "
+                "python -m pip install --require-hashes -r tools/requirements-uv0580.lock "
+                "-r tools/requirements.lock"
+            )
         _check_revision(args, root)
         res = run_quality_gate(
             root,

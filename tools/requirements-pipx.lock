@@ -1,0 +1,6 @@
+# Additional wheels for the installer smoke test after requirements-uv0580.lock.
+argcomplete==3.9.3 --hash=sha256:ef2964bcf8ec0b46015be696bf5fa2ad78e2f3b176163da58a0439f01a11cc3b
+filelock==4.7.0 --hash=sha256:4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b
+pipx==1.22.0 --hash=sha256:6baf2f9a1f474727a8d0490c08f5f9c6916543fd8a71d7d54aa3695a1a2108db
+platformdirs==4.16.0 --hash=sha256:b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18
+userpath==1.9.2 --hash=sha256:2cbf01a23d655a1ff8fc166dfb78da1b641d1ceabf0fe5f970767d380b14e89d

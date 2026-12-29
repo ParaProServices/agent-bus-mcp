@@ -53,8 +53,9 @@ import sys
 import threading
 import time
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import unquote
 
 import h11
@@ -485,7 +486,7 @@ class _AdmissionMixin:
                 if not bucket:
                     del admission.by_key[self._adm_auth_key_id]
             self._adm_auth_key_id = None
-        if admission.by_peer.get(self._adm_key) is self:
+        if self._adm_key is not None and admission.by_peer.get(self._adm_key) is self:
             del admission.by_peer[self._adm_key]
         super().connection_lost(exc)  # type: ignore[misc]
 
@@ -602,7 +603,7 @@ class _AdmissionMixin:
                 other._adm_abort()
                 admission.counts["aborted_stuck_close"] += 1
         active = sum(
-            1 for other in self.connections if not other._adm_aborted  # type: ignore[attr-defined]
+            not other._adm_aborted for other in self.connections  # type: ignore[attr-defined]
         )
         if active <= limit:
             return True
@@ -794,7 +795,7 @@ def _static_seam(base: type) -> dict[str, list[str]]:
             f"hook {name} has parameters {params}, expected {list(expected)}",
         )
         signatures[name] = params
-    init = list(inspect.signature(base.__init__).parameters)
+    init = list(inspect.signature(inspect.getattr_static(base, "__init__")).parameters)
     _need(set(SEAM_INIT_KEYWORDS) <= set(init), f"__init__ has parameters {init}")
     signatures["__init__"] = init
     return signatures
@@ -889,9 +890,9 @@ class _Probe:
         await send({"type": "http.response.body", "body": b"ok"})
 
     def connect(self) -> tuple[Any, _ProbeTransport]:
-        protocol = self.config.http_protocol_class(  # the call Uvicorn's server makes
-            config=self.config, server_state=self.state, app_state={}
-        )
+        # Uvicorn types this as type[Protocol]. The startup probe verifies its constructor.
+        factory: Callable[..., asyncio.Protocol] = self.config.http_protocol_class
+        protocol = factory(config=self.config, server_state=self.state, app_state={})
         transport = _ProbeTransport()
         protocol.connection_made(transport)
         return protocol, transport
@@ -992,7 +993,7 @@ async def _check_keep_alive_cycle(base: type) -> None:
     )
 
 
-async def _check_timers_and_guard(base: type) -> None:
+async def _check_timers_and_guard(base: type[asyncio.Protocol]) -> None:
     """Keep-alive handler, the admission deadline and the unadmitted-request guard."""
     probe = _Probe(base, deadline_s=0.05)
     slots = probe.admission.slots
@@ -1054,7 +1055,11 @@ async def _check_timers_and_guard(base: type) -> None:
         protocol, transport = probe.connect()
         before = len(probe.calls)
         protocol.data_received(_probe_request(b"GET", spelling))
-        await _until(lambda: len(probe.calls) > before, "ordinary request not dispatched")
+
+        def dispatched_since(previous: int = before) -> bool:
+            return len(probe.calls) > previous
+
+        await _until(dispatched_since, "ordinary request not dispatched")
         _need(
             probe.calls[-1][1] == spelling.decode("ascii"),
             f"Uvicorn now rewrites the path {spelling!r} to {probe.calls[-1][1]!r}",
@@ -1191,7 +1196,8 @@ def _clear_signal_reraise(server: uvicorn.Server) -> None:
     captured = getattr(server, "_captured_signals", None)
     capture = getattr(server, "capture_signals", None)
     _need(type(captured) is list, "uvicorn.Server._captured_signals is not a list")
-    _need(callable(capture), "uvicorn.Server.capture_signals is not callable")
+    if not callable(capture):
+        raise SeamError("uvicorn.Server.capture_signals is not callable")
 
     @contextlib.contextmanager
     def capture_then_forget() -> Any:

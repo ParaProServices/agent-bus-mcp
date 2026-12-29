@@ -26,6 +26,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 OLD = "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd"
 MANAGED_BASELINE = "a4bbb6178745525d17128495c64da2b6964ed6f1"
+# The old versions call PureWindowsPath.is_reserved, which Python 3.15 no longer has.
+OLD_PRELUDE = """
+import ntpath, pathlib
+if not hasattr(pathlib.PureWindowsPath, "is_reserved"):
+    pathlib.PureWindowsPath.is_reserved = lambda self: ntpath.isreserved(str(self))
+"""
 
 
 class Historical:
@@ -41,7 +47,7 @@ class Historical:
 
     def run(self, code, *args, check=True):
         return subprocess.run(
-            [sys.executable, "-c", code, *map(str, args)], capture_output=True, text=True,
+            [sys.executable, "-c", OLD_PRELUDE + code, *map(str, args)], capture_output=True, text=True,
             cwd=self.source, env=dict(os.environ, PYTHONPATH=str(self.source / "src")),
             timeout=40, check=check,
         )
@@ -61,7 +67,7 @@ def test_cumulative_contract():
     assert len(rows) == len(delta["changes"])
     for row in previous["changes"]:
         assert rows[row["json_pointer"]]["before"] == row["before"]
-    assert rows["/distribution/version"]["after"]["value"] == __version__ == "0.3.1"
+    assert rows["/distribution/version"]["after"]["value"] == __version__ == "1.0.0"
     from agent_bus_mcp import __file__ as package_file
 
     for path in Path(package_file).parent.rglob("*.py"):
@@ -129,7 +135,11 @@ def test_prefix_upgrade_and_downgrade_path_a(spec, tmp_path):
     old_meta = metadata(db)
     assert old_meta["created_by"] == old_meta["last_migrated_by"] == "agent-bus-server 0.3.0"
     _bootstrap.ensure_initialized(spec, True)
-    assert metadata(db) == old_meta
+    upgraded_meta = metadata(db)
+    assert upgraded_meta["bus_epoch"] == old_meta["bus_epoch"]
+    assert upgraded_meta["created_by"] == "agent-bus-server 0.3.0"
+    assert upgraded_meta["schema_version"] == str(_schema.SCHEMA_VERSION)
+    assert upgraded_meta["last_migrated_by"] == _schema.BUILD
 
     open_seat(spec)
     out = spec.root / "backups/exports"
@@ -139,8 +149,10 @@ def test_prefix_upgrade_and_downgrade_path_a(spec, tmp_path):
     assert io.read(last)["build"] == _schema.BUILD
     inventory = {p.parent.name: io.digest(p) for p in (first, last)}
     assert _restore.restore(spec.root, first, last, inventory, apply=True)["changed"]
-    assert metadata(db) == dict(old_meta, bus_epoch=io.read(spec.root / "profile.json")["bus_epoch"])
-    prior.run(BASE_OFFLINE, spec.root)
+    assert metadata(db) == dict(upgraded_meta, bus_epoch=io.read(spec.root / "profile.json")["bus_epoch"])
+    # Prior v0.3.0 build only knows schema v1 and must fail closed on schema v2;
+    # rollback to v0.3.0 uses pre-upgrade backups (Path B).
+    assert prior.run(BASE_OFFLINE, spec.root, check=False).returncode != 0
 
 
 def test_downgrade_path_b_same_root(spec, tmp_path):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -11,12 +12,15 @@ import secrets
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_bus_mcp import _write_admission
 from agent_bus_mcp._bus import provider
 from agent_bus_mcp._bus.identity import FACADE_SEAT_RE, AuthContext
-from agent_bus_mcp._bus.storage import _mkdir_private_ancestors
+from agent_bus_mcp._bus.storage import BusStorage, _mkdir_private_ancestors
+
+if TYPE_CHECKING:
+    from agent_bus_mcp._bus.keys import AuthKeyStore
 
 _LOGGER = logging.getLogger("bus_auth_server")
 
@@ -36,7 +40,7 @@ _SEQUENCE_ISOLATED_ALERT_RESULTS: frozenset[str] = frozenset(
 class _Mode0600RotatingFileHandler(logging.handlers.RotatingFileHandler):
     """RotatingFileHandler enforcing POSIX 0600 on initial open and every rollover."""
 
-    def _open(self):  # type: ignore[override]
+    def _open(self):
         if provider.auth_server().os.name != "nt":
             flags = (
                 provider.auth_server().os.O_WRONLY
@@ -46,10 +50,8 @@ class _Mode0600RotatingFileHandler(logging.handlers.RotatingFileHandler):
             if hasattr(provider.auth_server().os, "O_NOFOLLOW"):
                 flags |= provider.auth_server().os.O_NOFOLLOW
             fd = provider.auth_server().os.open(self.baseFilename, flags, 0o600)
-            try:
+            with contextlib.suppress(OSError):
                 provider.auth_server().os.chmod(self.baseFilename, 0o600)
-            except OSError:
-                pass
             return provider.auth_server().os.fdopen(
                 fd, self.mode, encoding=self.encoding, errors=self.errors
             )
@@ -76,17 +78,15 @@ class _SanitizedAuditLogger:
         self._alert_lock = provider.auth_server().threading.Lock()
         self._req_logger: logging.Logger | None = None
         self._alarm_logger: logging.Logger | None = None
-        self._logger_handlers: list[tuple[logging.Logger, logging.Handler]] = []
+        self._logger_handlers: list[tuple[logging.Logger, logging.handlers.RotatingFileHandler]] = []
         self._log_lock = provider.auth_server().threading.Lock()
         self.request_log_path: Path | None = None
         self.alarm_log_path: Path | None = None
         if log_dir is not None:
             _mkdir_private_ancestors(log_dir)
             if provider.auth_server().os.name != "nt":
-                try:
+                with contextlib.suppress(OSError):
                     provider.auth_server().os.chmod(log_dir, 0o700)
-                except OSError:
-                    pass
             self.request_log_path = log_dir / "auth-requests.jsonl"
             self.alarm_log_path = log_dir / "auth-alarms.jsonl"
             uid = secrets.token_hex(6)
@@ -205,7 +205,10 @@ class _SanitizedAuditLogger:
             self._repeat_counts[key] = self._repeat_counts.get(key, 0) + restore_count
 
 
-class BusAudit:
+class BusAudit(BusStorage):
+    key_store: AuthKeyStore
+    audit_logger: _SanitizedAuditLogger
+
     def _log_key_reload_failure(self, error_type: str) -> None:
         self.audit_logger.log_alarm(
             {
@@ -369,10 +372,9 @@ class BusAudit:
         except Exception as exc:  # best-effort only for non-alarm post-commit logging
             if not swallow_errors or alarm:
                 raise
-            try:
+            # never fail a committed write on stderr error
+            with contextlib.suppress(Exception):
                 sys.stderr.write(f"agent-bus audit log emission failed ({type(exc).__name__})\n")
-            except Exception:  # never fail a committed write on stderr error
-                pass
 
     def record_audit(
         self,

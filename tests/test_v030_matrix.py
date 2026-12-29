@@ -20,14 +20,14 @@ ROOT = Path(__file__).resolve().parents[1]
 HEADER = dict(ref="c" * 40, contract_sha256="d" * 64, lock_sha256="e" * 64)
 
 
-def test_eleven_cells():
-    assert matrix.CELLS == {
+def test_thirteen_cells():
+    assert {
         (name, py)
         for name in ("Linux", "Windows", "Darwin")
-        for py in ("3.11", "3.12", "3.13", "3.14")
-        if (name, py) != ("Darwin", "3.14")
-    }
-    assert len(matrix.CELLS) == 11
+        for py in ("3.11", "3.12", "3.13", "3.14", "3.15")
+        if (name, py) not in {("Darwin", "3.14"), ("Darwin", "3.15")}
+    } == matrix.CELLS
+    assert len(matrix.CELLS) == 13
     assert len(matrix.select("T02,T03::test_actual_old_wheel,T03::test_schema_equality_v022")) == 8
     assert len(matrix.select("T02")) == 6
     with pytest.raises(ValueError):
@@ -42,6 +42,17 @@ def test_installed_origins(tmp_path):
         matrix.origin(ROOT / "src/agent_bus_mcp", tmp_path)
     with pytest.raises(ValueError):
         matrix.skip_reason("unreviewed", "anything")
+
+
+def test_isolated_job_can_import_relay_tools(tmp_path):
+    """The protected runner gets the relay files without a source checkout."""
+    matrix.installed(tmp_path, [*gate.RELAY_FILES, gate.DELTA])
+    probe = (
+        "import sys; sys.path.insert(0, 'tools'); "
+        "from run_matrix import installed_origin; "
+        "from protected_gate import SELECT_BY_MODE"
+    )
+    subprocess.run([sys.executable, "-I", "-c", probe], cwd=tmp_path, check=True)
 
 
 def test_digest_required(tmp_path, monkeypatch):
@@ -554,7 +565,8 @@ def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
         gate.tests(raw, "paired")
     rows = receipts.export_schema_rows(tmp_path / "store")
     assert receipts.verify_schema_rows(rows, gate.contract.SCHEMA) == []
-    assert receipts.schema_rows_digest(rows["initialized"]) == gate.contract.SCHEMA
+    core_rows, index_ok = receipts.split_index_rows(rows["initialized"])
+    assert index_ok and receipts.schema_rows_digest(core_rows) == gate.contract.SCHEMA
     (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(rows))
     gate.tests(raw, "paired")
 
@@ -568,10 +580,14 @@ def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
             gate.tests(raw, "paired")
 
     refused(lambda doc: doc["initialized"][0].__setitem__(4, "CREATE TABLE other(x)"), "legacy schema row")
-    refused(lambda doc: doc["initialized"].pop(), "legacy schema row")
+    size = len(receipts._INDEX_NAMES)
+    core = len(rows["initialized"]) - size
+    refused(lambda doc: doc["initialized"].pop(), "search index")
+    refused(lambda doc: doc["initialized"][-1].__setitem__(4, "x"), "search index")
+    refused(lambda doc: doc["initialized"].pop(core - 1), "legacy schema row")
     refused(lambda doc: doc["fresh_v0"].pop(), "fresh v0 schema differs")
-    refused(lambda doc: doc["initialized"][-2].__setitem__(1, "other_meta"), "unexpected object")
-    refused(lambda doc: doc["initialized"][-1].__setitem__(4, "x"), "digest mismatch")
+    refused(lambda doc: doc["initialized"][core - 2].__setitem__(1, "other_meta"), "unexpected object")
+    refused(lambda doc: doc["initialized"][core - 1].__setitem__(4, "x"), "digest mismatch")
     refused(lambda doc: doc.update(verdict="pass"), "unexpected fields")
     refused(lambda doc: doc.update(legacy=[], fresh_v0=[]), "empty")
     (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(rows))

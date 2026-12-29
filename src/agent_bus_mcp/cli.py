@@ -36,6 +36,9 @@ _BOOT = {
     "--dark-reader-notify": "str", "--read-byte-budget": "budget",
 }
 _SPECS: dict[str, dict[str, str]] = {
+    "quickstart": {**_P, **_M, **_J, "--seats": "csv", "--bus": "str"},
+    "status": {**_P, **_J},
+    "mcp-config": {**_P, **_J, "--seat": "str", "--uvx": "flag"},
     "init": {**_P, **_M, **_J, **_BOOT},
     "setup": {
         **_P, **_M, **_J, **_H, **_BOOT, "--seat": "str", "--role": "role", "--offline": "flag",
@@ -44,12 +47,13 @@ _SPECS: dict[str, dict[str, str]] = {
     "serve": {**_P, "--audit-checkpoint-dir": "abs", "--supervisor-pid": "gen", "--supervisor-birth": "birth"},
     "service:install": {**_P, **_M, **_J, "--user": "flag", "--with-health-check": "flag"},
     "service:uninstall": {**_P, **_M, **_J, "--user": "flag"},
-    "service:status": {**_P, **_J, "--user": "flag"},
-    "service:start": {**_P, **_J, "--user": "flag", "--timeout": "service_seconds"},
-    "service:stop": {**_P, **_J, "--user": "flag", "--timeout": "service_seconds"},
+    "service:status": {**_P, **_J, "--user": "flag", "--background": "flag"},
+    "service:start": {**_P, **_J, "--user": "flag", "--background": "flag", "--timeout": "service_seconds"},
+    "service:stop": {**_P, **_J, "--user": "flag", "--background": "flag", "--timeout": "service_seconds"},
+    "service:_background": {"--state-root": "abs", "--launch-id": "nonce"},
     "service:_supervise": {"--state-root": "abs"},
     "service:_health-tick": {"--state-root": "abs"},
-    "proxy": {**_P, "--seat": "str", "--check": "flag"},
+    "proxy": {**_P, **_J, "--seat": "str", "--check": "flag"},
     "doctor": {**_P, **_J, "--seat": "str", "--role": "drole", "--require-tools": "csv", "--offline": "flag", "--observe": "obs"},
     "admin:backup": {**_P, **_M, **_J, "--out": "abs", "--allow-coordinator-device-drift": "flag"},
     "admin:restore": {**_P, **_M, **_J, "--manifest": "abs", "--reconcile": "abs", "--disposition": "abs"},
@@ -60,6 +64,11 @@ _SPECS: dict[str, dict[str, str]] = {
         "--thread": "str", "--idempotency-key": "str", "--notify-on-complete": "flag", "--hop": "nonneg",
     },
     "read": {**_P, **_J, "--seat": "str", "--ids-only": "flag", "--id": "id", "--since-id": "nonneg64", "--limit": "lim", "--peek": "flag"},
+    "search": {
+        **_P, **_J, "--seat": "str", "--query": "str", "--thread": "str",
+        "--from": "str", "--to": "str", "--unread-only": "flag",
+        "--headers-only": "flag", "--limit": "lim",
+    },
     "ack": {**_P, **_J, "--seat": "str", "--id": "id"},
     "complete": {**_P, **_J, "--seat": "str", "--id": "id", "--result-stdin": "flag"},
     "agents": {**_P, **_J, "--seat": "str"},
@@ -90,9 +99,12 @@ _SPECS: dict[str, dict[str, str]] = {
         "--seat": "str", "--role": "role",
     },
 }
+_PROFILE_HELP = "Managed commands use --profile default unless --profile or --state-root is given.\n"
 _HELP = (
     "usage: agent-bus-server [--version] [--help] <command> [options]\n"
-    "commands: init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
+    "commands: quickstart, status, mcp-config, init, setup, serve, proxy, doctor, admin, service, send, read, search, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
+    "Start a local bus with agent-bus-server quickstart --seats grok,reviewer --apply\n"
+    + _PROFILE_HELP
 )
 _ADMIN_HELP = (
     "usage: agent-bus-server admin <subcommand> [options]\n"
@@ -121,15 +133,35 @@ def _scrub_serve_env() -> None:
 
 def _command_help(cmd: str, sub: str | None = None) -> str:
     if cmd == "admin" and sub is None:
-        return _ADMIN_HELP
+        return _ADMIN_HELP + _PROFILE_HELP
     if cmd == "service" and sub is None:
-        return "usage: agent-bus-server service {install,uninstall,start,stop,status} [options]\n"
+        return ("usage: agent-bus-server service {install,uninstall,start,stop,status} [options]\n"
+                "Use start, status or stop with --background for a bus without a service manager.\n"
+                + _PROFILE_HELP)
     key = f"{cmd}:{sub}" if cmd in _NESTED_CMDS and sub else cmd
     spec = _SPECS.get(key)
     if spec is None:
         return _HELP
     label = f"{cmd} {sub}" if cmd in _NESTED_CMDS and sub else cmd
-    return f"usage: agent-bus-server {label} [options]\noptions: {' '.join(sorted(spec))}\n"
+    help_text = f"usage: agent-bus-server {label} [options]\noptions: {' '.join(sorted(spec))}\n"
+    if "--profile" in spec:
+        help_text += _PROFILE_HELP
+    if "--bus" in spec:
+        help_text += "New profiles default to --bus 127.0.0.1:8765. Existing profiles keep their address.\n"
+    if cmd == "quickstart":
+        help_text += "Pass --seats grok,reviewer to plan. Add --apply to enroll and start in the background.\n"
+    elif cmd == "status":
+        help_text += "Inspect the profile, signed listener and AGENT_BUS_SEAT without changing state.\n"
+    elif cmd == "mcp-config":
+        help_text += "Pass --seat NAME for a copyable MCP configuration. --uvx selects the ephemeral launcher.\n"
+    elif cmd == "proxy":
+        help_text += "Set AGENT_BUS_SEAT in the launch environment. --json requires --check.\n"
+    elif cmd == "exit-wake":
+        help_text += (
+            "Use --timeout SECONDS --json with AGENT_BUS_SEAT to wait for unread IDs.\n"
+            "Use --managed with --seat for a watcher, or --status --ids with --seat for a status check.\n"
+        )
+    return help_text
 
 
 def _parse_int(raw: str, lo: int, hi: int) -> int:
@@ -250,11 +282,33 @@ def _validate_v040(key: str, opts: dict[str, Any]) -> None:
             raise _UsageError
 
 
+def _validate_exit_wake(opts):
+    if "timeout" in opts and not opts.get("managed"):
+        if opts.keys() & {"status", "ids", "role", "owner_pid", "owner_start"} or opts.get("seat") == "":
+            raise _UsageError
+        return
+    if not opts.get("seat"):
+        raise _UsageError
+    if opts.get("managed"):
+        if ("status" in opts or "ids" in opts
+            or opts.get("role", "poller") not in ("poller", "wake-controller")
+            or ("owner_pid" in opts) != ("owner_start" in opts)
+            or "owner_start" in opts and not opts["owner_start"]):
+            raise _UsageError
+    elif not (opts.get("status") and opts.get("ids")) or opts.keys() & {
+        "role", "poll_ms", "owner_pid", "owner_start",
+    }:
+        raise _UsageError
+
+
 def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
     if key in ("hook", "spool", "web"):
         _validate_v040(key, opts)
         return
-    if key == "setup":
+    if key == "quickstart":
+        if not opts.get("seats"):
+            raise _UsageError
+    elif key == "setup":
         _validate_setup(opts)
     elif key == "watch":
         explicit = "owner_pid" in opts or "owner_start" in opts
@@ -269,20 +323,13 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         ):
             raise _UsageError
     elif key == "exit-wake":
-        if not opts.get("seat"):
-            raise _UsageError
-        if opts.get("managed"):
-            if ("status" in opts or "ids" in opts
-                or opts.get("role", "poller") not in ("poller", "wake-controller")
-                or ("owner_pid" in opts) != ("owner_start" in opts)
-                or "owner_start" in opts and not opts["owner_start"]):
-                raise _UsageError
-        elif not (opts.get("status") and opts.get("ids")) or opts.keys() & {
-            "role", "timeout", "poll_ms", "owner_pid", "owner_start",
-        }:
-            raise _UsageError
+        _validate_exit_wake(opts)
     elif (
         (key == "serve" and ("supervisor_pid" in opts) != ("supervisor_birth" in opts))
+        or (key == "mcp-config" and not opts.get("seat"))
+        or (key == "proxy" and opts.get("json") and not opts.get("check"))
+        or (opts.get("background") and opts.get("user"))
+        or (key == "service:_background" and not opts.get("launch_id"))
         or (key in {"service:install", "service:uninstall"} and not opts.get("user"))
         or (key.startswith("service:_") and not opts.get("state_root"))
         or (key == "admin:backup" and not opts.get("out"))
@@ -291,6 +338,7 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         or (key == "admin:rotate-listener-key" and (bool(opts.get("to")) == bool(opts.get("retire")) or (opts.get("force") and not opts.get("retire"))))
         or (key == "send" and not (opts.get("to") and opts.get("subject") is not None and opts.get("body_stdin")))
         or (key == "read" and ((opts.get("ids_only") and (opts.get("id") is not None or opts.get("peek"))) or (opts.get("id") is not None and any(k in opts for k in ("since_id", "limit", "peek")))))
+        or (key == "search" and not (opts.get("query") and opts["query"].strip()))
         or (key == "ack" and opts.get("id") is None)
         or (key == "complete" and (opts.get("id") is None or not opts.get("result_stdin")))
         or (key == "poller" and not (opts.get("seat") and opts.get("once")))
@@ -298,11 +346,33 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         raise _UsageError
 
 
-def _emit(payload: dict[str, Any], as_json: bool, out: Any, err: Any) -> None:
+def _unclean_hint(opts: dict[str, Any] | None) -> str:
+    from . import _local
+
+    try:
+        select = _local.selector(opts or {})
+    except ManagedError:
+        select = ["--profile", "default"]
+    cmd = _local.command(["agent-bus-server", "admin", "verify-audit", *select, "--resume", "--apply"])
+    return f"The previous listener stopped uncleanly. Run {cmd} to verify the audit log and resume."
+
+
+def _emit(
+    payload: dict[str, Any], as_json: bool, out: Any, err: Any, *, opts: dict[str, Any] | None = None,
+) -> None:
+    if payload.get("error") == "port_in_use":
+        payload["hint"] = (
+            "Free the configured loopback port and retry. For a new profile, choose another "
+            "available port with --bus 127.0.0.1:8766."
+        )
+    elif payload.get("error") == "unclean" and "hint" not in payload:
+        payload["hint"] = _unclean_hint(opts)
     if as_json:
         out.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
     elif payload.get("ok") is False:
         err.write(f"{payload.get('error', 'error')}\n")
+        if payload.get("hint"):
+            err.write(f"{payload['hint']}\n")
     else:
         out.write(f"{json.dumps(payload, sort_keys=True)}\n")
 
@@ -327,8 +397,30 @@ def _legacy_passthrough(cmd: str, rest: list[str]) -> int:
             sys.argv[0] = prev_argv0
 
 
+def _local_command(root, cmd, opts, stdout, stderr):
+    from . import _local
+
+    as_json = bool(opts.get("json"))
+    if cmd == "status":
+        rc, payload = _local.status(root, opts)
+    elif cmd == "mcp-config":
+        rc, payload = 0, _local.mcp_config(root, opts)
+        if not as_json:
+            stdout.write(json.dumps(payload["config"], indent=2) + "\n")
+            return 0
+    else:
+        from . import _quickstart
+
+        rc, payload = _quickstart.run(root, opts)
+        if not as_json and rc == 0:
+            stdout.write(_quickstart.instructions(payload))
+            return 0
+    _emit(payload, as_json, stdout, stderr, opts=opts)
+    return rc
+
+
 def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, Any], stdin: Any, stdout: Any, stderr: Any, *, launch: float | None = None) -> int:
-    if cmd == "serve" or cmd == "service" and sub in {"_supervise", "_health-tick"}:
+    if cmd == "serve" or cmd == "service" and sub in {"_supervise", "_health-tick", "_background"}:
         _scrub_serve_env()
     from . import _paths
 
@@ -351,6 +443,8 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
         rc, payload = _watch.unparseable_status(opts["seat"])
         _emit(payload, bool(opts.get("json")), stdout, stderr)
         return rc
+    if cmd in ("status", "mcp-config", "quickstart"):
+        return _local_command(root, cmd, opts, stdout, stderr)
     if cmd == "watch":
         from . import _watch
 
@@ -382,6 +476,10 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
     if cmd == "proxy":
         from . import proxy
 
+        if opts.get("json"):
+            payload = proxy.check_ready(root, seat=opts.get("seat"), identity=lambda: meta)
+            _emit(payload, True, stdout, stderr)
+            return 0
         bin_in = None if stdin is None else getattr(stdin, "buffer", stdin)
         bin_out = None if stdout is None else getattr(stdout, "buffer", stdout)
         return int(proxy.run(root, seat=opts.get("seat"), check=bool(opts.get("check")), stdin=bin_in, stdout=bin_out, identity=lambda: meta))
@@ -416,8 +514,9 @@ def _dispatch(cmd: str, sub: str | None, opts: dict[str, Any], meta: dict[str, A
     elif cmd == "admin":
         rc, payload = _operations.run_admin(root, sub or "", opts)
     else:
-        rc, payload = _operations.run_client(root, cmd, opts, stdin.read() if cmd in ("send", "complete") else "")
-    _emit(payload, bool(opts.get("json")), stdout, stderr)
+        body = stdin.read() if cmd in ("send", "complete") else ""
+        rc, payload = _operations.run_client(root, cmd, opts, body, launch=launch)
+    _emit(payload, bool(opts.get("json")), stdout, stderr, opts=opts)
     return rc
 
 
@@ -439,6 +538,7 @@ def _handle_help(args: list[str], out_s: Any) -> bool:
 
 def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
     launch = time.perf_counter()
+    identity_check = identity or partial(_identity.guard, allow_uv_launcher=True)
     args = list(sys.argv[1:] if argv is None else argv)
     in_s, out_s, err_s = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     if args in (["--help"], ["-h"]):
@@ -452,7 +552,7 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             out_s.write(_HELP)
             return 2
         try:
-            return _dispatch("proxy", None, {}, (identity or _identity.guard)(), stdin, stdout, err_s)
+            return _dispatch("proxy", None, {}, identity_check(), stdin, stdout, err_s)
         except ManagedError as exc:
             err_s.write(f"{exc.code}\n")
             return int(exc.exit_code)
@@ -463,27 +563,27 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
             _emit({"v": 1, "ok": False, "error": "usage_error", "changed": False}, "--json" in args[:sep_idx], out_s, err_s)
             return 2
         try:
-            (identity or _identity.guard)()
+            identity_check()
         except ManagedError as exc:
             err_s.write(f"{exc.code}\n")
             return int(exc.exit_code)
         return _legacy_passthrough(cmd, args[2:])
-    want_json = "--json" in args and cmd not in ("serve", "proxy")
+    want_json = "--json" in args and cmd != "serve" and (cmd != "proxy" or "--check" in args)
     opts = {}
     try:
         if _handle_help(args, out_s):
             return 0
         sub, key, tail = (args[1], f"{cmd}:{args[1]}", args[2:]) if cmd in _NESTED_CMDS and len(args) >= 2 else (None, cmd, args[1:])
         if cmd != "service":
-            meta = (identity or _identity.guard)()
+            meta = identity_check()
         if ":" in cmd or key not in _SPECS:
             raise _UsageError
         opts = _parse_opts(_SPECS[key], tail)
         _validate_cmd(key, opts)
         if cmd == "service":
-            identity_check = identity or partial(_identity.guard, allow_uv_launcher=True)
             meta = identity_check if sub == "stop" else identity_check()
-        return _dispatch(cmd, sub, opts, meta, stdin if cmd == "proxy" else in_s, stdout if cmd == "proxy" else out_s, err_s, launch=launch)
+        stream = cmd == "proxy" and not opts.get("check")
+        return _dispatch(cmd, sub, opts, meta, stdin if stream else in_s, stdout if stream else out_s, err_s, launch=launch)
     except _UsageError:
         if cmd == "service":
             return _service_error(args, "usage_error", 2, want_json, out_s, err_s)
@@ -496,32 +596,32 @@ def main(argv: list[str] | None = None, *, identity: Any = None, stdin: Any = No
         return 2
     except ManagedError as exc:
         if cmd == "service":
-            return _service_error(args, exc.code, int(exc.exit_code), want_json, out_s, err_s)
+            return _service_error(args, exc.code, int(exc.exit_code), want_json, out_s, err_s, opts=opts)
         body: dict[str, Any] = {"v": 1, "ok": False, "error": exc.code}
         if cmd == "watch":
             body["seat"] = opts.get("seat")
         if getattr(exc, "outcome", None) == "unknown":
             body["outcome"] = "unknown"
-            _emit(body, want_json, out_s, err_s)
+            _emit(body, want_json, out_s, err_s, opts=opts)
             return 1
         committed = "enrollment_committed" in getattr(exc, "__notes__", ())
         body["changed"] = committed
         if committed:
             body["committed"] = True
-        _emit(body, want_json, out_s, err_s)
+        _emit(body, want_json, out_s, err_s, opts=opts)
         return int(exc.exit_code)
     except Exception:
         if cmd == "service":
-            return _service_error(args, "operation_failed", 1, want_json, out_s, err_s)
+            return _service_error(args, "operation_failed", 1, want_json, out_s, err_s, opts=opts)
         _emit({"v": 1, "ok": False, "error": "operation_failed", "changed": False}, want_json, out_s, err_s)
         return 1
 
 
-def _service_error(args, error, code, want_json, stdout, stderr):
+def _service_error(args, error, code, want_json, stdout, stderr, *, opts=None):
     from ._service import envelope
 
     if stdout is not None and stderr is not None:
-        _emit(envelope(args[1] if len(args) > 1 else "unknown", error=error), want_json, stdout, stderr)
+        _emit(envelope(args[1] if len(args) > 1 else "unknown", error=error), want_json, stdout, stderr, opts=opts)
     return code
 
 

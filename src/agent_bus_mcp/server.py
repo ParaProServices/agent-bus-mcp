@@ -114,6 +114,7 @@ __all__ = [
     "read_inbox_ids",
     "read_inbox_status",
     "resolve_server_config",
+    "search_messages",
     "send_message",
     "validate_bare_hostname",
     "whoami",
@@ -389,7 +390,7 @@ def _build_allowed_hosts(
             host_literal = f"[{ip}]" if ip.version == 6 else str(ip)
             hosts.append(f"{host_literal}:{port}")
             hosts.append(host_literal)
-            if ip.version == 6 and ip.ipv4_mapped is not None:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
                 # Python 3.11.9 formats ipv4_mapped as hex (::ffff:7f00:2), whereas
                 # 3.11.14+/3.14 format it in dotted-quad form (::ffff:127.0.0.2).
                 mapped = ip.ipv4_mapped
@@ -572,12 +573,14 @@ def resolve_server_config(
         else None
     )
 
-    if eff_tunnel is not None:
-        if eff_public is None or _is_syntactic_loopback_host(eff_public):
-            raise ValueError(
-                "--tunnel-mode / AGENT_BUS_TUNNEL_MODE requires a non-loopback "
-                "--public-host / AGENT_BUS_PUBLIC_HOST bare RFC hostname"
-            )
+    if (
+        eff_tunnel is not None
+        and (eff_public is None or _is_syntactic_loopback_host(eff_public))
+    ):
+        raise ValueError(
+            "--tunnel-mode / AGENT_BUS_TUNNEL_MODE requires a non-loopback "
+            "--public-host / AGENT_BUS_PUBLIC_HOST bare RFC hostname"
+        )
 
     raw_extra_hosts = _split_csv_values(extra_hosts, env_var="AGENT_BUS_ALLOWED_HOSTS")
     validated_hosts = tuple(
@@ -885,6 +888,7 @@ ack_message = _make_lazy_tool("ack_message")
 complete_message = _make_lazy_tool("complete_message")
 read_changelog = _make_lazy_tool("read_changelog")
 list_agents = _make_lazy_tool("list_agents")
+search_messages = _make_lazy_tool("search_messages")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

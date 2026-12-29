@@ -9,9 +9,10 @@ import re
 import secrets
 import stat
 import time
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import _managed_http as managed_http
 from . import _paths as paths

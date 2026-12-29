@@ -1,13 +1,13 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ParaProServices/agent-bus-server",
-  "description": "Authenticated local agent coordination over a configured SQLite message bus.",
+  "description": "Fail-closed SQLite MCP bus for local agent fleets. Install with pip install agent-bus-server",
   "repository": {"url": "https://github.com/ParaProServices/agent-bus-mcp", "source": "github"},
-  "version": "0.3.1",
+  "version": "1.0.0",
   "packages": [{
     "registryType": "pypi",
     "identifier": "agent-bus-server",
-    "version": "0.3.1",
+    "version": "1.0.0",
     "runtimeHint": "uvx",
     "transport": {"type": "stdio"},
     "environmentVariables": [

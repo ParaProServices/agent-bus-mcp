@@ -1,6 +1,6 @@
 {
   "name": "agent-bus",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "description": "Six skills for a local Agent Bus seat, with Stop and idle-wake hooks that read message IDs and counts.",
   "author": {
     "name": "David O'Rourke"

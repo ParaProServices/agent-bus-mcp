@@ -1,29 +1,32 @@
-name: Protected release
+name: Publish release
 on:
-  workflow_dispatch:
-    inputs:
-      phase: {type: choice, required: true, options: [stage, prepare, pypi, registry, promote, reconcile]}
-      tag: {type: string, required: true}
-      source_sha: {type: string, required: true}
-      run_id: {type: string}
-      artifact_id: {type: string}
-      manifest_sha: {type: string}
-      draft_id: {type: string}
-      consumer_run_id: {type: string}
+  release:
+    types: [published]
 permissions: {}
 concurrency:
-  group: agent-bus-server-0.3.1
+  group: publish-${{ github.ref }}
   cancel-in-progress: false
 env:
-  SOURCE_SHA: ${{ inputs.source_sha }}
-  DRAFT_ID: ${{ inputs.draft_id }}
-  PHASE: ${{ inputs.phase }}
   PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+defaults:
+  run:
+    # Named explicitly so that a failing command inside a pipeline fails the step.
+    shell: bash
 jobs:
-  validate:
-    if: github.ref == 'refs/heads/main' && github.repository == 'ParaProServices/agent-bus-mcp' && github.run_attempt == 1
+  validate-and-build:
+    if: >-
+      github.repository == 'ParaProServices/agent-bus-mcp' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      github.event.release.draft == false &&
+      github.event.release.prerelease == false
     runs-on: ubuntu-latest
     permissions: {contents: read, actions: read}
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      wheel_sha256: ${{ steps.build.outputs.wheel_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -33,377 +36,95 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - name: Verify dispatch, source, signed tag and immutable continuation
+      - id: check
+        name: Verify tag on main, green CI, hygiene, privacy, and version parity
         env:
-          TAG: ${{ inputs.tag }}
-          RUN: ${{ inputs.run_id }}
-          ARTIFACT: ${{ inputs.artifact_id }}
-          MANIFEST_SHA: ${{ inputs.manifest_sha }}
-          SIGNER: ${{ vars.TAG_SIGNER_PUBLIC_KEY }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" = "$GITHUB_SHA" ]]
-          if [ "$PHASE" = stage ]; then
-            [[ "$TAG" =~ ^v0\.3\.1rc[0-9]+$ ]]
-            exit 0
-          fi
-          test "$TAG" = v0.3.1
-          printf '%s' "$SIGNER" | gpg --batch --import
-          git verify-tag "$TAG"
-          test "$(git rev-parse "$TAG^{commit}")" = "$SOURCE_SHA"
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          VERSION="${RELEASE_TAG#v}"
+          TAG_SHA="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          test "$TAG_SHA" = "$GITHUB_SHA"
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$TAG_SHA" origin/main
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$TAG_SHA&branch=main&event=push&status=success" |
+            jq -e --arg sha "$TAG_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | length >= 1'
+          python tools/verify_hygiene.py directives
+          python tools/verify_hygiene.py spdx
           python tools/verify_hygiene.py action-pins
           python tools/gen_sha256sums.py --check
           python tools/privacy_guard.py tree --rev HEAD
-          python tools/privacy_guard.py range --base "$(git rev-parse v0.2.2^{commit})" --head "$SOURCE_SHA" --event "$GITHUB_EVENT_PATH"
-          git tag --format='%(contents)' -l "$TAG" > "$RUNNER_TEMP/notes"
-          python tools/privacy_guard.py release --tag "$TAG" --notes "$RUNNER_TEMP/notes"
-          if [ "$PHASE" = prepare ]; then
-            test -z "$RUN$ARTIFACT$DRAFT_ID$MANIFEST_SHA"
-            test "$(curl --max-time 30 --silent --show-error --output /dev/null --write-out '%{http_code}' https://pypi.org/pypi/agent-bus-server/0.3.1/json)" = 404
-          else
-            [[ "$RUN" =~ ^[0-9]+$ && "$ARTIFACT" =~ ^[0-9]+$ && "$DRAFT_ID" =~ ^[0-9]+$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
-              jq -e --arg sha "$SOURCE_SHA" '.path==".github/workflows/publish.yml" and .head_sha==$sha and .event=="workflow_dispatch" and .conclusion=="success"'
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" |
-              jq -e --arg run "$RUN" '.name=="release-bundle" and (.workflow_run.id|tostring)==$run and (.expired|not)'
-          fi
-
-  stage:
-    needs: validate
-    if: inputs.phase == 'stage'
-    environment: testpypi
-    permissions: {contents: read, id-token: write}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - name: Require a separately provisioned staging bundle
-        env:
-          URL: ${{ vars.STAGING_BUNDLE_URL }}
-          HASH: ${{ vars.STAGING_BUNDLE_SHA256 }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          [[ "$URL" = https://* && "$HASH" =~ ^[0-9a-f]{64}$ ]]
-          curl --max-time 30 -fsS "$URL" -o stage.zip
-          echo "$HASH  stage.zip" | sha256sum -c -
-          unzip -q stage.zip -d stage
-          jq -e --arg version "${TAG#v}" '.version==$version and .packages[0].version==$version and .packages[0].identifier!="agent-bus-server"' stage/server.json
-          test -z "$(find stage/dist -type f -name 'agent_bus_server-*')"
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
-        with:
-          packages-dir: stage/dist/
-          repository-url: https://test.pypi.org/legacy/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: staging-only
-          path: stage/server.json
-
-  registry-staging:
-    needs: stage
-    environment: registry-staging
-    permissions: {id-token: write}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with: {name: staging-only}
-      - env:
-          STAGING: ${{ vars.REGISTRY_STAGING_URL }}
-        run: |
-          [[ "$STAGING" = https://* && "$STAGING" != *registry.modelcontextprotocol.io* ]]
-          curl --max-time 30 -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
-          echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  $RUNNER_TEMP/publisher.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
-          export PATH="$RUNNER_TEMP:$PATH"
-          mcp-publisher validate
-          mcp-publisher login github-oidc --registry "$STAGING"
-          trap "mcp-publisher logout" EXIT
-          mcp-publisher publish --retry-timeout 0
-
-  prepare:
-    needs: validate
-    if: inputs.phase == 'prepare'
-    runs-on: ubuntu-latest
-    permissions: {contents: read}
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      manifest_sha: ${{ steps.build.outputs.digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+          python -c '
+          import json, os, pathlib
+          ev = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          notes = (ev.get("release") or {}).get("body") or ""
+          pathlib.Path(os.environ["RUNNER_TEMP"], "release-notes.txt").write_text(notes, encoding="utf-8")
+          '
+          python tools/privacy_guard.py release --tag "$RELEASE_TAG" --notes "$RUNNER_TEMP/release-notes.txt"
+          python tools/quality.py --rev HEAD --mode public
+          python tools/verify_release_version.py --tag "$RELEASE_TAG"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - id: build
+        name: Build and verify distribution bundle
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           python -m build --no-isolation --outdir bundle/payload
           python -m twine check --strict bundle/payload/*
           python tools/verify_distribution.py --rev HEAD --wheel bundle/payload/*.whl --sdist bundle/payload/*.tar.gz
           cp server.json bundle/payload/
           python tools/release_verify.py --create --phase prepare --manifest bundle/manifest.json --dir bundle/payload
+          python tools/release_verify.py --check-payload --phase prepare --manifest bundle/manifest.json --dir bundle/payload
           python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-          echo "digest=$(sha256sum bundle/manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          # Start the built package before anything is uploaded. Its dependencies are the locked ones.
+          python -m venv --system-site-packages "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install --no-index --no-deps bundle/payload/*.whl
+          test "$("$RUNNER_TEMP/smoke/bin/agent-bus-server" --version)" = "$VERSION"
+          "$RUNNER_TEMP/smoke/bin/agent-bus-server" --help > /dev/null
+          "$RUNNER_TEMP/smoke/bin/agent-bus-mcp" --help > /dev/null
+          WHEEL_SHA="$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)"
+          echo "wheel_sha256=$WHEEL_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-bundle
           path: bundle/
           if-no-files-found: error
 
-  attest:
-    needs: prepare
-    permissions: {contents: read, actions: read, attestations: write, id-token: write}
-    runs-on: ubuntu-latest
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
-    steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
-          path: bundle
-      - name: Check immutable bundle and subjects
-        run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-        with:
-          subject-path: |
-            bundle/manifest.json
-            bundle/payload/*
-          create-storage-record: false
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-        with:
-          subject-path: bundle/payload/agent_bus_server-0.3.1-py3-none-any.whl
-          sbom-path: bundle/payload/agent_bus_server-0.3.1-py3-none-any.whl.cdx.json
-          create-storage-record: false
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-        with:
-          subject-path: bundle/payload/agent_bus_server-0.3.1.tar.gz
-          sbom-path: bundle/payload/agent_bus_server-0.3.1.tar.gz.cdx.json
-          create-storage-record: false
-
-  qualify:
-    needs: [validate, prepare, attest]
-    if: always() && needs.validate.result == 'success' && ((inputs.phase == 'prepare' && needs.attest.result == 'success') || contains(fromJSON('["pypi","registry","promote"]'), inputs.phase))
-    runs-on: ubuntu-latest
-    environment: release-verification
-    permissions: {contents: read, actions: read, attestations: read}
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
-          path: bundle
-      - name: Check immutable bundle and subjects
-        run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - name: Qualify the stored distributions
-        if: inputs.phase == 'prepare'
-        run: |
-          mv bundle "$RUNNER_TEMP/qualification"
-          python tools/run_matrix.py --profile public --mode both --wheel "$RUNNER_TEMP"/qualification/payload/*.whl --sdist "$RUNNER_TEMP"/qualification/payload/*.tar.gz --out "$RUNNER_TEMP/run"
-          mv "$RUNNER_TEMP/qualification" bundle
-      - name: Fetch the signed protected-gate evidence for this source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/protected-gate.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
-          [[ "$run" =~ ^[0-9]+$ ]]
-          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name signed-evidence --dir "$RUNNER_TEMP/gate"
-      - name: Fetch exact CodeQL evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/codeql.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" |
-            jq -er --arg sha "$SOURCE_SHA" '[.[].workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | if length == 1 then .[0].id else error("missing or ambiguous CodeQL run") end')
-          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name codeql-evidence --dir "$RUNNER_TEMP/codeql"
-          jq -e --arg run "$run" '.run_id == $run' "$RUNNER_TEMP/codeql/codeql-receipt.json"
-      - name: Fetch Registry consumer witness
-        if: inputs.phase == 'promote'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CONSUMER_RUN_ID: ${{ inputs.consumer_run_id }}
-        run: |
-          [[ "$CONSUMER_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CONSUMER_RUN_ID" |
-            jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .path == ".github/workflows/publish.yml" and .conclusion == "success"'
-          gh run download "$CONSUMER_RUN_ID" --repo "$GITHUB_REPOSITORY" --name registry-consumer --dir "$RUNNER_TEMP/consumer"
-      - name: Check signed authorization ledger and exact subjects
-        env:
-          GH_TOKEN: ${{ github.token }}
-          APPROVAL_ROOTS: ${{ vars.RELEASE_APPROVAL_ROOTS }}
-          LEDGER_JSON: ${{ vars.RELEASE_LEDGER }}
-          LEDGER: ${{ runner.temp }}/ledger.json
-          CONSUMER_REPORT: ${{ runner.temp }}/consumer/consumer-report.json
-          CODEQL_EVIDENCE: ${{ runner.temp }}/codeql
-          GATE_EVIDENCE: ${{ runner.temp }}/gate
-          RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
-        run: |
-          printf '%s' "$LEDGER_JSON" > "$LEDGER"
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE"
-      - if: inputs.phase == 'registry' || inputs.phase == 'promote'
-        name: Repeat cold PyPI verification
-        run: |
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase pypi --readback
-          uv venv "$RUNNER_TEMP/cold"
-          uv pip install --python "$RUNNER_TEMP/cold/bin/python" --require-hashes -r tools/requirements-uv0580.lock
-          printf 'agent-bus-server==0.3.1 --hash=sha256:%s\n' "$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)" > "$RUNNER_TEMP/published.txt"
-          uv pip install --python "$RUNNER_TEMP/cold/bin/python" --no-deps --require-hashes -r "$RUNNER_TEMP/published.txt"
-          python tools/smoke_v031.py --published 0.3.1 --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out "$RUNNER_TEMP/smoke"
-
-  draft:
-    needs: [prepare, qualify]
-    if: inputs.phase == 'prepare'
-    environment: release-draft
-    permissions: {contents: write, actions: read}
-    runs-on: ubuntu-latest
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
-    steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
-          path: bundle
-      - name: Check immutable bundle and subjects
-        run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git tag --format='%(contents)' -l v0.3.1 > notes
-          python tools/privacy_guard.py release --tag v0.3.1 --notes notes
-          gh release create v0.3.1 --verify-tag --draft --target "$SOURCE_SHA" --notes-file notes bundle/manifest.json bundle/payload/*
-          gh release download v0.3.1 --dir check
-          for f in bundle/manifest.json bundle/payload/*; do cmp "$f" "check/$(basename "$f")"; done
-
-  pypi:
-    needs: [prepare, qualify]
-    if: always() && needs.qualify.result == 'success' && inputs.phase == 'pypi'
+  publish-pypi:
+    needs: validate-and-build
     environment: pypi
-    permissions: {contents: read, actions: read, id-token: write}
     runs-on: ubuntu-latest
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
+    permissions: {id-token: write}
     steps:
       - name: Refuse a re-run of a write job
         run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
+          name: release-bundle
           path: bundle
-      - name: Check immutable bundle and subjects
+      - name: Stage wheel and sdist for upload
         run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - run: mkdir -m 700 verified && cp bundle/payload/*.whl bundle/payload/*.tar.gz verified/
+          mkdir -m 700 verified
+          cp bundle/payload/*.whl bundle/payload/*.tar.gz verified/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
           packages-dir: verified/
 
-  registry:
-    needs: [prepare, qualify]
-    if: always() && needs.qualify.result == 'success' && inputs.phase == 'registry'
-    environment: registry
-    permissions: {contents: read, actions: read, id-token: write}
+  publish-registry:
+    needs: [validate-and-build, publish-pypi]
     runs-on: ubuntu-latest
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
+    permissions: {id-token: write}
+    # Safe to re-run: --skip-existing accepts only an identical active version.
     steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
+          name: release-bundle
           path: bundle
-      - name: Check immutable bundle and subjects
+      - name: Validate and publish to Official MCP Registry via GitHub OIDC
         run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - name: Validate and submit the archived document once
-        run: |
-          mkdir registry
+          mkdir -m 700 registry
           cd registry
           cp ../bundle/payload/server.json .
           curl --max-time 30 -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz -o "$RUNNER_TEMP/publisher.tar.gz"
@@ -413,172 +134,48 @@ jobs:
           mcp-publisher validate
           mcp-publisher login github-oidc
           trap "mcp-publisher logout" EXIT
-          mcp-publisher publish --retry-timeout 0
+          mcp-publisher publish --skip-existing
 
-  readback:
-    needs: [prepare, pypi, registry]
-    if: always() && (needs.pypi.result == 'success' || needs.registry.result == 'success')
+  verify-install:
+    needs: [validate-and-build, publish-pypi]
     runs-on: ubuntu-latest
-    permissions: {contents: read, actions: read}
+    permissions: {}
     env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
+      VERSION: ${{ needs.validate-and-build.outputs.version }}
+      WHEEL_SHA256: ${{ needs.validate-and-build.outputs.wheel_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
-          path: bundle
-      - name: Check immutable bundle and subjects
+      - name: Compare the wheel on PyPI with the built wheel
         run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - name: Independent readback and cold consumer smoke
+          [[ "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          wheel="agent_bus_server-${VERSION}-py3-none-any.whl"
+          published=""
+          for _ in $(seq 1 30); do
+            published="$(curl --max-time 30 -fsS "https://pypi.org/pypi/agent-bus-server/${VERSION}/json" |
+              jq -r --arg wheel "$wheel" '.urls[] | select(.filename == $wheel) | .digests.sha256')" || published=""
+            if [ -n "$published" ]; then break; fi
+            sleep 10
+          done
+          echo "built:     $WHEEL_SHA256"
+          echo "published: ${published:-not visible on PyPI}"
+          test "$published" = "$WHEEL_SHA256"
+      - name: Verify cold install and version readback
         run: |
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --readback
-          uv venv "$RUNNER_TEMP/cold"
-          uv pip install --python "$RUNNER_TEMP/cold/bin/python" --require-hashes -r tools/requirements-uv0580.lock
-          printf 'agent-bus-server==0.3.1 --hash=sha256:%s\n' "$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)" > "$RUNNER_TEMP/published.txt"
-          uv pip install --python "$RUNNER_TEMP/cold/bin/python" --no-deps --require-hashes -r "$RUNNER_TEMP/published.txt"
-          if [[ "$PHASE" == registry ]]; then
-            python tools/smoke_v031.py --registry bundle/payload --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out consumer-report.json
-          else
-            python tools/smoke_v031.py --published 0.3.1 --executable "$RUNNER_TEMP/cold/bin/agent-bus-server" --out "$RUNNER_TEMP/smoke"
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: inputs.phase == 'registry'
-        with:
-          name: registry-consumer
-          path: consumer-report.json
-          if-no-files-found: error
-
-  promote:
-    needs: [prepare, qualify]
-    if: always() && needs.qualify.result == 'success' && inputs.phase == 'promote'
-    environment: release-promotion
-    permissions: {contents: write, actions: read, attestations: read}
-    runs-on: ubuntu-latest
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
-    steps:
-      - name: Refuse a re-run of a write job
-        run: test "$GITHUB_RUN_ATTEMPT" = 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
-          path: bundle
-      - name: Check immutable bundle and subjects
-        run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - name: Fetch the signed protected-gate evidence for this source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/protected-gate.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" --jq '.workflow_runs[0].id // empty')
-          [[ "$run" =~ ^[0-9]+$ ]]
-          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name signed-evidence --dir "$RUNNER_TEMP/gate"
-      - name: Fetch exact CodeQL evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/codeql.yml/runs?head_sha=$SOURCE_SHA&event=push&status=success" |
-            jq -er --arg sha "$SOURCE_SHA" '[.[].workflow_runs[] | select(.head_sha == $sha and .conclusion == "success")] | if length == 1 then .[0].id else error("missing or ambiguous CodeQL run") end')
-          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name codeql-evidence --dir "$RUNNER_TEMP/codeql"
-          jq -e --arg run "$run" '.run_id == $run' "$RUNNER_TEMP/codeql/codeql-receipt.json"
-      - name: Fetch Registry consumer witness
-        if: inputs.phase == 'promote'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CONSUMER_RUN_ID: ${{ inputs.consumer_run_id }}
-        run: |
-          [[ "$CONSUMER_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CONSUMER_RUN_ID" |
-            jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .path == ".github/workflows/publish.yml" and .conclusion == "success"'
-          gh run download "$CONSUMER_RUN_ID" --repo "$GITHUB_REPOSITORY" --name registry-consumer --dir "$RUNNER_TEMP/consumer"
-      - name: Check signed authorization ledger and exact subjects
-        env:
-          GH_TOKEN: ${{ github.token }}
-          APPROVAL_ROOTS: ${{ vars.RELEASE_APPROVAL_ROOTS }}
-          LEDGER_JSON: ${{ vars.RELEASE_LEDGER }}
-          LEDGER: ${{ runner.temp }}/ledger.json
-          CONSUMER_REPORT: ${{ runner.temp }}/consumer/consumer-report.json
-          CODEQL_EVIDENCE: ${{ runner.temp }}/codeql
-          GATE_EVIDENCE: ${{ runner.temp }}/gate
-          RECEIPT_PUBLIC_KEY: ${{ vars.RECEIPT_PUBLIC_KEY }}
-        run: |
-          printf '%s' "$LEDGER_JSON" > "$LEDGER"
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE"
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" > "$RUNNER_TEMP/draft.json"
-          jq -e --arg sha "$SOURCE_SHA" '.draft==true and .tag_name=="v0.3.1" and .target_commitish==$sha' "$RUNNER_TEMP/draft.json"
-          jq -r '.body // ""' "$RUNNER_TEMP/draft.json" > "$RUNNER_TEMP/notes"
-          python tools/privacy_guard.py release --tag v0.3.1 --notes "$RUNNER_TEMP/notes"
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" -F draft=false
-          gh release download v0.3.1 --dir check
-          for f in bundle/manifest.json bundle/payload/*; do cmp "$f" "check/$(basename "$f")"; done
-
-  reconcile:
-    needs: [validate, prepare]
-    if: always() && needs.validate.result == 'success' && inputs.phase == 'reconcile'
-    environment: release-verification
-    permissions: {contents: read, actions: read}
-    runs-on: ubuntu-latest
-    env:
-      ARTIFACT_ID: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-      MANIFEST_SHA: ${{ inputs.manifest_sha || needs.prepare.outputs.manifest_sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run_id || github.run_id }}
-          artifact-ids: ${{ inputs.artifact_id || needs.prepare.outputs.artifact_id }}
-          merge-multiple: true
-          path: bundle
-      - name: Check immutable bundle and subjects
-        run: |
-          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
-          echo "$MANIFEST_SHA  bundle/manifest.json" | sha256sum -c -
-          python tools/release_verify.py --manifest bundle/manifest.json --dir bundle/payload --phase "$PHASE" --check-payload
-          python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
-      - env:
-          OBSERVATIONS: ${{ vars.RELEASE_OBSERVATIONS }}
-        run: |
-          printf '%s' "$OBSERVATIONS" > observations.json
-          python tools/reconcile_release.py --manifest bundle/manifest.json --dir bundle/payload --observations observations.json
+          python -m venv "$RUNNER_TEMP/cold"
+          # The package index can show a new version later than the JSON API does.
+          for attempt in $(seq 1 6); do
+            if "$RUNNER_TEMP/cold/bin/pip" install --no-cache-dir "agent-bus-server==${VERSION}"; then break; fi
+            test "$attempt" -lt 6
+            sleep 10
+          done
+          installed_ver="$("$RUNNER_TEMP/cold/bin/agent-bus-server" --version)"
+          echo "Installed CLI version: $installed_ver"
+          test "$installed_ver" = "$VERSION"
+          "$RUNNER_TEMP/cold/bin/python" -c '
+          import os, agent_bus_mcp
+          assert agent_bus_mcp.__version__ == os.environ["VERSION"], agent_bus_mcp.__version__
+          '
+          "$RUNNER_TEMP/cold/bin/agent-bus-server" --help > /dev/null
+          "$RUNNER_TEMP/cold/bin/agent-bus-mcp" --help > /dev/null

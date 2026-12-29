@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,18 @@ def _make_bus(tmp_path: Path) -> Any:
         log_dir=tmp_path / "logs",
         max_thread_turns=0,
     )
+
+
+def _race(tool: Callable[..., dict[str, Any]], left: dict, right: dict) -> list[dict]:
+    """Start both calls at a barrier and propagate worker exceptions to the test."""
+    barrier = threading.Barrier(2)
+
+    def invoke(kwargs: dict) -> dict:
+        barrier.wait(timeout=5)
+        return tool(**kwargs)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return list(pool.map(invoke, (left, right)))
 
 
 def test_complete_message_already_done_preserves_original_result(tmp_path: Path) -> None:
@@ -76,25 +90,13 @@ def test_complete_message_concurrent_double_complete_race_never_overwrites(
                 thread="t-race",
             )
             mid = sent["message_id"]
-            barrier = threading.Barrier(2)
-            results: list[dict[str, Any] | None] = [None, None]
-
-            def _complete(idx: int, label: str) -> None:
-                barrier.wait()
-                results[idx] = inst.tools["complete_message"](
-                    message_id=mid,
-                    result=label,
-                    agent="worker-b",
-                )
-
-            t0 = threading.Thread(target=_complete, args=(0, f"winner-0-{i}"))
-            t1 = threading.Thread(target=_complete, args=(1, f"winner-1-{i}"))
-            t0.start()
-            t1.start()
-            t0.join()
-            t1.join()
-
-            r0, r1 = results[0], results[1]
+            common = dict(message_id=mid, agent="worker-b")
+            results = _race(
+                inst.tools["complete_message"],
+                dict(common, result=f"winner-0-{i}"),
+                dict(common, result=f"winner-1-{i}"),
+            )
+            r0, r1 = results
             assert r0 is not None and r1 is not None
             assert r0["ok"] is True and r1["ok"] is True
 
@@ -122,27 +124,15 @@ def test_send_message_concurrent_idempotency_key_conflict_race(tmp_path: Path) -
         trials = 40
         for i in range(trials):
             key = f"conflict-key-{i}"
-            barrier = threading.Barrier(2)
-            results: list[dict[str, Any] | None] = [None, None]
-
-            def _send(idx: int, body: str) -> None:
-                barrier.wait()
-                results[idx] = inst.tools["send_message"](
-                    from_agent="sender-a",
-                    to_agent="worker-b",
-                    subject=f"idem-{i}",
-                    body=body,
-                    idempotency_key=key,
-                )
-
-            t0 = threading.Thread(target=_send, args=(0, f"payload-alpha-{i}"))
-            t1 = threading.Thread(target=_send, args=(1, f"payload-beta-{i}"))
-            t0.start()
-            t1.start()
-            t0.join()
-            t1.join()
-
-            r0, r1 = results[0], results[1]
+            common = dict(
+                from_agent="sender-a", to_agent="worker-b", subject=f"idem-{i}", idempotency_key=key
+            )
+            results = _race(
+                inst.tools["send_message"],
+                dict(common, body=f"payload-alpha-{i}"),
+                dict(common, body=f"payload-beta-{i}"),
+            )
+            r0, r1 = results
             assert r0 is not None and r1 is not None
 
             oks = [r for r in (r0, r1) if r.get("ok") is True]
@@ -174,27 +164,15 @@ def test_send_message_concurrent_identical_idempotency_key_deduplicates(
         trials = 25
         for i in range(trials):
             key = f"dedup-key-{i}"
-            barrier = threading.Barrier(2)
-            results: list[dict[str, Any] | None] = [None, None]
-
-            def _send(idx: int) -> None:
-                barrier.wait()
-                results[idx] = inst.tools["send_message"](
-                    from_agent="sender-a",
-                    to_agent="worker-b",
-                    subject=f"same-{i}",
-                    body="identical-payload",
-                    idempotency_key=key,
-                )
-
-            t0 = threading.Thread(target=_send, args=(0,))
-            t1 = threading.Thread(target=_send, args=(1,))
-            t0.start()
-            t1.start()
-            t0.join()
-            t1.join()
-
-            r0, r1 = results[0], results[1]
+            request = dict(
+                from_agent="sender-a",
+                to_agent="worker-b",
+                subject=f"same-{i}",
+                body="identical-payload",
+                idempotency_key=key,
+            )
+            results = _race(inst.tools["send_message"], request, request)
+            r0, r1 = results
             assert r0 is not None and r1 is not None
             assert r0["ok"] is True and r1["ok"] is True
             assert r0["message_id"] == r1["message_id"]

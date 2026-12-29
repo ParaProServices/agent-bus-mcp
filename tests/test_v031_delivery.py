@@ -104,9 +104,11 @@ def test_identity_rotation_two_phase_and_whole_effect_waiter(spec, monkeypatch):
             intent = coord.read_emit_intent(sdir)
             writes.append(intent["attempt_id"])
             # SQLite still holds BEGIN IMMEDIATE across the stdout effect.
-            with closing(coord.open_coordinator_rw(waiter.db_path, busy_timeout_ms=0)) as other:
-                with pytest.raises(Exception, match="locked|busy"):
-                    other.execute("BEGIN IMMEDIATE")
+            with (
+                closing(coord.open_coordinator_rw(waiter.db_path, busy_timeout_ms=0)) as other,
+                pytest.raises(Exception, match="locked|busy"),
+            ):
+                other.execute("BEGIN IMMEDIATE")
             return tether.WriteResult(False, 1, None, False)
 
         monkeypatch.setattr(tether, "bounded_raw_write", partial)

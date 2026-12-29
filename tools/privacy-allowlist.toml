@@ -31,7 +31,7 @@ reviewer = "public-baseline-v030"
 [[allow]]
 rule = "nonpublic_dns"
 token_sha256 = "e52226005623e20d686114932869f6d46eb426a89257e6036f319cedc8fba58c"
-scope = "README.md"
+scope = "docs/environment.md"
 reason = "Documentation reference to local env credential file name"
 reviewer = "public-baseline-v030"
 
@@ -132,3 +132,9 @@ scope = "tests/test_v02_step1_auth_cli.py"
 fixture_sha256 = "7209437082832ed3b07323be1af8016eaceee39ef4d6b69a4dd183cae6963afa"
 reason = "Reviewed synthetic wrong-secret bus token in the CLI auth rejection test"
 reviewer = "public-baseline-v030-r1"
+
+[[binary]]
+path = "docs/assets/demo.gif"
+sha256 = "afd8ee12e844c8ab6b4657900f637766acf577b8588c127679af7b194ca0a2b8"
+reason = "Demo recording drawn by tools/render_demo.py from docs/assets/demo.cast, which is scanned as text"
+reviewer = "BreBryBro"

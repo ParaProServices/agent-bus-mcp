@@ -186,31 +186,30 @@ def _inspect_zip(raw: bytes, prefix: str, depth: int, budget: ArchiveBudget) -> 
 
 
 def _inspect_tar(raw: bytes, prefix: str, depth: int, budget: ArchiveBudget) -> None:
+    seen: set[str] = set()
     try:
-        tf = tarfile.open(fileobj=io.BytesIO(raw), mode="r:")
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    if member.name.rstrip("/"):
+                        normalize_member_path(member.name.rstrip("/"))
+                    continue
+                if not member.isreg() or member.issym() or member.islnk():
+                    raise ArchiveValidationError("link or special file inside tar archive")
+                norm = normalize_member_path(member.name)
+                if norm in seen:
+                    raise ArchiveValidationError("duplicate normalized member in tar archive")
+                seen.add(norm)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ArchiveValidationError("unreadable tar member")
+                rem = budget.max_bytes - budget.bytes_seen
+                data = _read_bounded(extracted, rem)
+                if len(data) != member.size:
+                    raise ArchiveValidationError("truncated tar member")
+                _handle_member(f"{prefix}/{norm}", norm, data, depth, budget)
     except (tarfile.TarError, OSError, EOFError) as exc:
         raise ArchiveValidationError("malformed tar archive") from exc
-    seen: set[str] = set()
-    with tf:
-        for member in tf.getmembers():
-            if member.isdir():
-                if member.name.rstrip("/"):
-                    normalize_member_path(member.name.rstrip("/"))
-                continue
-            if not member.isreg() or member.issym() or member.islnk():
-                raise ArchiveValidationError("link or special file inside tar archive")
-            norm = normalize_member_path(member.name)
-            if norm in seen:
-                raise ArchiveValidationError("duplicate normalized member in tar archive")
-            seen.add(norm)
-            extracted = tf.extractfile(member)
-            if extracted is None:
-                raise ArchiveValidationError("unreadable tar member")
-            rem = budget.max_bytes - budget.bytes_seen
-            data = _read_bounded(extracted, rem)
-            if len(data) != member.size:
-                raise ArchiveValidationError("truncated tar member")
-            _handle_member(f"{prefix}/{norm}", norm, data, depth, budget)
 
 
 def _handle_member(

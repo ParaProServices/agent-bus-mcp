@@ -489,7 +489,7 @@ os._exit(0)
     while time.perf_counter() < deadline:
         try:
             state = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):  # gone, also between open and read
             break
         if state == b"Z":
             break

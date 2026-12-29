@@ -10,7 +10,8 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager, suppress
 from dataclasses import astuple, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Any
 
 from . import _coordinator as coord
 from . import _private_io as io
@@ -78,7 +79,7 @@ def record(epoch, seat, delivery, inbox, ids, stamps, judged):
 
 
 def encode_line(row):
-    stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     return f"{stamp} [pid {os.getpid()}] worklist: ".encode() + io.canonical(row)
 
 
@@ -604,10 +605,10 @@ def _emitted(row, status):
 
 
 def pack(extent, status, seat, epoch):
-    kept = []
+    kept: list[dict[str, Any]] = []
     payload = b""
     end = None
-    labels = set()
+    labels: set[str] = set()
     records_size = 0
     for boundary, row in extent:
         additions = _emitted(row, status)
@@ -778,9 +779,8 @@ class ManagedWaiter:
     def _read(self):
         with closing(
             coord.open_coordinator_ro(self.db_path, busy_timeout_ms=self._timeout(150))
-        ) as db:
-            with transaction(db, deadline=self.deadline.end):
-                snap = self._snapshot(db)
+        ) as db, transaction(db, deadline=self.deadline.end):
+            snap = self._snapshot(db)
         check_abort(self.abort)
         if os.path.lexists(self.sdir / "emit_intent.json"):
             io.reserve(self.sdir)
@@ -829,58 +829,57 @@ class ManagedWaiter:
         try:
             with closing(
                 coord._open_checked(self.db_path, self._timeout(5000), readonly=False)
-            ) as db:
-                with transaction(db, write=True, deadline=self.deadline.end, cap_ms=5000):
-                    check_abort(self.abort)
-                    self._verify_epoch()
-                    latest = self._snapshot(db)
-                    if latest.cursor != snap.cursor:
-                        raise ManagedError("waiter_fenced_out", Exit.CONFLICT)
-                    if (
-                        latest.writer_gen,
-                        latest.token,
-                        latest.intent,
-                        latest.rename_case,
-                        latest.logs[role],
-                    ) != (snap.writer_gen, snap.token, snap.intent, snap.rename_case, identity):
-                        raise WriterAdvanced
-                    if not coord.physical_file_matches_witness(self.paths[role], identity):
-                        raise SnapshotMismatch
-                    with io.stream_shared_ro(self.paths[role]) as stream:
-                        if not _at_lf(stream, end):
-                            raise _corrupt()
-                    self.deadline.remaining()
-                    if payload:
-                        _emit_wake(
-                            self.sdir,
-                            self.seat,
-                            self.epoch,
-                            snap.cursor,
-                            role,
-                            identity,
-                            start,
-                            end,
-                            payload,
-                            ids,
-                            self.deadline.end,
-                        )
-                        output_started = True
-                    db.execute(
-                        "UPDATE consumer_cursors SET file_dev=?,file_ino=?,byte_offset=?,"
-                        "head_len=?,head_sha256=?,waiter_gen=waiter_gen+1,writer_gen_seen=?,"
-                        "updated_at=? WHERE consumer_id=?",
-                        (
-                            identity.file_dev,
-                            identity.file_ino,
-                            end,
-                            identity.head_len,
-                            identity.head_sha256,
-                            snap.writer_gen,
-                            time.time(),
-                            coord.CONSUMER_ID,
-                        ),
+            ) as db, transaction(db, write=True, deadline=self.deadline.end, cap_ms=5000):
+                check_abort(self.abort)
+                self._verify_epoch()
+                latest = self._snapshot(db)
+                if latest.cursor != snap.cursor:
+                    raise ManagedError("waiter_fenced_out", Exit.CONFLICT)
+                if (
+                    latest.writer_gen,
+                    latest.token,
+                    latest.intent,
+                    latest.rename_case,
+                    latest.logs[role],
+                ) != (snap.writer_gen, snap.token, snap.intent, snap.rename_case, identity):
+                    raise WriterAdvanced
+                if not coord.physical_file_matches_witness(self.paths[role], identity):
+                    raise SnapshotMismatch
+                with io.stream_shared_ro(self.paths[role]) as stream:
+                    if not _at_lf(stream, end):
+                        raise _corrupt()
+                self.deadline.remaining()
+                if payload:
+                    _emit_wake(
+                        self.sdir,
+                        self.seat,
+                        self.epoch,
+                        snap.cursor,
+                        role,
+                        identity,
+                        start,
+                        end,
+                        payload,
+                        ids,
+                        self.deadline.end,
                     )
-                    coord.bump_state_rev(db)
+                    output_started = True
+                db.execute(
+                    "UPDATE consumer_cursors SET file_dev=?,file_ino=?,byte_offset=?,"
+                    "head_len=?,head_sha256=?,waiter_gen=waiter_gen+1,writer_gen_seen=?,"
+                    "updated_at=? WHERE consumer_id=?",
+                    (
+                        identity.file_dev,
+                        identity.file_ino,
+                        end,
+                        identity.head_len,
+                        identity.head_sha256,
+                        snap.writer_gen,
+                        time.time(),
+                        coord.CONSUMER_ID,
+                    ),
+                )
+                coord.bump_state_rev(db)
         except OutputFailure:
             raise
         except Exception as exc:
@@ -925,25 +924,24 @@ class ManagedWaiter:
     def _verify_armed(self):
         with closing(
             coord.open_coordinator_ro(self.db_path, busy_timeout_ms=self._timeout(150))
-        ) as db:
-            with transaction(db, deadline=self.deadline.end):
-                tables = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='coordinator_meta'"
-                ).fetchone()
-                if tables is None:
-                    raise ManagedError("cursor_missing", Exit.OPERATION)
-                meta = dict(db.execute("SELECT key,value FROM coordinator_meta"))
-                if meta:
-                    coord.verify_coordinator_meta(
-                        meta,
-                        state_root=self.root,
-                        bus_epoch=self.epoch,
-                        seat=self.seat,
-                        bus_db_id=self.bus_id,
-                    )
-                if meta.get("first_arm_committed") != "1":
-                    raise ManagedError("cursor_missing", Exit.OPERATION)
-                read_cursor(db)
+        ) as db, transaction(db, deadline=self.deadline.end):
+            tables = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='coordinator_meta'"
+            ).fetchone()
+            if tables is None:
+                raise ManagedError("cursor_missing", Exit.OPERATION)
+            meta = dict(db.execute("SELECT key,value FROM coordinator_meta"))
+            if meta:
+                coord.verify_coordinator_meta(
+                    meta,
+                    state_root=self.root,
+                    bus_epoch=self.epoch,
+                    seat=self.seat,
+                    bus_db_id=self.bus_id,
+                )
+            if meta.get("first_arm_committed") != "1":
+                raise ManagedError("cursor_missing", Exit.OPERATION)
+            read_cursor(db)
 
     def _waiter_lock(self):
         try:
@@ -969,9 +967,8 @@ class ManagedWaiter:
                     check_abort(self.abort)
                     with closing(
                         coord._open_checked(self.db_path, self._timeout(150), readonly=False)
-                    ) as db:
-                        with transaction(db, write=True, deadline=self.deadline.end):
-                            db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                    ) as db, transaction(db, write=True, deadline=self.deadline.end):
+                        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
         except FileNotFoundError:
             raise ManagedError("epoch_changed_during_recovery", Exit.REFUSED) from None
         except ManagedError as exc:

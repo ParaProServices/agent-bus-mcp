@@ -6,9 +6,10 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import _paths as paths
 from . import _spool as spool
@@ -33,7 +34,7 @@ MAX_LISTED_IDS = 20
 TIER1_HARNESSES = frozenset(
     {"claude-code", "codex", "amp", "fx", "omp", "openclaw", "opencode"}
 )
-TIER2_STUBS = frozenset({"cursor", "windsurf", "cline", "aider", "gemini-cli"})
+TIER2_STUBS = frozenset({"cursor", "windsurf", "cline", "aider", "gemini-cli", "grok-bot"})
 KNOWN_HARNESSES = TIER1_HARNESSES | TIER2_STUBS
 
 _STOP_EVENTS = frozenset({"Stop", "TurnComplete"})

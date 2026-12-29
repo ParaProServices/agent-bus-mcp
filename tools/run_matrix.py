@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import quality
@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CELLS = {
     (os_name, f"3.{minor}")
     for os_name in ("Windows", "Linux", "Darwin")
-    for minor in range(11, 15)
-    if (os_name, minor) != ("Darwin", 14)
+    for minor in range(11, 16)
+    if (os_name, minor) not in {("Darwin", 14), ("Darwin", 15)}
 }
 CASES = read(ROOT / "tests/contracts/coverage.json")["cases"]
 SKIPS = {row["test_id"]: row["stage_or_profile"] for row in CASES if "stage_or_profile" in row}
@@ -96,7 +96,7 @@ def sign(writer, key):
 
 
 def utc():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def select(only):
@@ -163,7 +163,7 @@ def worker(selection):
 
 
 def record(writer, name, state, data, reason=None, times=None):
-    start, end = [datetime.fromtimestamp(t, timezone.utc).isoformat() for t in times] if times else (utc(), utc())
+    start, end = [datetime.fromtimestamp(t, UTC).isoformat() for t in times] if times else (utc(), utc())
     writer.record_case(
         case_id=name,
         os_name=platform.system(),

@@ -81,7 +81,7 @@ def _resolve_expires_at(
 def _check_private_directory(path: Path) -> None:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("use an absolute directory path without traversal")
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             anchored = auth_client._anchor_token_path(path)
             auth_client._check_no_reparse_ancestors(anchored)
@@ -107,7 +107,7 @@ def _ensure_private_directory(path: Path) -> None:
         raise ValueError("use an absolute directory path without traversal")
     if not path.exists():
         path.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
+        if sys.platform != "win32":
             os.chmod(path, 0o700)
         else:
             auth_client.protect_windows_path(path, is_dir=True)
@@ -116,7 +116,7 @@ def _ensure_private_directory(path: Path) -> None:
         # is owned by the current user and has no symlink/reparse point, tighten its ACL
         # before verifying so first-time minting succeeds smoothly without adopting another
         # user's directory.
-        if os.name != "nt":
+        if sys.platform != "win32":
             if path.resolve(strict=True) != path:
                 raise ValueError(
                     "use an absolute directory path without symlinks or traversal"
@@ -149,7 +149,7 @@ def _registry_lock(registry: Path, *, allow_create_parent: bool = False) -> Iter
     else:
         _check_private_directory(registry.parent)
     lock = registry.with_name(f".{registry.name}.lock")
-    if os.name != "nt":
+    if sys.platform != "win32":
         import fcntl
 
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -189,16 +189,14 @@ def _registry_lock(registry: Path, *, allow_create_parent: bool = False) -> Iter
             yield
         finally:
             os.lseek(fd, 0, os.SEEK_SET)
-            try:
+            with contextlib.suppress(OSError):
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
     finally:
         os.close(fd)
 
 
 def _write_private_file(path: Path, content: str) -> None:
-    if os.name != "nt":
+    if sys.platform != "win32":
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(content)
@@ -263,11 +261,13 @@ def _check_overlap_and_scope(
             )
         active_until = _record_active_until(record)
         if active_until > now:
-            if scope == "service" and allowed_tools is not None:
-                if not allowed_tools.issubset(record.get("allowed_tools") or ()):
-                    raise ValueError(
-                        "a replacement service key must stay within the active tool scope"
-                    )
+            if (
+                scope == "service" and allowed_tools is not None
+                and not allowed_tools.issubset(record.get("allowed_tools") or ())
+            ):
+                raise ValueError(
+                    "a replacement service key must stay within the active tool scope"
+                )
             active_records.append(record)
             active_until_list.append(active_until)
 
@@ -299,14 +299,14 @@ def _write_credential_bundle(
     _check_private_directory(output.parent)
     if output.name == "..":
         raise ValueError("output directory must be a new child of its protected parent")
-    if os.name != "nt":
+    if sys.platform != "win32":
         output.mkdir(mode=0o700)
     else:
         output.mkdir()
     token_path = output / token_filename
     sidecar_path = output / sidecar_filename
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             auth_client.protect_windows_path(output, is_dir=True)
         _write_private_file(token_path, token + "\n")
         _write_private_file(sidecar_path, json.dumps(sidecar, indent=2) + "\n")
@@ -319,10 +319,8 @@ def _write_credential_bundle(
     except Exception:
         token_path.unlink(missing_ok=True)
         sidecar_path.unlink(missing_ok=True)
-        try:
+        with contextlib.suppress(OSError):
             output.rmdir()
-        except OSError:
-            pass
         raise
 
 
@@ -759,7 +757,7 @@ def _format_ts(ts: float | None) -> str | None:
         if not math.isfinite(val):
             return "<out-of-range>"
         return datetime.datetime.fromtimestamp(
-            val, tz=datetime.timezone.utc
+            val, tz=datetime.UTC
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (OverflowError, OSError, ValueError, TypeError):
         return "<out-of-range>"
@@ -933,12 +931,12 @@ def main(argv: list[str] | None = None) -> int:
         # Registry parsing or OS errors may include filesystem paths or record data;
         # emit only the exception class name to stderr, plus the KEY_ID_RE-validated
         # key_id and fixed reason code when the parser attached them.
-        key_id = getattr(exc, "registry_key_id", None)
+        rejected_id = getattr(exc, "registry_key_id", None)
         reason = getattr(exc, "registry_reason", None)
-        if isinstance(key_id, str) and isinstance(reason, str):
+        if isinstance(rejected_id, str) and isinstance(reason, str):
             print(
                 f"Bus key administration failed ({type(exc).__name__}): "
-                f"registry record key_id={key_id} rejected (reason={reason}).",
+                f"registry record key_id={rejected_id} rejected (reason={reason}).",
                 file=sys.stderr,
             )
         else:

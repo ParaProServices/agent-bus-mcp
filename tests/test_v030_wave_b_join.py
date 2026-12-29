@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -30,6 +31,17 @@ from agent_bus_mcp import _write_admission as admission
 
 SEAT = "seat-a"
 clock = time.perf_counter
+
+
+def test_unbound_admission_rejects_operations_before_touching_storage():
+    policy = admission.WriteAdmission()
+    assert not hasattr(policy, "root")
+    with pytest.raises(RuntimeError, match="closed bus"):
+        policy.run("send_message", lambda: pytest.fail("unbound write"))
+    with pytest.raises(RuntimeError, match="unbound bus"):
+        policy.shutdown()
+    with pytest.raises(admission.RegistryUnavailable, match="registry_unavailable"):
+        admission.managed_lookup(object())
 
 
 def wait_until(condition, timeout=15):
@@ -88,9 +100,7 @@ def child(root, schedule):
     if schedule == "sink":
         for _, handler in bus.audit_logger._logger_handlers:
             if handler.baseFilename.endswith("auth-requests.jsonl"):
-                emit = handler.emit
-
-                def slow(record):
+                def slow(record, emit=handler.emit):
                     if (root / "armed").exists() and not (root / "waiting").exists():
                         (root / "waiting").touch()
                         delay = clock()
@@ -342,10 +352,68 @@ def test_wal_wrap_new_connections(enrolled):
                 with (root / "bus.db-wal").open("rb") as wal:
                     salts.add(wal.read(24)[16:24])
         assert len(salts) > 1
-        assert _schema.preflight(root / "bus.db") == 1
+        assert _schema.preflight(root / "bus.db") == _schema.SCHEMA_VERSION
         for _ in range(10):
             with http.ManagedClient(root, SEAT) as client:
                 client.request()
+
+
+def fresh_client(root, number, retries):
+    """Open one client and return the retries used. Only a proof that ran out of time gets one."""
+    failures = []
+    while True:
+        start = clock()
+        try:
+            with http.ManagedClient(root, SEAT) as client:
+                client.request()
+        except http.ManagedError as exc:
+            took, detail = clock() - start, getattr(exc, "detail", None)
+            failures.append(f"client {number}: {exc.code}, detail={detail}, after {took:.3f} s")
+            timed_out = exc.code == "listener_unverified" and detail is None and took >= 1.9
+            if not timed_out or len(failures) > retries:
+                pytest.fail("; ".join(failures))
+            warnings.warn(f"{failures[-1]}; trying again", stacklevel=2)
+        else:
+            return len(failures)
+
+
+@pytest.mark.parametrize(
+    ("answer", "bad", "attempts", "opens"),
+    [(None, 1, 2, True), (None, 2, 2, False), (b"wrong\r\n\r\n", 1, 1, False), (b"", 1, 1, False)],
+    ids=["slow-once", "slow-twice", "fast-wrong-answer", "fast-close"],
+)
+def test_fresh_client_retries_only_a_timeout(enrolled, monkeypatch, answer, bad, attempts, opens):
+    prove, calls = http._prove, []
+
+    def reply(server):
+        with server.accept()[0] as peer:
+            peer.recv(8192)
+            peer.sendall(answer)
+
+    with socket.create_server(("127.0.0.1", 0)) as server, ThreadPoolExecutor(1) as pool:
+
+        def redirected(connection, *args):
+            calls.append(connection)
+            if len(calls) <= bad:
+                connection.address = server.getsockname()
+                if answer is not None:
+                    pool.submit(reply, server)
+            return prove(connection, *args)
+
+        monkeypatch.setattr(http, "_prove", redirected)
+        with serving(enrolled, "load"):
+            if opens:
+                with pytest.warns(UserWarning, match="detail=None, after "):
+                    assert fresh_client(enrolled, 7, 1) == 1
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    with pytest.raises(pytest.fail.Exception, match="client 7: .*detail=.*after "):
+                        fresh_client(enrolled, 7, 1)
+            assert len(calls) == attempts
+            # serving() wants at least one request that really reached the server.
+            calls.extend([None] * bad)
+            assert fresh_client(enrolled, 8, 0) == 0
 
 
 def test_open_under_writes(enrolled, spec):
@@ -376,9 +444,9 @@ def test_open_under_writes(enrolled, spec):
             assert all(
                 r.get("result", {}).get("structuredContent", {}).get("ok") for r in replies[1:]
             ), replies
-            for _ in range(100):
-                with http.ManagedClient(enrolled, SEAT) as client:
-                    client.request()
+            retries = 1
+            for number in range(1, 101):
+                retries -= fresh_client(enrolled, number, retries)
         finally:
             stop.set()
             assert writer.result() > 1

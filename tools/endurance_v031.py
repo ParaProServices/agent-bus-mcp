@@ -16,6 +16,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from itertools import pairwise
 from pathlib import Path
 from threading import Condition
 from time import perf_counter, sleep, time
@@ -110,7 +111,7 @@ def watchdog_samples():
         try:
             assert wd.arm_phase(perf_counter() + 0.15)[0] == "ACCEPTED"
             with wd.done:
-                if wd.done.wait_for(lambda: len(wd.samples) == 2, timeout=1):
+                if wd.done.wait_for(lambda samples=wd.samples: len(samples) == 2, timeout=1):
                     assert all(0 <= row["lateness_ms"] <= 250 for row in wd.samples.values())
                     return wd.samples
         finally:
@@ -270,7 +271,7 @@ def barrier_cadence(root, epoch, db):
             sleep(0.06)
         with contender.result(timeout=1)[1]:
             rows = until(lambda: rows if len(rows := cycle_rows(db)) >= 4 else None, timeout=6)
-    gaps = [b[2] - a[2] for a, b in zip(rows, rows[1:])]
+    gaps = [b[2] - a[2] for a, b in pairwise(rows)]
     median = statistics.median(gaps)
     assert 0.5 <= median <= 2, median
     return median

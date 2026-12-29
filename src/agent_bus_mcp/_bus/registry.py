@@ -32,6 +32,11 @@ ALL_SEAT_TOOLS = frozenset(
         "complete_message",
         "read_changelog",
         "list_agents",
+        "acquire_lease",
+        "renew_lease",
+        "release_lease",
+        "list_leases",
+        "search_messages",
     }
 )
 
@@ -268,7 +273,7 @@ def is_scoped_service_tools(tools: frozenset[str]) -> bool:
 
 
 def register_tools(inst: AuthenticatedBusInstance, mcp: FastMCP) -> dict[str, Callable[..., Any]]:
-    from .tools import core, delivery, facade, inbox
+    from .tools import core, delivery, facade, inbox, leases, search
 
     return {
         "whoami": core.register_whoami(inst, mcp),
@@ -284,6 +289,11 @@ def register_tools(inst: AuthenticatedBusInstance, mcp: FastMCP) -> dict[str, Ca
         "complete_message": delivery.register_complete_message(inst, mcp),
         "read_changelog": inbox.register_read_changelog(inst, mcp),
         "list_agents": core.register_list_agents(inst, mcp),
+        "acquire_lease": leases.register_acquire_lease(inst, mcp),
+        "renew_lease": leases.register_renew_lease(inst, mcp),
+        "release_lease": leases.register_release_lease(inst, mcp),
+        "list_leases": leases.register_list_leases(inst, mcp),
+        "search_messages": search.register_search_messages(inst, mcp),
         "publish": facade.register_publish(inst, mcp),
         "poll": facade.register_poll(inst, mcp),
         "read_item_chunk": facade.register_read_item_chunk(inst, mcp),

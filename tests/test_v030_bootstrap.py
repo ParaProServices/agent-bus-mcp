@@ -112,14 +112,14 @@ def test_private_io(spec):
 def test_exit_contract():
     from agent_bus_mcp._errors import Exit
 
-    assert (
+    assert tuple(range(6)) == (
         Exit.OK,
         Exit.OPERATION,
         Exit.REFUSED,
         Exit.OWNER_LOST,
         Exit.UNKNOWN,
         Exit.CONFLICT,
-    ) == tuple(range(6))
+    )
 
 
 @pytest.mark.parametrize(

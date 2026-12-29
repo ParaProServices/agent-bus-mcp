@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify v0.3.1 distribution metadata, wheel/sdist archives, Registry manifest, and privacy."""
+"""Verify v1.0.0 distribution metadata, wheel/sdist archives, Registry manifest, and privacy."""
 
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 EXPECTED_DIST = "agent-bus-server"
-EXPECTED_VERSION = "0.3.1"
+EXPECTED_VERSION = tomllib.loads(
+    (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+)["project"]["version"]
 EXPECTED_SCHEMA_URL = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
 EXPECTED_SCHEMA_BYTES = 22090
 EXPECTED_SCHEMA_SHA256 = "3fba09590c99f61735d234822279f4223fab9e300c0a81e81c91ab62a4114de0"
@@ -174,7 +176,7 @@ def verify_tree_metadata(repo: Path, rev: str, *, schema_path: Path | None = Non
     if not _has_proof_line(readme):
         errors.append("readme:missing_mcp_name")
     plugin = json.loads(_read_rev_file(repo, rev, "plugins/agent-bus/.claude-plugin/plugin.json").decode("utf-8"))
-    if plugin.get("version") != "0.4.0":
+    if plugin.get("version") != "1.0.0":
         errors.append("plugin:unexpected_version_bump")
     lock = json.loads(_read_rev_file(repo, rev, "tools/toolchain.lock.json").decode("utf-8"))
     manifest = json.loads(_read_rev_file(repo, rev, "server.json").decode("utf-8"))
@@ -249,7 +251,7 @@ def verify_wheel(wheel_path: Path) -> tuple[list[str], dict[str, Any]]:
             return ["wheel:dist_info_structure"], {}
         errors.extend(_check_core_metadata(zf.read(meta_names[0]), "wheel"))
         cfg = configparser.ConfigParser()
-        setattr(cfg, "optionxform", str)
+        cfg.optionxform = str
         cfg.read_string(zf.read(ep_names[0]).decode("utf-8"))
         scripts = dict(cfg.items("console_scripts")) if cfg.has_section("console_scripts") else {}
         if scripts != EXPECTED_SCRIPTS:
@@ -368,7 +370,7 @@ def verify_all(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify v0.3.1 distribution artifacts and metadata.")
+    parser = argparse.ArgumentParser(description="Verify v1.0.0 distribution artifacts and metadata.")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--wheel", default=None)

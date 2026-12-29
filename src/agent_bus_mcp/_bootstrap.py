@@ -3,17 +3,21 @@
 
 import json
 import secrets
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _audit_health as health
+from . import _coordinator as coord
 from . import _journal as journal
 from . import _paths as paths
 from . import _private_io as io
 from . import _restore as recovery
 from . import _schema as schema
-from ._errors import check, match
+from ._errors import ManagedError, check, match
 
 __all__ = ["Spec", "ensure_initialized"]
+DEFAULT_BUS = "127.0.0.1:8765"
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,7 @@ def _settings(spec: Spec, profile=None):
         v=1,
         state_root=str(spec.root),
         owner=paths.owner(),
+        bus=DEFAULT_BUS,
         bus_epoch="0" * 32,
         listener=dict(active_gen=1, retiring_gen=None),
         seats=[],
@@ -55,7 +60,6 @@ def _settings(spec: Spec, profile=None):
         if value is not None:
             match(not profile or p[key] == value)
             p[key] = value
-    check(p.get("bus"), "missing bus")
     return paths.validate(p, spec.root, p["bus_epoch"])
 
 
@@ -64,8 +68,8 @@ def _plan(spec):
     db = root / "bus.db"
     version = schema.preflight(db)
     ticket = root / "journal/maintenance.json"
-    entry = journal.pending(ticket, {"bootstrap", "adopt"})
-    if entry:
+    entry = journal.pending(ticket, {"bootstrap", "adopt", "upgrade"})
+    if entry and entry["kind"] != "upgrade":
         profile = _settings(spec, entry["profile"])
         match(
             entry["phase"]
@@ -79,14 +83,16 @@ def _plan(spec):
         )
         return profile, entry, "resume"
     if (root / "profile.json").exists():
-        check(version == 1)
+        check(version in schema.MANAGED_VERSIONS)
         with schema.inspect(db) as conn:
-            schema.validate(conn, True)
+            schema.validate(conn, version)
             profile = _settings(spec, paths.profile(root, schema.epoch_of(conn)))
         check((root / "health/clean_shutdown.json").exists(), "unclean")
         recovery.verify_store(root, profile)
+        if entry or version == schema.LEGACY_MANAGED_VERSION:
+            return profile, entry, "upgrade"
         return profile, None, None
-    check(version != 1, "missing profile")
+    check(version not in schema.MANAGED_VERSIONS, "missing profile")
     profile = _settings(spec)
     directory = Path(profile["audit_checkpoint_dir"])
     io.reserve(io.inspect_parent(root), io.inspect_parent(directory))
@@ -136,11 +142,52 @@ def _stage(root, ticket, entry):
     journal.save(ticket, entry, phase="post_ddl_awaiting_genesis", bik_sha256=io.digest(key))
 
 
+def _upgrade(root, profile, entry):
+    """Replace bus.db with its migrated copy, then rebind the wake coordinators.
+
+    The ticket names the replaced file, so an interruption after the swap resumes
+    here. Every other command refuses the store until the ticket is gone.
+    """
+    db = root / "bus.db"
+    ticket = root / "journal/maintenance.json"
+    epoch = profile["bus_epoch"]
+    with ExitStack() as locks:
+        locks.enter_context(io.lease(root / ".generation.lock"))
+        seats = recovery.lock_coordinator(
+            locks, root, coord.coordinator_root(root) / coord.epoch16(epoch)
+        )
+        if schema.preflight(db) == schema.LEGACY_MANAGED_VERSION:
+            if any(db.with_name(db.name + s).exists() for s in ("-wal", "-shm")):
+                health.settle_wal(db)  # a read-only client leaves these after a clean stop
+            if not entry:
+                snap = root / "backups" / ("pre-v2-" + secrets.token_hex(6) + ".db")
+                io.private(snap.parent)
+                io.persist(snap.with_suffix(".json"), schema.snapshot(db, snap))
+            entry = journal.intent(
+                "upgrade", "staging", prior_bus_db_id=coord.bus_db_identity(root)
+            )
+            journal.save(ticket, entry)
+            try:
+                schema.migrate(db, epoch)
+            except Exception:
+                # Nothing was replaced: leave the store usable by the previous build.
+                with suppress(ManagedError, OSError):
+                    if schema.preflight(db) == schema.LEGACY_MANAGED_VERSION:
+                        io.remove(ticket)
+                raise
+        refused = coord.rebind_bus_db(root, epoch, seats, entry["prior_bus_db_id"])
+        recovery.verify_store(root, profile)
+        io.remove(ticket)
+    return refused
+
+
 def _apply(spec):
     root = spec.root
     profile, entry, action = _plan(spec)
     if not action:
-        return False
+        return False, []
+    if action == "upgrade":
+        return True, _upgrade(root, profile, entry)
     directory = Path(profile["audit_checkpoint_dir"])
     for key in paths.DIRECTORIES:
         io.private(root / key)
@@ -165,17 +212,17 @@ def _apply(spec):
         _stage(root, ticket, entry)
     match(entry["bik_sha256"] == io.digest(root / "listener/bik.1"))
     recovery.publish(root, ticket, entry)
-    return True
+    return True, []
 
 
 def ensure_initialized(spec, apply=False):
     _, _, action = _plan(spec)
-    changed = False
+    changed, refused = False, []
     if action and apply:
         root = io.private(spec.root)
         with io.lease(root / ".bootstrap.lock"), io.lease(root / ".maintenance.lock"):
-            changed = _apply(spec)
-    return dict(
+            changed, refused = _apply(spec)
+    result = dict(
         v=1,
         ok=True,
         changed=changed,
@@ -185,3 +232,6 @@ def ensure_initialized(spec, apply=False):
         host_post_sha256=None,
         readiness="offline",
     )
+    if refused:
+        result["coordinator_not_rebound"] = refused
+    return result

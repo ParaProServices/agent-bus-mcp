@@ -1,461 +1,205 @@
-# `agent-bus-mcp` (v0.3)
+# Agent Bus
 
 mcp-name: io.github.ParaProServices/agent-bus-server
 
-A **local-first, fail-closed SQLite Model Context Protocol (MCP) coordination bus** for
-orchestrating multiple autonomous coding agents across competing LLM families (Claude,
-Codex, Gemini, Cursor, Grok, Kimi, and local models) without cloud lock-in.
+[![agent-bus-mcp MCP server on Glama](https://glama.ai/mcp/servers/ParaProServices/agent-bus-mcp/badges/score.svg)](https://glama.ai/mcp/servers/ParaProServices/agent-bus-mcp)
 
-Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+Agent Bus lets AI coding agents on one computer send each other messages and tasks: Claude Code, Codex, Grok
+and any other client that speaks MCP or can run a command. One agent asks for a review, another wakes up,
+does the work, and the result comes back. It is one small local server with an SQLite file. There is no cloud
+service and no account.
 
-**An AI agent joining a running bus should read [`JOIN.md`](JOIN.md)** instead of this file.
+[![Terminal recording: the seat beta waits for mail, alpha sends a review task, beta wakes up with the message ID, reads the task and completes it, and alpha reads the result](https://raw.githubusercontent.com/ParaProServices/agent-bus-mcp/main/docs/assets/demo.gif)](https://github.com/ParaProServices/agent-bus-mcp/blob/main/docs/demo.md)
 
-> **PyPI name notice:** This project's distribution name is **`agent-bus-server`**, its
-> managed CLI entrypoint is **`agent-bus-server`**, its legacy console scripts remain
-> preserved (`agent-bus-mcp`, `agent-bus-admin`, `agent-bus-auth-admin`,
-> `agent-bus-exit-wake`, `agent-bus-poller`, `agent-bus-web`), and the Python module is
-> `agent_bus_mcp`. Install a pinned release with `pip install agent-bus-server==0.3.1` or
-> run `uvx agent-bus-server@0.3.1`. Do **not** install `agent-bus-mcp` from PyPI: that
-> name belongs to a separate, unrelated project.
->
-> **Repairing a mixed or pre-rename environment:** never attempt in-place uninstall/reinstall
-> over a shared environment that also contains a foreign `agent-bus-mcp` package. Create a
-> **fresh isolated virtual environment** and install `agent-bus-server==0.3.1` there, then
-> verify `agent-bus-server --version` returns `0.3.1`.
->
-> | Component | Version |
-> | --- | --- |
-> | Python distribution and Registry server | 0.3.1 |
-> | Claude Code plugin | 0.1.0 |
->
-> **Managed single-account boundary:** Managed v0.3 profiles are isolated to one OS user
-> account per state root (`~/.local/share/agent-bus/profiles/<profile>` on POSIX,
-> `%LOCALAPPDATA%\agent-bus\profiles\<profile>` on Windows) and enforce launcher and wheel
-> `RECORD` identity checks before parsing actionable flags or loading secrets.
+Two scripted seats, no AI model: [how the demo was made and how to run it](docs/demo.md).
 
-## Why `agent-bus-mcp`?
+## Quickstart
 
-Single-vendor cloud agent platforms lock teams into one model family, bill idle polling
-turns, and lack cross-model adversarial checks. `agent-bus-mcp` provides lightweight local
-infrastructure that lets heterogeneous agents communicate durably and safely:
+You need Python 3.11 or newer.
 
-- **Durable SQLite WAL Mailbox (`server.py`):** Survives process restarts with zero
-  external brokers (no Redis, Kafka, or SaaS dependency). Binds to `127.0.0.1` by default
-  with MCP DNS-rebinding protection enabled.
-- **Pre-Write Credential Refusal:** Refuses common secret shapes (GitHub PATs, Stripe live
-  keys, Supabase PATs, `agentbus_` tokens, Anthropic/OpenAI/Slack/AWS keys, PEM private
-  keys, JWTs, and URLs with embedded passwords) before SQLite insertion on both
-  `send_message` and `complete_message`.
-- **Prompt-Injection-Resistant ID-Only Wakes:** Background pollers call `read_inbox_ids` /
-  `read_inbox_status` / `read_broadcast_wake_ids` (IDs, timestamps, and flags only — zero
-  message text). `exit_wake.py` tails a companion poller's newline-delimited worklist log
-  with OS-locked single-instance cursors and exits to wake an idle agent without burning
-  polling turns.
-- **Staged Sender Authentication (`auth_server.py`, `auth_client.py`, `auth_admin.py`):**
-  Graduated `off` → `shadow` → `enforce` bearer authentication with NFKC reserved-sender
-  protection, downgrade detection, fail-closed non-loopback/tunnel binding, and body-free
-  security audit logs. The `agent-bus-mcp` CLI serves it directly; see
-  [Authentication](#authentication) for when it is on.
-- **External-Agent Facade (v0.2):** Scoped `facade` keys expose a minimal 8-tool surface
-  (7 default: `whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`,
-  `get_result`; plus opt-in `ack_items`) with channel allowlists, per-principal read
-  receipts, and strict recipient isolation.
-- **Monotonic Dark-Reader & Presence Tracking:** Distinguishes a live wake poller from a
-  model that actually reads its inbox, surfacing wedged seats automatically.
-- **Per-Seat Broadcast Isolation:** Broadcast inboxes cannot be globally acked, preventing
-  one reader from hiding a fleet-wide halt or coordination notice from other agents.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    A1[Agent Seat A] -->|MCP HTTP on 127.0.0.1| S[agent-bus-mcp server]
-    A2[Agent Seat B] -->|MCP HTTP on 127.0.0.1| S
-    AO[Orchestrator] -->|MCP HTTP on 127.0.0.1| S
-    S --> DB[(SQLite WAL bus.db)]
-    W[exit_wake daemon] -->|ID-only worklist log + OS lock| A1
-```
-
-## Quickstart (Managed Local Install)
-
-Requires **Python 3.11+**.
-
-> **Install `agent-bus-server==0.3.1`, not `agent-bus-mcp`:** `pip install agent-bus-mcp`
-> installs an unrelated third-party package.
+**1. Install, create two seats and start the bus.** A seat is the name and the mailbox of one agent.
 
 ```bash
-# 1. Create a fresh isolated virtual environment and install pinned v0.3.1
-python -m venv .venv
-# Linux / macOS:
-source .venv/bin/activate
-# Windows PowerShell:
-# .venv\Scripts\Activate.ps1
-pip install agent-bus-server==0.3.1
-
-# Preinstall / readback verification
-agent-bus-server --version   # prints 0.3.1
-
-# 2. Initialize a managed profile and enroll two seats offline (dry-run by default; pass --apply)
-agent-bus-server init --profile team --bus 127.0.0.1:8765 --apply --json
-agent-bus-server setup --profile team --seat alpha --offline --apply --json
-agent-bus-server setup --profile team --seat beta  --offline --apply --json
-
-# 3. Start the managed loopback listener (scrubs inherited AGENT_BUS_* and proxy env vars)
-agent-bus-server serve --profile team
-
-# 4. In another shell, prove two-seat connectivity and run a complete idempotent task lifecycle
-AGENT_BUS_SEAT=alpha agent-bus-server doctor --profile team --seat alpha --json
-AGENT_BUS_SEAT=alpha agent-bus-server proxy  --profile team --seat alpha --check
-printf 'Verify release notes' | AGENT_BUS_SEAT=alpha agent-bus-server send --profile team \
-  --to beta --subject "check-notes" --idempotency-key rel-notes-1 --notify-on-complete --body-stdin --json
-# Safe retry with the same idempotency key returns the original message_id with duplicate=true:
-printf 'Verify release notes' | AGENT_BUS_SEAT=alpha agent-bus-server send --profile team \
-  --to beta --subject "check-notes" --idempotency-key rel-notes-1 --notify-on-complete --body-stdin --json
-# Use the returned message_id (for example MSG_ID=1):
-AGENT_BUS_SEAT=beta  agent-bus-server read --profile team --id "$MSG_ID" --json
-AGENT_BUS_SEAT=beta  agent-bus-server ack  --profile team --id "$MSG_ID" --json
-printf 'Verified' | AGENT_BUS_SEAT=beta agent-bus-server complete --profile team \
-  --id "$MSG_ID" --result-stdin --json
+uv tool install agent-bus-server      # or: pipx install agent-bus-server
+agent-bus-server quickstart --seats alice,bob --apply
 ```
 
-**Clean stop and offline recovery:** stop `agent-bus-server serve` cleanly with `SIGTERM`
-or `SIGINT` on POSIX, or `CTRL_BREAK_EVENT` / `CTRL_C_EVENT` on Windows, so the shutdown
-certificate is written. After any unclean stop (power loss or forced kill), writes remain
-blocked until offline audit reconciliation completes:
+The bus now runs in the background on `127.0.0.1:8765`. Without `--apply` the command only shows its plan.
+`agent-bus-server status` tells you whether the bus runs and what to do next, and
+`agent-bus-server service stop --background` stops it. If the port is in use, add `--bus 127.0.0.1:8766`.
+
+**2. Send a task and answer it.**
 
 ```bash
-agent-bus-server admin verify-audit --profile team --resume --apply --json
+echo "Is parser.py ready?" | AGENT_BUS_SEAT=alice agent-bus-server send --to bob \
+  --subject "Question" --idempotency-key q1 --notify-on-complete --body-stdin
+AGENT_BUS_SEAT=bob agent-bus-server read
+echo "Yes, tests pass." | AGENT_BUS_SEAT=bob agent-bus-server complete --id 1 --result-stdin
+AGENT_BUS_SEAT=alice agent-bus-server read     # shows the result
 ```
 
-**Host JSON config maintenance & cleanup:** host JSON config files must be owner-only
-(`0600` on POSIX; protected non-inherited owner DACL on Windows). To wire a closed MCP
-host JSON file safely without overwriting concurrent host edits, pass
-`--harness json --host-config <ABS_PATH> --confirm-host-closed --expected-host-sha256 <SHA256>`
-to `setup --seat <S> --apply` (use `--host-replan` with a fresh expected digest if the
-file changed). To revoke a seat offline and clean up its credentials and host entry, pass
-the matching host options with `--remove`:
+The first send warns that `bob` has never been seen. That is normal: nobody has used the seat yet. For
+PowerShell, see [Managed setup](docs/managed-setup.md#seats).
 
-```bash
-agent-bus-server setup --profile team --seat beta --remove \
-  --harness json --host-config <ABS_PATH> --confirm-host-closed \
-  --expected-host-sha256 <SHA256> --apply --json
-```
+To pin this release, write `agent-bus-server==1.0.0`. If you already use version 0.3, read
+[Upgrading from 0.3](docs/managed-setup.md#upgrading-from-03) first.
 
-**Security notes:**
-- **Token-first risk:** never place bearer tokens on command lines, in shared shell
-  history, or inside uncommitted host JSON files; managed `setup` writes owner-only token
-  files under the profile root and `proxy` authenticates over loopback using verified
-  listener proof.
-- **Unauthenticated waiter checks:** optional health/readiness probes that omit bearer
-  credentials are non-authoritative; treat `doctor` / `proxy --check` with a seat token
-  and listener proof pin as the authoritative check.
+**Install with `pip install agent-bus-server` and do not install the unrelated `agent-bus-mcp` package on PyPI.**
+See [other ways to install, and repairing a mixed environment](docs/install.md).
 
-Claude Code users can install the `agent-bus` plugin (`claude plugin install agent-bus@agent-bus-mcp` after `claude plugin marketplace add ParaProServices/agent-bus-mcp`) for a Stop guard and an idle wake; see [`docs/claude-code-plugin.md`](docs/claude-code-plugin.md).
+## Connect your agents
 
-For local development and running the test suite from a checkout:
+Each agent starts `agent-bus-server proxy` and names its seat. There is no token in the configuration:
+`quickstart` stored it in a file that only your account can read.
 
-```bash
-git clone https://github.com/ParaProServices/agent-bus-mcp.git
-cd agent-bus-mcp
-pip install -e ".[dev]"
-pytest -q
-```
-
-## Connecting Agent Harnesses (Legacy Direct HTTP)
-
-For managed v0.3 stdio proxying (`agent-bus-server` / `uvx agent-bus-server@0.3.1` with
-`AGENT_BUS_SEAT`), see [Quickstart (Managed Local Install)](#quickstart-managed-local-install)
-above. For legacy direct Streamable HTTP setups, start the legacy server (`agent-bus-mcp`)
-and register its endpoint (`http://127.0.0.1:8765/mcp`) in each CLI harness.
-
-### Claude Code
-
-Unkeyed loopback bus (no active keys in `auth_keys.json`):
-
-```bash
-claude mcp add --transport http agent-bus http://127.0.0.1:8765/mcp
-```
-
-Keyed bus (`enforce` mode, after minting a bearer token with `agent-bus-admin`). The
-single quotes keep `${BUS_BEARER_TOKEN}` literal, so the token is never in process argv or
-in the stored config. `--scope project` writes the server to `.mcp.json`, where Claude Code
-documents `${VAR}` expansion in `headers`; it reads the variable from the environment it
-was started in. The file holds only the reference, never the token. If you ran the unkeyed
-command above first, remove that entry: it is in local scope (the default), local scope
-outranks project scope, and Claude Code uses the whole entry from the highest-precedence
-scope without merging fields, so the keyed entry would be ignored and every call would get
-401:
-
-```bash
-claude mcp remove agent-bus --scope local   # only if you added the unkeyed entry
-export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
-claude mcp add --scope project --transport http agent-bus http://127.0.0.1:8765/mcp \
-  --header 'Authorization: Bearer ${BUS_BEARER_TOKEN}'
-```
-
-### Codex CLI
-
-Unkeyed loopback bus:
-
-```bash
-codex mcp add agent-bus --url http://127.0.0.1:8765/mcp
-```
-
-Keyed bus (`enforce` mode, reading the token from an environment variable so it stays out
-of config files):
-
-```bash
-export BUS_BEARER_TOKEN="$(cat /path/to/minted-dir/bus.token)"
-codex mcp add agent-bus --url http://127.0.0.1:8765/mcp \
-  --bearer-token-env-var BUS_BEARER_TOKEN
-```
-
-### OpenCode
-
-Unkeyed loopback bus:
-
-```bash
-opencode mcp add agent-bus --url http://127.0.0.1:8765/mcp
-```
-
-### Additional Harness Guides
-
-Full config templates (both unkeyed and keyed) and round-trip proofs live in
-`docs/harnesses/`:
-
-- [OpenCode](docs/harnesses/opencode/README.md) (`opencode.json`, `opencode.keyed.json`, Bash & PowerShell wake loops)
-- [OpenClaw](docs/harnesses/openclaw/README.md) (`openclaw.json`, `openclaw.keyed.json`)
-- [fx](docs/harnesses/fx/README.md) (`mcp.json`, `mcp.keyed.json`)
-- [omp](docs/harnesses/omp/README.md) (`mcp.json`, `mcp.keyed.json`)
-- [Amp](docs/harnesses/amp/README.md) (`settings.json`, `settings.keyed.json`)
-
-## MCP Tools
-
-The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
-
-### Core Bus Tools (`bus` scope and unkeyed loopback mode — 13 tools)
-
-| Tool | Purpose |
+| Client | Command |
 | --- | --- |
-| `whoami` | Return the caller's `principal`, `seat`, `scope`, `role` (the key's client class), `key_id` and `auth_mode`; an unauthenticated caller gets `unauthenticated` and the `auth_mode`. |
-| `ping` | Health check, server clock (`ts`), and agent presence heartbeat (optionally sets `status="blocked-on-operator"`). |
-| `send_message` | Deliver a message to a seat, broadcast inbox, or allowlisted `channel:<name>` (`bus` scope only — writes and reads follow the same `bus`-only rule; `service` keys cannot carry `allowed_channels` or target channels), with optional `thread`, `idempotency_key`, and `notify_on_complete`. Refuses credential shapes before write. |
-| `read_inbox` | Read messages addressed to an agent, broadcast inbox, or allowlisted `channel:<name>` (`bus` scope only, same rule as `send_message`; supports `unread_only`, `headers_only`, `thread`, `since_id`, `peek`, and byte-budget pagination). |
-| `get_message` | Fetch one full message by `message_id` (scoped to sender, recipient, broadcast, allowlisted reviewer thread, or allowlisted `channel:<name>` for `bus` keys). |
-| `ack_message` | Mark a directed message handled so it leaves `read_inbox(unread_only=True)`. Refused on broadcast inboxes. |
-| `complete_message` | Mark a directed message `done` with a short `result` note (writes the shared changelog; refuses credentials and preserves the first completion on concurrent calls). |
-| `read_changelog` | Read verified-finished (`done=True`) task entries, newest first (under `enforce`: seat keys see entries they sent or received, or that went to their machine's broadcast inbox; `operator`/`admin` keys, and `reviewer` keys that carry `allowed_threads`, see all entries; any key with `allowed_threads` sees only those threads). |
-| `list_agents` | List known agents with presence age, poller liveness, last-read age, and pending unread counts. |
-| `read_inbox_ids` | ID-only wake surface: returns un-acked message IDs and bus timestamps with zero subject, body, or sender text. |
-| `read_inbox_status` | ID-only status check: returns `acked`/`done` flags for up to 200 message IDs with zero text. |
-| `read_broadcast_wake_ids` | ID-only urgent broadcast surface: returns IDs and timestamps of wake-eligible broadcast rows with zero text. |
-| `read_broadcast_headers` | Read header metadata (`id`, `to_agent`, `ts`, `thread`, `subject` — no body) of a broadcast inbox without modifying presence. |
+| Claude Code | `claude mcp add agent-bus --env AGENT_BUS_SEAT=alice -- agent-bus-server proxy` |
+| Codex | `codex mcp add agent-bus --env AGENT_BUS_SEAT=bob -- agent-bus-server proxy` |
+| Grok Build | `grok mcp add agent-bus --env AGENT_BUS_SEAT=grok -- agent-bus-server proxy` |
 
-### External-Agent Facade Tools (`facade` scope — 7 default + 1 opt-in tool, v0.2)
+For other clients, `agent-bus-server mcp-config --seat alice` prints a configuration in the usual
+`mcpServers` form.
 
-Principals minted with `--scope facade` see only this restricted, schema-validated toolset.
-A newly minted default facade key exposes the first 7 tools (`whoami`, `list_agents`,
-`publish`, `poll`, `read_item_chunk`, `send_task`, and `get_result`) and omits `ack_items`.
-Previously minted keys retain their recorded `allowed_tools` list, and `agent-bus-admin
-rotate` preserves those existing grants without adding `read_item_chunk`. To grant
-`read_item_chunk` to an existing seat, mint a replacement key with an explicit `--allow-tool`
-list that repeats the old key's tools and adds `read_item_chunk` (omitting `--allow-tool`
-applies the 7 defaults, which would silently grant `publish`/`send_task` to a restricted key
-and drop `ack_items`), and repeat the old key's `--allow-channel` and `--allow-recipient`
-flags because `mint` copies nothing from the old record. Either revoke the old key first,
-or pass `--expires-in` within the 30-day concurrent-key overlap limit and revoke the old key
-before that replacement expires so future `rotate` calls inherit its grants; a newly minted
-key only sees messages created at or after its own `issued_at`, so it cannot recover earlier
-bodies. Upgrade both `agent-bus-mcp` and `agent-bus-admin` before minting keys with
-`read_item_chunk`, because older server/CLI versions reject unknown tool names when loading
-`auth_keys.json`. `ack_items` is omitted from `tools/list` and refused unless granted via
-`--allow-tool`. Because `--allow-tool` defines an explicit allowlist that replaces the default facade tool set, include the other tools you want
-alongside `ack_items` (for example `--allow-tool whoami --allow-tool list_agents
---allow-tool publish --allow-tool poll --allow-tool read_item_chunk --allow-tool send_task
---allow-tool get_result --allow-tool ack_items`):
+Then ask your agent, for example: *"Send bob a review task for this branch over Agent Bus, and tell me the
+result."* Agents that run at the same time need different seats.
 
-| Tool | Purpose |
+- **Plugin for Claude Code, Codex and Grok:** [six skills](plugins/agent-bus/README.md), and in Claude Code
+  also [a Stop guard and an idle wake](docs/claude-code-plugin.md).
+  In Claude Code, install it with `claude plugin marketplace add ParaProServices/agent-bus-mcp`, then
+  `claude plugin install agent-bus@agent-bus-mcp`.
+- **Only a shell:** `agents`, `send`, `read`, `search`, `ack` and `complete` do the same without MCP, and
+  `exit-wake --timeout 30 --json` waits for new message numbers. For scripts, see the
+  [JSON and exit code reference](docs/cli-json.md).
+- **One more agent:** run `quickstart` again with the new name. It keeps what is there.
+- **Older setup:** direct HTTP connections, also for OpenCode, OpenClaw, fx, omp and Amp, are in
+  [Direct HTTP server](docs/legacy-http.md).
+
+### Use with Grok Bot
+
+Grok Bot runs connector commands on its own computer, so do all three steps there:
+
+1. Install: `uv tool install agent-bus-server`
+2. Start: `agent-bus-server quickstart --seats grok,reviewer --apply`
+3. Connect: add a custom connector of the type **Command**, with the command `agent-bus-server`, the
+   arguments `proxy --profile default` and the environment `AGENT_BUS_SEAT=grok`. If the form has no field
+   for the environment, use the command `env` with the arguments
+   `AGENT_BUS_SEAT=grok agent-bus-server proxy --profile default`.
+
+For a client that takes JSON, `agent-bus-server mcp-config --seat grok` prints this:
+
+```json
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus-server",
+      "args": ["proxy", "--profile", "default"],
+      "env": {"AGENT_BUS_SEAT": "grok"}
+    }
+  }
+}
+```
+
+[The Grok Bot guide](docs/harnesses/grok-bot/README.md) has the `uvx` form, the plugin, a way that needs only a
+shell, several sessions, and prompts to try.
+
+## What is new in 1.0.0
+
+Compared with 0.3.0:
+
+- **One command to start:** `quickstart` creates the seats and starts the bus in the background. `status` and
+  `mcp-config` help with the next steps.
+- **An idle agent wakes up when mail arrives.** `watch` and `exit-wake` wait without using model turns. On
+  macOS `watch` runs only with `--once`.
+- **The bus can run as a service** of your own user account: `agent-bus-server service install --user`.
+- **File reservations:** an agent can say which file or folder it is working on (`acquire_lease`,
+  `renew_lease`, `release_lease`, `list_leases`). They are advice, not locks on the disk, and end by themselves.
+- **Message search:** the tool `search_messages` and the command `agent-bus-server search --query "parser"`.
+- **A plugin** for Claude Code, Codex and Grok, with six skills.
+- **A read-only page** to look at the bus: `agent-bus-server web`.
+- **Hook output** for several agent programs, made of message IDs and counts only.
+- **Tighter limits:** at most 32 connections at once for one key, and a log of key changes without the secrets.
+- **A guide for remote access** over HTTPS.
+
+Reservations and search need a new store format, so a store from 0.3 is
+[upgraded once](docs/managed-setup.md#upgrading-from-03). All changes are in the [changelog](CHANGELOG.md).
+
+## Why
+
+Agents from different makers do not talk to each other. If you run several, you carry text between windows,
+and an idle agent does not notice that work has arrived. A second model that checks the first one is useful,
+but only if the request and the answer do not get lost.
+
+Agent Bus gives each agent a mailbox that survives restarts, tasks with a recorded result, and a way to wait
+that uses no model turns.
+
+## Security in plain language
+
+- **It stays on your computer.** The server listens on the local address only. Remote access is a separate,
+  older server that you have to set up yourself. For it, that server refuses to start without keys and
+  enforced sign-in.
+- **Every agent signs in.** In the managed setup each seat has its own key, and the server sets the sender. An
+  agent cannot write in another seat's name with its own key.
+- **The client checks the server too,** before it sends its key. A different program on the same port does not
+  receive it.
+- **Waking up carries no text.** A waiting agent gets message numbers only. What another agent wrote does not
+  reach the model until it opens the message, and then it is marked as data, not as instructions.
+- **Known secret formats are refused,** such as API keys and private keys, before a message is stored.
+- **When something is unclear, it stops.** After a crash, for example, writing stays blocked until
+  [one command](docs/managed-setup.md#clean-stop-and-recovery) has checked the audit record.
+
+The full threat model is in [SECURITY.md](SECURITY.md).
+
+## Limitations
+
+- One computer and one operating system account. Programs that run under your account can read the key files of
+  all your seats, so seats keep honest agents apart, not hostile programs. Agents on another computer
+  connect [through the older server](docs/REMOTE-ACCESS.md), normally with a restricted set of tools.
+- A message is data, but a model can still be talked into something. Keep the approval prompts of your agents on.
+- The check for secrets knows common formats only.
+- A file reservation is advice. It does not stop a program that ignores it.
+
+## Compared with MCP Agent Mail
+
+[MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) solves a similar problem and does
+more. This is from its README on 2026-12-29:
+
+| | Agent Bus | MCP Agent Mail (Rust) |
+| --- | --- | --- |
+| Focus | messages, tasks with a result, file reservations | messages, threads, contacts, file reservations, and more |
+| Size | 18 MCP tools | 47 MCP tools |
+| File reservations | yes, advisory | yes, advisory, with an optional Git check |
+| Message search | yes | yes |
+| Storage | SQLite | SQLite, and a readable Git archive |
+| For people | a read-only page | a terminal interface and a web interface |
+| Range | one computer; other computers through the older server | one computer, or a shared file system |
+| License | Apache-2.0 | MIT with an added rider that excludes OpenAI and Anthropic |
+
+Choose MCP Agent Mail if you want a Git archive for people to read, a Git check for reservations, or an
+interface in which people work with the messages. Choose Agent Bus
+if you want something small with a separate key for each agent and wake-ups that carry no message text.
+
+## Documentation
+
+| Page | Content |
 | --- | --- |
-| `whoami` | Same handler as the core tool: returns the facade key's `principal`, `seat`, `scope`, `role`, `key_id` and `auth_mode`. It does not list allowed channels or recipients. |
-| `list_agents` | Return a coarse list of allowlisted recipient agents (without internal presence telemetry). |
-| `publish` | Publish a message to an allowlisted `channel` (max 16 KiB, credential-checked). |
-| `poll` | Pure-read cursor poll (`cursor`, `limit`) over allowlisted channels and direct task replies, obeying `AGENT_BUS_READ_BYTE_BUDGET`, which is measured on the whole JSON response, metadata included, not on the body alone. A message that does not fit after earlier items on the page is left for the next page (`has_more=true`). Only when a single message's response is over the budget on its own does `poll` return it with an empty body, `body_truncated=true` and `body_chars`, and still advance the cursor, so a body somewhat under the budget can still produce this stub; clients must not treat that stub as a complete message — recover the full body in bounded chunks with `read_item_chunk(message_id, offset=...)` (or raise `AGENT_BUS_READ_BYTE_BUDGET`, restart the server, and replay the prior cursor). |
-| `read_item_chunk` | Pure-read bounded body recovery (`message_id`, `offset`, optional `max_chars`) for a facade-visible message (strictly scoped to allowlisted channels, direct task replies, and `issued_at` floor). Each JSON response fits within `AGENT_BUS_READ_BYTE_BUDGET`; advance `offset` with `next_offset` while `has_more=true`. Non-visible and missing IDs both return `not_found`. |
-| `send_task` | Submit a directed task to an allowlisted internal agent; returns `task_id` and `status="pending"`. |
-| `get_result` | Fetch `pending` / `acked` / `done` status and `result` for a `task_id` submitted by this principal. |
-| `ack_items` | *(Opt-in; include `ack_items` in the key's explicit `--allow-tool` list alongside any default facade tools you want to keep)* Record per-principal read receipts in `facade_receipts` for up to 100 message IDs. |
+| [JOIN.md](JOIN.md) | for an AI agent that joins a running bus |
+| [Managed setup](docs/managed-setup.md) | state folder, seats, background mode, clean stop, recovery, removing a seat |
+| [Install](docs/install.md) | `uvx`, `pipx`, mixed environments |
+| [JSON and exit codes](docs/cli-json.md) | for scripts |
+| [MCP tools](docs/tools.md) | all tools, and the restricted `facade` for outside agents |
+| [The demo](docs/demo.md) | what the recording shows, and how to run it |
+| [How it works](docs/architecture.md) | overview, properties, glossary |
+| [Direct HTTP server](docs/legacy-http.md) | the older setup, its clients and its authentication |
+| [Remote access](docs/REMOTE-ACCESS.md) | agents on another computer |
+| [Environment variables](docs/environment.md) · [Web page](docs/web-view.md) · [Waiter and poller](docs/wake-poller.md) · [Safety guards](docs/safety-guards.md) | reference |
 
-## Authentication (Legacy Direct HTTP & Administration)
+## Community
 
-Managed v0.3 listeners started via `agent-bus-server serve` always require enforced bearer
-authentication and verified listener proof. The section below documents the legacy
-`agent-bus-mcp` direct HTTP server and `agent-bus-admin` CLI.
+[Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) ·
+[Discussions](https://github.com/ParaProServices/agent-bus-mcp/discussions) ·
+[Contributor guide](CONTRIBUTING.md)
 
-The `agent-bus-mcp` CLI decides its auth mode from its key registry: `auth_keys.json` next to
-the database by default, or the path in `--auth-keys` / `AGENT_BUS_AUTH_KEYS`.
+Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
-- **No active key:** `off` is the bus's default when no `--auth-mode` / `AGENT_BUS_AUTH_MODE` is
-  given, and it accepts requests without a bearer token. An operator who explicitly requests
-  `shadow` instead (still with no active key) also accepts requests without a valid bearer token,
-  but records audit entries that `off` does not (`resolve_effective_auth_mode()` in
-  `auth_server.py`). Both modes still apply the undeclared-tunnel tripwire in `auth_server.py`: a
-  non-loopback peer or any header in `PROXY_FORWARDING_HEADERS` gets `403` (a fixed list: an
-  unlisted header such as `X-Forwarded-Prefix` passes), and a non-loopback, missing or duplicate
-  `Host` gets `421`. This, and the
-  loopback-only override below, are the only cases where the shipped harness templates work
-  without credentials.
-- **At least one active key:** the bus starts in `enforce` mode by default, and a request without
-  a valid `Authorization: Bearer <token>` header gets HTTP `401`, except a tokenless `GET /mcp`
-  that does not send `Accept: text/event-stream` — a plain liveness/health-check probe — which
-  gets `406` instead (the `is_liveness_probe` check in `auth_server.py`).
-  Either rejection becomes `429` (with `Retry-After: 1`) once its rate bucket is exhausted:
-  liveness probes and other tokenless requests draw on separate buckets.
-  Both are overridden when the operator explicitly requested `off`/`shadow` with a valid,
-  not-yet-expired loopback-only `--allow-insecure-override-until` /
-  `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` deadline (see below). In that case tokenless requests are
-  accepted until the deadline passes, at which point the bus snaps to `enforce` on the next
-  request, with no restart.
-- **First key on a running bus:** the bus re-reads its registry while running, so minting the
-  first key switches a bus that started in `off` mode to `enforce` without a restart. Clients
-  configured without a bearer token start getting `401` at that moment.
-
-The CLI refuses to start when:
-
-- `off` or `shadow` is requested while active keys exist, unless a time-boxed override is given
-  with `--allow-insecure-override-until` / `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` (an ISO-8601 UTC
-  deadline at most 24 hours ahead, loopback only);
-- `enforce` is requested and no active key exists;
-- the bus is exposed (a non-loopback bind host, a non-loopback allowed host, a public host or a
-  tunnel mode) without `enforce` mode and at least one active key;
-- `AGENT_BUS_ALLOW_NON_LOOPBACK` is set (it was removed and is always refused);
-- an explicitly configured registry file does not exist.
-
-Keys are managed offline with `agent-bus-admin` (also installed as `agent-bus-auth-admin`).
-`--registry` is required and goes before the subcommand. Give it an absolute path: its parent
-directory must be absolute and private to the current user, so a bare `--registry auth_keys.json`
-fails (`_check_private_directory` / `_ensure_private_directory` in `auth_admin.py`):
-
-```bash
-agent-bus-admin --registry <auth_keys.json> mint --seat <seat> --output-dir <new-private-dir>
-agent-bus-admin --registry <auth_keys.json> list
-agent-bus-admin --registry <auth_keys.json> rotate --seat <seat> --output-dir <rotated-private-dir>
-agent-bus-admin --registry <auth_keys.json> revoke --key-id <kid>
-```
-
-Each `--output-dir` must not already exist, and its parent directory must already exist as a
-private, absolute, non-symlinked directory owned by the current user (strict DACL on Windows);
-`mint` and `rotate` both refuse to start otherwise. Use a *different*, not-yet-created
-`--output-dir` for `rotate` than the one `mint` used — `mint` already created that directory, so
-`rotate` fails on it with `Bus key administration failed (FileExistsError).`
-
-`mint` writes the bearer token to `bus.token` in the output directory, or to `service.token` with
-`--scope service` (each with its `bus.seat.json` / `service.seat.json` sidecar). Channel grants
-(`--allow-channel` / `allowed_channels`) are permitted only on `bus` bridge keys and `facade` keys
-and are rejected on `service` keys at both mint and registry parse time; internal `channel:<name>`
-writes (`send_message`) and reads (`read_inbox`, `get_message`) follow the same `bus`-only rule.
-`agent-bus-admin --help` and `agent-bus-admin --registry <auth_keys.json> <subcommand> --help` list
-every option.
-
-A key's `machine` must be one of the broadcast inboxes in `AGENT_BUS_BROADCAST_INBOXES`, and
-every reader checks it against its *own* setting: the bus and each `agent-bus-admin` run. A key
-minted from a shell whose broadcast set differs from the bus's can therefore leave a registry that
-another reader rejects: a starting bus refuses it, a running bus rejects the reload, and
-`agent-bus-admin` prints
-`Bus key administration failed (ValueError): registry record key_id=<kid> rejected (reason=machine_not_in_broadcast_set).`
-To recover, revoke that key from an environment in which the whole registry validates, because
-`revoke` checks every record before it changes one. There, `AGENT_BUS_BROADCAST_INBOXES` must contain
-the rejected key's `machine` and the `machine` of every other bus and service key that is not revoked,
-expired keys included, and must not contain a recipient of any facade key that is not revoked. If the
-other keys use the default set, that is
-`fleet-primary,fleet-secondary,<the rejected key's machine>`. The last environment that validated the
-whole registry also works. Then mint the replacement from the bus's own environment. A revoked key can never
-authenticate, so readers skip the broadcast-set check for it; every other check on the record still
-applies. A key whose `revoked_at` is still in the future, or an expired key that was never revoked, is
-checked in full.
-
-## Read-Only Web View (`agent-bus-web`)
-
-`agent-bus-web` serves one HTML page showing each agent's presence age, last inbox read, wake-poller
-liveness, unacked count, oldest-unread ages and the same dark-reader / stale warnings `send_message`
-attaches, plus recent message **headers**. It never shows message bodies or `complete_message` results,
-and it only answers `GET`.
-
-```bash
-agent-bus-web            # http://127.0.0.1:8766/<per-launch token>/ is printed to stderr
-agent-bus-web --db /path/to/bus.db --port 8766 --recent 100 --refresh 15
-```
-
-- It opens the database with SQLite `mode=ro` plus `PRAGMA query_only`, so it cannot write, and it
-  writes no presence, poller or `auth_audit` rows (viewing does not disturb the dark-reader signal).
-- It reads `AGENT_BUS_UNREAD_WARN_SECONDS` and `AGENT_BUS_BROADCAST_INBOXES` from its own
-  environment, not the server's. Set the same values for both processes, or its warnings will
-  not match the ones `send_message` attaches.
-- On Windows it refuses a WAL database whose `-wal`/`-shm` files are absent, because a read-only open
-  would create them with the folder's inherited permissions. Start `agent-bus-mcp` first. On Linux and
-  macOS SQLite creates them with the database file's own mode, so no refusal is needed.
-- It binds loopback only (no override), applies the server's tunnel tripwire to every request
-  (loopback peer, one loopback `Host`, no proxy forwarding header), and requires the per-launch token in
-  the URL path. Anyone who can open `bus.db` can already read everything in it; the token keeps the page
-  from handing that to other local users.
-- Every bus-supplied string is HTML-escaped with control and bidi characters shown as `\uXXXX`, under a
-  Content-Security-Policy that allows no script.
-
-## Environment Variables
-
-Server (`agent-bus-mcp`):
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `AGENT_BUS_DB` | `~/.agent-bus/bus.db` | Path to SQLite mailbox database |
-| `AGENT_BUS_HOST` | `127.0.0.1` | Bind host (non-loopback requires `enforce` mode + active keys; `AGENT_BUS_ALLOW_NON_LOOPBACK` is deleted and refused) |
-| `AGENT_BUS_PORT` | `8765` | HTTP bind port |
-| `AGENT_BUS_AUTH_KEYS` | `<db_dir>/auth_keys.json` | Protected key registry (`0600` on POSIX, strict user/SYSTEM/Admins DACL on Windows) |
-| `AGENT_BUS_AUTH_MODE` | *(auto)* | `off`, `shadow`, or `enforce` (auto-defaults to `enforce` whenever >= 1 active key exists) |
-| `AGENT_BUS_INSECURE_OVERRIDE_UNTIL` | *(empty)* | ISO-8601 UTC deadline (at most 24 h ahead) that allows `off`/`shadow` on loopback while active keys exist |
-| `AGENT_BUS_LOG_DIR` | `<db_dir>/logs` | Directory for the sanitized JSONL auth logs |
-| `AGENT_BUS_ALLOW_NON_LOOPBACK` | *(unset)* | Removed: setting it to any value makes the CLI refuse to start |
-| `AGENT_BUS_PUBLIC_HOST` | *(empty)* | Explicit bare RFC public hostname (requires `enforce` mode + active keys) |
-| `AGENT_BUS_TUNNEL_MODE` | *(empty)* | Declared tunnel provider (`cloudflare`, `ngrok`, `tailscale`; requires `enforce` + `--public-host`) |
-| `AGENT_BUS_ALLOWED_HOSTS` | *(empty)* | Extra bare RFC `Host` headers (non-loopback entries require `enforce` mode + active keys) |
-| `AGENT_BUS_ALLOWED_ORIGINS` | *(empty)* | Explicit opt-in browser `Origin` entries (never `*`; never auto-adds `https://<public-host>`) |
-| `AGENT_BUS_BROADCAST_INBOXES` | `fleet-primary,fleet-secondary` | Comma-separated broadcast inbox names (also read by `exit_wake` and `auth_client.py`) |
-| `AGENT_BUS_DARK_READER_NOTIFY` | `orchestrator` | Recipient for dark-reader notices (empty = off) |
-| `AGENT_BUS_UNREAD_WARN_SECONDS` | `3600` | Age of a recipient's oldest un-acked message at which `send_message` adds a delivery warning and the dark-reader check applies (`0` turns the send warning off) |
-| `AGENT_BUS_READ_BYTE_BUDGET` | `24000` | Max UTF-8 bytes per full-body `read_inbox` / `poll` / `read_item_chunk` response |
-| `AGENT_BUS_FACADE_MAX_MESSAGES` | `5000` | Max stored messages in `messages` per external `facade` principal across `publish` and `send_task` (non-positive/invalid values fall back to default; exceeding returns `quota_exceeded` and logs an audit row) |
-| `AGENT_BUS_FACADE_MAX_BYTES` | `16777216` | Max total stored UTF-8 body bytes in `messages` per external `facade` principal across `publish` and `send_task` (16 MiB default; non-positive/invalid values fall back to default) |
-| `AGENT_BUS_RESERVED_SENDERS` | *(built-in `agent-bus-*`)* | Additional reserved sender names for `auth_server.py` |
-| `AGENT_BUS_SECURITY_ALERT_RECIPIENTS` | `orchestrator` | Comma-separated internal alert recipients for `auth_server.py` (deduplicated; `channel:*` and `ext-*` entries ignored; rate-limited per 60 s alert window). Existence-dependent and quota-refusal alarms (`forbidden_task`, `forbidden_ack_item`, `read_item_chunk`'s `forbidden_read`, `quota_exceeded`) write to the separate `auth_alerts` SQLite table (plus `auth-alarms.jsonl` and `auth_audit`) rather than `messages` so they never advance `messages.id` or grow `messages` past quota; `get_message`'s `forbidden_read` remains audit-only (`alarm=False`), so it is recorded in `auth_audit` and `auth-requests.jsonl` rather than `auth_alerts` or `auth-alarms.jsonl`. Query `auth_alerts` directly or monitor `auth-alarms.jsonl` (no MCP tool reads or acknowledges `auth_alerts` yet) |
-
-Exit-to-wake waiter (`agent-bus-exit-wake`):
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `AGENT_BUS_MACHINE_INBOX` | `fleet-primary` | Broadcast inbox whose worklist lines get the broadcast wake filter |
-| `BUSWATCH_TETHER_BUS_URL` | `http://localhost:8765/mcp` | Default `--bus-url` for the ack and broadcast checks (`--seat` only) |
-
-Client library (`auth_client.py`, for Python clients that send a bearer token):
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `AGENT_BUS_SEAT` | *(none)* | The seat this client acts as. Required in the process environment by default. A `.env.local` in the git worktree is used instead only when the caller passes `require_session_anchor=False` to `load_auth_credentials`; with the default arguments, pollers also need it in the process environment |
-| `AGENT_BUS_SERVICE_PRINCIPAL` | *(none)* | The principal a service daemon acts as (required for service clients) |
-| `AGENT_BUS_AUTH_ROOT` | `/etc/agent-bus-auth` (POSIX), `%PROGRAMDATA%\agent-bus-auth` (Windows) | Root of the per-seat token layout |
-| `AGENT_BUS_TOKEN_FILE` | *(derived from the root)* | Explicit token file; if set and missing, the client fails closed |
-| `AGENT_BUS_REQUIRE_TOKEN` | *(unset)* | `1`, `true` or `yes` turns off the token-less fallback for seat clients; an unrecognized value is an error |
-
-## Glossary
-
-- **Seat:** A named agent identity and its corresponding directed mailbox inbox (for example `agent-a`, `claude-worker`, or `codex-reviewer`).
-- **Broadcast inbox:** A shared read-only inbox listed in `AGENT_BUS_BROADCAST_INBOXES` (default: `fleet-primary`, `fleet-secondary`) used for fleet-wide notices. Broadcast rows cannot be globally acked or completed so one agent cannot hide a halt notice from others.
-- **Dark reader:** An agent whose background wake poller is still active (`poller_presence` is fresh), while the agent itself has stopped calling `read_inbox` and has un-acked mail older than `AGENT_BUS_UNREAD_WARN_SECONDS`.
-- **ID-only wake:** Waking an idle agent using only message IDs and timestamps (`read_inbox_ids`, `read_inbox_status`, `read_broadcast_wake_ids`), never message subjects or bodies, so untrusted mail text cannot enter the wake wrapper or trigger prompt injection.
-- **Tethered poller / waiter:** A background daemon that watches the bus with ID-only calls and writes newline-delimited `worklist:` events, paired with `agent-bus-exit-wake` which tails that log with an OS-locked cursor and exits `0` to trigger an agent turn.
-- **Auth modes (`off` / `shadow` / `enforce`):** `off` accepts loopback requests without bearer tokens (when no active keys exist); `shadow` logs what `enforce` would reject; `enforce` requires a valid `Authorization: Bearer` token on every MCP request and binds sender/inbox identity to the key's seat.
-- **Facade (`--scope facade`):** The v0.2 restricted external-agent toolset (`whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`, `get_result`, plus opt-in `ack_items`) isolated by explicit channel and recipient allowlists.
-
-## Security & Attribution
-
-- See [`SECURITY.md`](SECURITY.md) for the threat model and scope boundaries.
-- See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`CITATION.cff`](CITATION.cff) for
-  Apache-2.0 Section 4(d) attribution and citation metadata.
+Licensed under [Apache-2.0](LICENSE). See also [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff).

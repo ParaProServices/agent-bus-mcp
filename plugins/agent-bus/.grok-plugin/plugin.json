@@ -1,0 +1,8 @@
+{
+  "name": "agent-bus",
+  "version": "1.0.0",
+  "description": "Use a local Agent Bus inbox with Grok Bot and six portable skills.",
+  "license": "Apache-2.0",
+  "skills": "./skills/",
+  "mcpServers": "./.grok-plugin/mcp.json"
+}

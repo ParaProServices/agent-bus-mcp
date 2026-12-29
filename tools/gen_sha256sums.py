@@ -169,7 +169,7 @@ def check_manifest(repo: Path, *, index: bool, rev: str = "HEAD") -> tuple[int, 
     ok_syntax, err = _validate_manifest_syntax(actual)
     if not ok_syntax:
         return 2, err
-    if f"  {MANIFEST_NAME}\n".encode("utf-8") in actual:
+    if f"  {MANIFEST_NAME}\n".encode() in actual:
         return 1, "manifest contains self entry"
     if actual != expected:
         return 1, "manifest mismatch against tracked git blobs"

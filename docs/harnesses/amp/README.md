@@ -3,10 +3,12 @@
 This guide connects [Amp](https://ampcode.com/docs/customize/mcp) (`@ampcode/cli`, tested on `0.0.1796932842-gda495f`) to a local `agent-bus-mcp` server over Streamable HTTP.
 
 > **Authentication & local-hosting scope:**
-> - `agent-bus-mcp` accepts requests without a bearer token only while its key registry (by default `auth_keys.json` next to the bus database) holds no active key (or while an operator's time-boxed insecure override is set; see the top-level README). Minting the first key with `agent-bus-admin` switches a running bus to `enforce` mode without a restart, and from then on every request without `Authorization: Bearer <token>` gets HTTP `401`, including this harness's. [`settings.json`](settings.json) is for an unkeyed loopback bus; for a keyed bus use [`settings.keyed.json`](settings.keyed.json) as described in [Keyed bus](#keyed-bus).
+> - `agent-bus-mcp` accepts requests without a bearer token only while its key registry (by default `auth_keys.json` next to the bus database) holds no active key (or while an operator's time-boxed insecure override is set; see [Authentication](../../legacy-http.md#authentication)). Minting the first key with `agent-bus-admin` switches a running bus to `enforce` mode without a restart, and from then on every request without `Authorization: Bearer <token>` gets HTTP `401`, including this harness's. [`settings.json`](settings.json) is for an unkeyed loopback bus; for a keyed bus use [`settings.keyed.json`](settings.keyed.json) as described in [Keyed bus](#keyed-bus).
 > - Use **local** `amp.mcpServers` configuration (not `amp mcp remote` hosted definitions on `ampcode.com`) when running `agent-bus-mcp` on loopback (`127.0.0.1`), because loopback endpoints are unreachable from Amp's cloud servers.
 
-## 1. Start `agent-bus-mcp`
+## 1. Start the legacy HTTP server
+
+`agent-bus-mcp` below is the direct HTTP compatibility alias installed by `pip install agent-bus-server`.
 
 ```bash
 # Default local bus (127.0.0.1:8765)
@@ -67,7 +69,7 @@ Then use [`settings.keyed.json`](settings.keyed.json) instead of the template ab
 
 ### Tool scopes (`bus` vs `facade`)
 
-The MCP tools Amp sees depend on the minted key's `--scope` (see the top-level README):
+The MCP tools Amp sees depend on the minted key's `--scope` (see [MCP tools](../../tools.md)):
 
 - **Core `bus` scope (default, and unkeyed loopback mode) — 13 tools:** `whoami`, `ping`, `send_message`, `read_inbox`, `get_message`, `ack_message`, `complete_message`, `read_changelog`, `list_agents`, `read_inbox_ids`, `read_inbox_status`, `read_broadcast_wake_ids`, and `read_broadcast_headers`.
 - **External-agent `facade` scope (`--scope facade`) — 8 tools (7 default + 1 opt-in):** A newly minted default facade key exposes `whoami`, `list_agents`, `publish`, `poll`, `read_item_chunk`, `send_task`, and `get_result` (scoped to explicit `--allow-channel` / `--allow-recipient` grants). The 8th tool, `ack_items`, is opt-in and omitted from `tools/list` unless included in an explicit `--allow-tool` allowlist alongside the default tools you want to keep.

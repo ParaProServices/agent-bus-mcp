@@ -390,7 +390,7 @@ def _v4_readings(candidate: str) -> list[ipaddress.IPv4Address]:
     readings: list[ipaddress.IPv4Address] = []
     for octal in (False, True) if any(zero_led) else (False,):
         try:
-            values = [int(o, 8 if octal and led else 10) for o, led in zip(octets, zero_led)]
+            values = [int(o, 8 if octal and led else 10) for o, led in zip(octets, zero_led, strict=True)]
         except ValueError:
             continue
         if all(value <= 255 for value in values):
