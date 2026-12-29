@@ -579,10 +579,14 @@ def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
             gate.tests(raw, "paired")
 
     refused(lambda doc: doc["initialized"][0].__setitem__(4, "CREATE TABLE other(x)"), "legacy schema row")
-    refused(lambda doc: doc["initialized"].pop(), "legacy schema row")
+    size = len(receipts._INDEX_NAMES)
+    core = len(rows["initialized"]) - size
+    refused(lambda doc: doc["initialized"].pop(), "search index")
+    refused(lambda doc: doc["initialized"][-1].__setitem__(4, "x"), "search index")
+    refused(lambda doc: doc["initialized"].pop(core - 1), "legacy schema row")
     refused(lambda doc: doc["fresh_v0"].pop(), "fresh v0 schema differs")
-    refused(lambda doc: doc["initialized"][-2].__setitem__(1, "other_meta"), "unexpected object")
-    refused(lambda doc: doc["initialized"][-1].__setitem__(4, "x"), "digest mismatch")
+    refused(lambda doc: doc["initialized"][core - 2].__setitem__(1, "other_meta"), "unexpected object")
+    refused(lambda doc: doc["initialized"][core - 1].__setitem__(4, "x"), "digest mismatch")
     refused(lambda doc: doc.update(verdict="pass"), "unexpected fields")
     refused(lambda doc: doc.update(legacy=[], fresh_v0=[]), "empty")
     (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(rows))

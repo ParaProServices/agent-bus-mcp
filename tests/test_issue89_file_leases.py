@@ -355,6 +355,10 @@ def test_v1_to_v2_migration_and_restore_invalidates_open_leases(spec, tmp_path: 
     with closing(sqlite3.connect(v1_db)) as c:
         c.execute("INSERT INTO messages (ts, from_agent, to_agent, subject, body) VALUES (1.0, 'seat-a', 'seat-b', 'pre', 'preserved')")
         c.execute("DROP TABLE file_leases")
+        for name in ("ai", "ad", "au"):
+            c.execute(f"DROP TRIGGER IF EXISTS messages_fts_{name}")
+        c.execute("DROP TABLE IF EXISTS messages_fts")
+        c.execute("DELETE FROM bus_meta WHERE key='fts5_enabled'")
         c.execute("UPDATE bus_meta SET value='1' WHERE key='schema_version'")
         c.execute("UPDATE bus_meta SET value='agent-bus-server 0.3.0' WHERE key='created_by'")
         c.execute("UPDATE bus_meta SET value='agent-bus-server 0.3.0' WHERE key='last_migrated_by'")

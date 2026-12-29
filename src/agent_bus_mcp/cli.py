@@ -64,6 +64,11 @@ _SPECS: dict[str, dict[str, str]] = {
         "--thread": "str", "--idempotency-key": "str", "--notify-on-complete": "flag", "--hop": "nonneg",
     },
     "read": {**_P, **_J, "--seat": "str", "--ids-only": "flag", "--id": "id", "--since-id": "nonneg64", "--limit": "lim", "--peek": "flag"},
+    "search": {
+        **_P, **_J, "--seat": "str", "--query": "str", "--thread": "str",
+        "--from": "str", "--to": "str", "--unread-only": "flag",
+        "--headers-only": "flag", "--limit": "lim",
+    },
     "ack": {**_P, **_J, "--seat": "str", "--id": "id"},
     "complete": {**_P, **_J, "--seat": "str", "--id": "id", "--result-stdin": "flag"},
     "agents": {**_P, **_J, "--seat": "str"},
@@ -97,7 +102,7 @@ _SPECS: dict[str, dict[str, str]] = {
 _PROFILE_HELP = "Managed commands use --profile default unless --profile or --state-root is given.\n"
 _HELP = (
     "usage: agent-bus-server [--version] [--help] <command> [options]\n"
-    "commands: quickstart, status, mcp-config, init, setup, serve, proxy, doctor, admin, service, send, read, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
+    "commands: quickstart, status, mcp-config, init, setup, serve, proxy, doctor, admin, service, send, read, search, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
     "Start a local bus with agent-bus-server quickstart --seats grok,reviewer --apply\n"
     + _PROFILE_HELP
 )
@@ -333,6 +338,7 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         or (key == "admin:rotate-listener-key" and (bool(opts.get("to")) == bool(opts.get("retire")) or (opts.get("force") and not opts.get("retire"))))
         or (key == "send" and not (opts.get("to") and opts.get("subject") is not None and opts.get("body_stdin")))
         or (key == "read" and ((opts.get("ids_only") and (opts.get("id") is not None or opts.get("peek"))) or (opts.get("id") is not None and any(k in opts for k in ("since_id", "limit", "peek")))))
+        or (key == "search" and not (opts.get("query") and opts["query"].strip()))
         or (key == "ack" and opts.get("id") is None)
         or (key == "complete" and (opts.get("id") is None or not opts.get("result_stdin")))
         or (key == "poller" and not (opts.get("seat") and opts.get("once")))

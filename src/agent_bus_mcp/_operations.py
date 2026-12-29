@@ -35,8 +35,9 @@ __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scr
 _PROXY_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
 _REFUSALS = frozenset({
     "unauthorized", "forbidden", "forbidden_read", "forbidden_sender", "forbidden_tool",
-    "from_agent_mismatch", "invalid_seat", "invalid_agent", "credential_shape",
-    "malformed_identity", "reserved_sender", "invalid_params",
+    "forbidden_channel", "from_agent_mismatch", "agent_mismatch", "seat_mismatch", "invalid_seat",
+    "invalid_agent", "credential_shape", "malformed_identity", "reserved_sender",
+    "reserved_principal", "invalid_params",
 })
 
 
@@ -167,6 +168,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         if _schema.preflight(root / "bus.db") != _schema.SCHEMA_VERSION:
             raise ManagedError("schema_invalid", 2)
         with _schema.inspect(root / "bus.db") as conn:
+            _schema.validate(conn, True)
             _paths.validate(profile, root, _schema.epoch_of(conn))
         if not profile.get("seats"):
             raise ManagedError("no_live_keys", 2)
@@ -255,8 +257,11 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[str, str, dict[str, Any]]:
     for val in (
         opts.get("subject"),
+        opts.get("query"),
         text if cmd in ("send", "complete") else None,
         opts.get("thread"),
+        opts.get("from"),
+        opts.get("to"),
         opts.get("idempotency_key"),
         opts.get("status"),
     ):
@@ -272,6 +277,21 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
         return "seat", "get_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "read":
         return "seat", "read_inbox", {"agent": seat, "since_id": opts.get("since_id", 0), "limit": opts.get("limit", 50), "peek": bool(opts.get("peek"))}
+    if cmd == "search":
+        args = {"query": opts["query"], "agent": seat}
+        if opts.get("thread") is not None:
+            args["thread"] = opts["thread"]
+        if opts.get("from") is not None:
+            args["from_agent"] = opts["from"]
+        if opts.get("to") is not None:
+            args["to_agent"] = opts["to"]
+        if opts.get("unread_only"):
+            args["unread_only"] = True
+        if opts.get("headers_only"):
+            args["headers_only"] = True
+        if opts.get("limit") is not None:
+            args["limit"] = opts["limit"]
+        return "seat", "search_messages", args
     if cmd == "ack":
         return "seat", "ack_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "complete":
@@ -287,6 +307,31 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     if cmd == "exit-wake":
         return "wake-controller", "read_inbox_status", {"agent": seat, "ids": opts["ids"]}
     raise ManagedError("unknown_command", 2)
+
+
+def _redact_search_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact credential-shaped text in returned CLI search results."""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return payload
+    sanitized: list[Any] = []
+    for item in msgs:
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+        copy = dict(item)
+        redacted: list[str] = []
+        for field in ("subject", "body", "result", "thread"):
+            val = copy.get(field)
+            if isinstance(val, str) and val:
+                kind = _credentials.credential_shape(val)
+                if kind is not None:
+                    copy[field] = f"[redacted:{kind}]"
+                    redacted.append(field)
+        if redacted:
+            copy["redacted_fields"] = redacted
+        sanitized.append(copy)
+    return {**payload, "messages": sanitized}
 
 
 def _wait_for_ids(root, seat, opts, launch):
@@ -331,6 +376,8 @@ def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str, *, l
     payload = _unwrap(raw)
     payload["v"] = 1
     if payload.get("ok") is True:
+        if cmd == "search":
+            payload = _redact_search_payload(payload)
         return 0, payload
     err = str(payload.get("error", ""))
     return (2 if err in _REFUSALS or "invalid" in err or "unauthorized" in err else 1), payload

@@ -14,6 +14,9 @@ import tempfile
 import venv
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import receipts  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 ORDERS = ("auth-first", "server-first")
 OLD = "agent_bus_server-0.2.2-py3-none-any.whl"
@@ -251,7 +254,8 @@ Path(sys.argv[2]).write_text(json.dumps(rows))
 
 def verify_schema(out):
     before = read(out / "schema-before.json")
-    after = read(out / "schema-after.json")
+    after, index_ok = receipts.split_index_rows(read(out / "schema-after.json"))
+    require(index_ok, "search index rows")
     require(after[:-2] == before and after[-2][1] == "bus_meta", "migration rows")
     require(hashlib.sha256(canonical(after)).hexdigest() == SCHEMA, "schema mismatch")
     return True

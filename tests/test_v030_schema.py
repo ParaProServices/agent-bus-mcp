@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import sqlite3
+import sys
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from _v030_fixtures import call, initialized, serve
@@ -10,6 +12,9 @@ from agent_bus_mcp import _private_io as io
 from agent_bus_mcp import _schema as schema
 from agent_bus_mcp import auth_server
 from agent_bus_mcp._errors import ManagedError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import receipts  # noqa: E402
 
 
 def legacy(spec):
@@ -38,8 +43,8 @@ def test_schema_equality_v022(spec):
     initialized(spec)
 
     def exact():
-        current = rows(path)
-        assert current[:-2] == before
+        current, index_ok = receipts.split_index_rows(rows(path))
+        assert index_ok and current[:-2] == before
         assert (
             io.sha(json.dumps(current, separators=(",", ":")).encode())
             == "b4b8110858fe2ce512eb95e398b032dc04032d878412b241e5f9401ea0991299"
