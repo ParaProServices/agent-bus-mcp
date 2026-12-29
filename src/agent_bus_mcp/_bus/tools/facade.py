@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -142,12 +143,11 @@ def register_publish(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 try:
                     inst.emit_audit_log(quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True)
                 except Exception as exc:  # audit committed; preserve structured refusal
-                    try:
+                    # stderr may be closed/unwritable
+                    with contextlib.suppress(Exception):
                         sys.stderr.write(
                             f"agent-bus facade quota alarm emission failed ({type(exc).__name__})\n"
                         )
-                    except Exception:  # stderr may be closed/unwritable
-                        pass
             return {
                 "ok": False,
                 "error": "quota_exceeded",
@@ -254,7 +254,7 @@ def register_poll(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 "acked": item["acked"],
             }
 
-            def _stub_fits(candidate: dict[str, Any]) -> bool:
+            def _stub_fits(candidate: dict[str, Any], more: bool) -> bool:
                 return (
                     len(
                         provider.auth_server()._mcp_json_bytes(
@@ -262,20 +262,20 @@ def register_poll(inst: AuthenticatedBusInstance, mcp: FastMCP):
                                 "ok": True,
                                 "items": [candidate],
                                 "next_cursor": candidate["id"],
-                                "has_more": stub_has_more,
+                                "has_more": more,
                             }
                         )
                     )
                     <= budget
                 )
 
-            if not _stub_fits(stub):
+            if not _stub_fits(stub, stub_has_more):
                 stub["subject"] = ""
                 stub["subject_truncated"] = True
-            if not _stub_fits(stub):
+            if not _stub_fits(stub, stub_has_more):
                 stub["from_agent"] = ""
                 stub["from_agent_truncated"] = True
-            if not _stub_fits(stub):
+            if not _stub_fits(stub, stub_has_more):
                 inst.record_audit(
                     ctx=ctx,
                     tool="poll",
@@ -374,13 +374,12 @@ def register_read_item_chunk(inst: AuthenticatedBusInstance, mcp: FastMCP):
                     try:
                         inst.emit_audit_log(audit_row, ctx=ctx, alarm=True, swallow_errors=False)
                     except Exception as exc:  # preserve anti-oracle reply
-                        try:
+                        # never fail on stderr
+                        with contextlib.suppress(Exception):
                             sys.stderr.write(
                                 f"agent-bus read_item_chunk alarm delivery failed "
                                 f"({type(exc).__name__})\n"
                             )
-                        except Exception:  # never fail on stderr
-                            pass
                 else:
                     inst.emit_audit_log(audit_row, ctx=ctx, alarm=False, swallow_errors=True)
             return {"ok": False, "error": "not_found"}
@@ -594,12 +593,11 @@ def register_send_task(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 try:
                     inst.emit_audit_log(quota_audit_row, ctx=ctx, alarm=True, swallow_errors=True)
                 except Exception as exc:  # audit committed; preserve structured refusal
-                    try:
+                    # stderr may be closed/unwritable
+                    with contextlib.suppress(Exception):
                         sys.stderr.write(
                             f"agent-bus facade quota alarm emission failed ({type(exc).__name__})\n"
                         )
-                    except Exception:  # stderr may be closed/unwritable
-                        pass
             return {
                 "ok": False,
                 "error": "quota_exceeded",
@@ -664,12 +662,11 @@ def register_get_result(inst: AuthenticatedBusInstance, mcp: FastMCP):
                     except (
                         Exception
                     ) as exc:  # rejection reply must stay identical to missing-ID not_found
-                        try:
+                        # never fail on stderr
+                        with contextlib.suppress(Exception):
                             sys.stderr.write(
                                 f"agent-bus get_result alarm delivery failed ({type(exc).__name__})\n"
                             )
-                        except Exception:  # never fail on stderr
-                            pass
                 else:
                     inst.emit_audit_log(audit_row, ctx=ctx, alarm=False, swallow_errors=True)
             return {"ok": False, "error": "not_found"}
@@ -793,12 +790,11 @@ def register_ack_items(inst: AuthenticatedBusInstance, mcp: FastMCP):
             try:
                 inst.emit_audit_log(forbidden_audit_row, ctx=ctx, alarm=True, swallow_errors=False)
             except Exception as exc:  # committed receipt must not become an error
-                try:
+                # never fail on stderr
+                with contextlib.suppress(Exception):
                     sys.stderr.write(
                         f"agent-bus ack_items alarm delivery failed ({type(exc).__name__})\n"
                     )
-                except Exception:  # never fail on stderr
-                    pass
         return {
             "ok": True,
             "acked_ids": acked_ids,

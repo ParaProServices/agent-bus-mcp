@@ -32,6 +32,17 @@ SEAT = "seat-a"
 clock = time.perf_counter
 
 
+def test_unbound_admission_rejects_operations_before_touching_storage():
+    policy = admission.WriteAdmission()
+    assert not hasattr(policy, "root")
+    with pytest.raises(RuntimeError, match="closed bus"):
+        policy.run("send_message", lambda: pytest.fail("unbound write"))
+    with pytest.raises(RuntimeError, match="unbound bus"):
+        policy.shutdown()
+    with pytest.raises(admission.RegistryUnavailable, match="registry_unavailable"):
+        admission.managed_lookup(object())
+
+
 def wait_until(condition, timeout=15):
     end = clock() + timeout
     while not condition():
@@ -88,9 +99,7 @@ def child(root, schedule):
     if schedule == "sink":
         for _, handler in bus.audit_logger._logger_handlers:
             if handler.baseFilename.endswith("auth-requests.jsonl"):
-                emit = handler.emit
-
-                def slow(record):
+                def slow(record, emit=handler.emit):
                     if (root / "armed").exists() and not (root / "waiting").exists():
                         (root / "waiting").touch()
                         delay = clock()

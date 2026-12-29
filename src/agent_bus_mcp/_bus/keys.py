@@ -933,9 +933,7 @@ class AuthKeyStore:
             return False
         if p.revoked_at is not None and p.revoked_at <= now:
             return False
-        if p.expires_at is not None and p.expires_at <= now:
-            return False
-        return True
+        return not (p.expires_at is not None and p.expires_at <= now)
 
     def active_key_count(self, now: float | None = None) -> int:
         self.maybe_reload()

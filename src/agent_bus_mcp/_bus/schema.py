@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
-from agent_bus_mcp._bus.storage import _mkdir_private_ancestors
+from agent_bus_mcp._bus.storage import BusStorage, _mkdir_private_ancestors
 
 
-class BusSchema:
+class BusSchema(BusStorage):
     def _init_db(self) -> None:
         _mkdir_private_ancestors(self.db_path.parent)
         self._protect_db_files()

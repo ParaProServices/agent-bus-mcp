@@ -35,6 +35,7 @@ from dataclasses import dataclass as dataclass
 from dataclasses import field as field
 from dataclasses import replace as replace
 from pathlib import Path as Path
+from types import ModuleType as _ModuleType
 from typing import Any as Any
 
 from mcp.server.fastmcp import FastMCP as FastMCP
@@ -45,12 +46,6 @@ from pydantic import StrictBool as StrictBool
 from pydantic import StrictFloat as StrictFloat
 from pydantic import StrictInt as StrictInt
 
-from agent_bus_mcp._bus.transport import MCPTool as MCPTool
-
-try:
-    import pydantic_core as _pydantic_core
-except ImportError:  # pragma: no cover -- FastMCP depends on pydantic_core
-    _pydantic_core = None
 from agent_bus_mcp import _write_admission as _write_admission
 from agent_bus_mcp import auth_client as auth_client
 from agent_bus_mcp._bus.audit import _LOGGER as _LOGGER
@@ -162,9 +157,16 @@ from agent_bus_mcp._bus.tools.inbox import (
 from agent_bus_mcp._bus.tools.inbox import _broadcast_row_wakes as _broadcast_row_wakes
 from agent_bus_mcp._bus.transport import PROXY_FORWARDING_HEADERS as PROXY_FORWARDING_HEADERS
 from agent_bus_mcp._bus.transport import BusAuthMiddleware as BusAuthMiddleware
+from agent_bus_mcp._bus.transport import MCPTool as MCPTool
 from agent_bus_mcp._bus.transport import _addr_is_loopback as _addr_is_loopback
 from agent_bus_mcp._bus.transport import _is_loopback_host_header as _is_loopback_host_header
 from agent_bus_mcp._bus.transport import _is_loopback_ip as _is_loopback_ip
 from agent_bus_mcp._bus.transport import _is_valid_port_str as _is_valid_port_str
 from agent_bus_mcp._bus.transport import _ScopeFilteredFastMCP as _ScopeFilteredFastMCP
 from agent_bus_mcp._credentials import credential_shape as credential_shape
+
+_pydantic_core: _ModuleType | None
+try:
+    import pydantic_core as _pydantic_core
+except ImportError:  # pragma: no cover -- FastMCP depends on pydantic_core
+    _pydantic_core = None

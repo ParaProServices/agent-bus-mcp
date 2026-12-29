@@ -572,12 +572,14 @@ def resolve_server_config(
         else None
     )
 
-    if eff_tunnel is not None:
-        if eff_public is None or _is_syntactic_loopback_host(eff_public):
-            raise ValueError(
-                "--tunnel-mode / AGENT_BUS_TUNNEL_MODE requires a non-loopback "
-                "--public-host / AGENT_BUS_PUBLIC_HOST bare RFC hostname"
-            )
+    if (
+        eff_tunnel is not None
+        and (eff_public is None or _is_syntactic_loopback_host(eff_public))
+    ):
+        raise ValueError(
+            "--tunnel-mode / AGENT_BUS_TUNNEL_MODE requires a non-loopback "
+            "--public-host / AGENT_BUS_PUBLIC_HOST bare RFC hostname"
+        )
 
     raw_extra_hosts = _split_csv_values(extra_hosts, env_var="AGENT_BUS_ALLOWED_HOSTS")
     validated_hosts = tuple(

@@ -58,6 +58,9 @@ def _mkdir_private_ancestors(target_dir: Path) -> None:
 
 
 class BusStorage:
+    db_path: Path
+    _wal_anchor_conn: sqlite3.Connection | None
+
     def _precreate_private_db_files(self) -> None:
         """Atomically pre-create missing DB/WAL/SHM files with private permissions.
 
@@ -124,13 +127,12 @@ class BusStorage:
                 try:
                     self._protect_db_files()
                 except Exception as exc:  # never turn a committed write into an error
-                    try:
+                    # stderr may be closed/unwritable
+                    with contextlib.suppress(Exception):
                         sys.stderr.write(
                             f"agent-bus-mcp: post-commit DB file protection failed "
                             f"({type(exc).__name__})\n"
                         )
-                    except Exception:  # stderr may be closed/unwritable
-                        pass
             finally:
                 c.close()
 
