@@ -24,6 +24,30 @@ def bus(tmp_path, monkeypatch):
     return srv
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 24_000),
+        ("invalid", 24_000),
+        ("0", 24_000),
+        ("-1", 24_000),
+        ("1", 1_000),
+        ("1000", 1_000),
+        ("8192", 8_192),
+    ],
+)
+def test_read_budget_from_env(monkeypatch, raw, expected):
+    from agent_bus_mcp._bus.policy import _read_budget_from_env
+
+    key = "AGENT_BUS_READ_BYTE_BUDGET"
+    if raw is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, raw)
+
+    assert _read_budget_from_env() == expected
+
+
 def test_loopback_default_host_and_dns_rebinding_protection(bus, monkeypatch):
     assert bus.HOST == "127.0.0.1"
     assert "fleet-primary" in bus.BROADCAST_INBOXES
