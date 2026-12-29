@@ -42,7 +42,7 @@ def test_schema_equality_v022(spec):
         assert current[:-2] == before
         assert (
             io.sha(json.dumps(current, separators=(",", ":")).encode())
-            == "ace75b907f9db5cb36949de99492ea78042cec4a570d5f4ac943d361b4b3ad1c"
+            == "b4b8110858fe2ce512eb95e398b032dc04032d878412b241e5f9401ea0991299"
         )
 
     for _ in range(2):
@@ -59,7 +59,7 @@ def test_old_online_backup(spec):
     (snapshot,) = (spec.root / "backups").glob("pre-v1-*.db")
     manifest = io.read(snapshot.with_suffix(".json"))
     assert io.digest(snapshot) == manifest["sha256"]
-    assert schema.preflight(snapshot) == 0 and schema.preflight(path) == 1
+    assert schema.preflight(snapshot) == 0 and schema.preflight(path) == schema.SCHEMA_VERSION
     assert manifest["ids"]["messages"] == 1
     assert len(list((spec.root / "archives").glob("pre-v1-*/bus.db"))) == 1
 
@@ -139,7 +139,7 @@ from pathlib import Path
 from agent_bus_mcp import _schema as schema,_bootstrap as boot
 original=schema.integrity
 def crash(db):
-    if db.in_transaction and db.execute("PRAGMA user_version").fetchone()[0]==1:
+    if db.in_transaction and db.execute("PRAGMA user_version").fetchone()[0]==schema.SCHEMA_VERSION:
         os._exit(9)
     original(db)
 schema.integrity=crash

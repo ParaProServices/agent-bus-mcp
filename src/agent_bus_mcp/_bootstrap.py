@@ -79,14 +79,16 @@ def _plan(spec):
         )
         return profile, entry, "resume"
     if (root / "profile.json").exists():
-        check(version == 1)
+        check(version in (schema.LEGACY_MANAGED_VERSION, schema.SCHEMA_VERSION))
         with schema.inspect(db) as conn:
-            schema.validate(conn, True)
+            schema.validate(conn, version)
             profile = _settings(spec, paths.profile(root, schema.epoch_of(conn)))
         check((root / "health/clean_shutdown.json").exists(), "unclean")
         recovery.verify_store(root, profile)
+        if version == schema.LEGACY_MANAGED_VERSION:
+            return profile, None, "upgrade"
         return profile, None, None
-    check(version != 1, "missing profile")
+    check(version not in (schema.LEGACY_MANAGED_VERSION, schema.SCHEMA_VERSION), "missing profile")
     profile = _settings(spec)
     directory = Path(profile["audit_checkpoint_dir"])
     io.reserve(io.inspect_parent(root), io.inspect_parent(directory))
@@ -141,6 +143,16 @@ def _apply(spec):
     profile, entry, action = _plan(spec)
     if not action:
         return False
+    if action == "upgrade":
+        db = root / "bus.db"
+        snap = root / "backups" / ("pre-v2-" + secrets.token_hex(6) + ".db")
+        io.private(snap.parent)
+        seal = snap.with_suffix(".json")
+        manifest = schema.snapshot(db, snap)
+        io.persist(seal, manifest)
+        schema.migrate(db, profile["bus_epoch"])
+        recovery.verify_store(root, profile)
+        return True
     directory = Path(profile["audit_checkpoint_dir"])
     for key in paths.DIRECTORIES:
         io.private(root / key)

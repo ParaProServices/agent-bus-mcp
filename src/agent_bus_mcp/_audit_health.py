@@ -154,7 +154,9 @@ def verify(conn, logs, directory, *, repair=False, tails=None, health_root=None)
     root = health_root or Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent / "health"
     from ._schema import validate
 
-    validate(conn, True)
+    uv = conn.execute("PRAGMA user_version").fetchone()[0]
+    check(uv in (schema.LEGACY_MANAGED_VERSION, schema.SCHEMA_VERSION), "unsupported schema")
+    validate(conn, uv)
     io.reserve(root, logs, directory)
     anchor = io.read(root / "audit-anchor.json")
     seg.validate_anchor(anchor, schema.epoch_of(conn))
@@ -306,13 +308,13 @@ def _sidecars(db, create):
 
 def _recover_wal(db):
     _sidecars(db, False)
-    check(schema.preflight(db) == 1)
+    check(schema.preflight(db) == schema.SCHEMA_VERSION)
     _sidecars(db, True)
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
         check(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "bus_busy")
         _sidecars(db, False)
     _sidecars(db, True)
-    check(schema.preflight(db) == 1)
+    check(schema.preflight(db) == schema.SCHEMA_VERSION)
 
 
 def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
@@ -323,7 +325,7 @@ def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
         from .auth_client import BusAuthConfigError
 
         try:
-            check(schema.preflight(db) == 1)
+            check(schema.preflight(db) == schema.SCHEMA_VERSION)
         except BusAuthConfigError:
             if os.name != "nt":
                 raise

@@ -261,7 +261,7 @@ def test_continuity_and_startup_marker(spec):
     assert io.load(marker) == b"prior state"
     assert io.load(clean) == original
     with closing(sqlite3.connect(":memory:")) as conn:
-        conn.execute("PRAGMA user_version=1")
+        conn.execute(f"PRAGMA user_version={schema.SCHEMA_VERSION}")
         conn.execute("CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT)")
         meta = schema.metadata(profile["bus_epoch"])
         meta["last_migrated_by"] = "agent-bus-server 0.3.1"

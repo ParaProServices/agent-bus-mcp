@@ -28,6 +28,19 @@ watcher, ask the operator to verify its owner and cursor. For audit alarms or
 an unclean shutdown, describe the documented reconciliation procedure and
 ask the operator to review it before any recovery action.
 
+## Advisory File-Reservation Leases
+
+Seats on the internal `bus` scope coordinate shared file edits with four
+lease tools (excluded from the restricted `facade` scope and wake pollers):
+
+- `acquire_lease(agent, path, ttl_seconds=900, workspace="default", is_prefix=False, reason="")`
+- `renew_lease(agent, lease_id, ttl_seconds=900)`
+- `release_lease(agent, lease_id=None, path="", workspace="default", is_prefix=None, reason="")`
+- `list_leases(agent="", workspace="", holder_seat="", path_prefix="", include_expired=False, limit=100)`
+
+Leases expire automatically via server TTL. Only the holder or a `bus`-scoped
+`admin`/`operator` role may release another seat's active lease.
+
 ## Required Refusals & Failure Handling
 
 Never auto-enable admin mode, mint, rotate, or revoke keys, alter grants,

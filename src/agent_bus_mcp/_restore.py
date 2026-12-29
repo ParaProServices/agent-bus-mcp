@@ -355,7 +355,7 @@ def _component(path, key):
 def _quiescent(root):
     for name in ("maintenance", "repair", "rotation"):
         match(not (root / "journal" / (name + ".json")).exists())
-    check(schema.preflight(root / "bus.db") == 1)
+    check(schema.preflight(root / "bus.db") == schema.SCHEMA_VERSION)
     with schema.inspect(root / "bus.db") as c:
         profile = paths.profile(root, schema.epoch_of(c))
     return profile
@@ -402,7 +402,7 @@ def backup(root, out, *, apply=False, allow_coordinator_device_drift=False):
                 utc=_now().isoformat(),
                 generation=profile["listener"],
                 bus_epoch=profile["bus_epoch"],
-                user_version=1,
+                user_version=schema.SCHEMA_VERSION,
                 registry_revision=io.digest(out / "auth/auth_keys.json"),
                 checkpoint_head=report["head"],
                 ids=ids,
@@ -418,7 +418,11 @@ def _verify(root, path, inventory):
     check(path.name == "manifest.json" and folder.parent == root / "backups/exports")
     check(io.digest(path) == inventory.get(folder.name), "unattested export")
     m = io.read(path)
-    check(m["v"] == m["user_version"] == 1 and m["export_id"] == folder.name)
+    check(
+        m["v"] == 1
+        and m["user_version"] in (schema.LEGACY_MANAGED_VERSION, schema.SCHEMA_VERSION)
+        and m["export_id"] == folder.name
+    )
     rows = m["files"]
     keys = [r["path"] for r in rows]
     check(keys == sorted(set(keys)))

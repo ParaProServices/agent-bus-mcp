@@ -162,7 +162,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
     _configure_serve_logging()
     with _private_io.pinned(root):
         profile = _private_io.read(root / "profile.json")
-        if _schema.preflight(root / "bus.db") != 1:
+        if _schema.preflight(root / "bus.db") != _schema.SCHEMA_VERSION:
             raise ManagedError("schema_invalid", 2)
         with _schema.inspect(root / "bus.db") as conn:
             _paths.validate(profile, root, _schema.epoch_of(conn))
