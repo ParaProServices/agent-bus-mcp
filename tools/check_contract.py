@@ -33,9 +33,10 @@ AUDIT = [
     "test_corrupt_chain_halts",
     "test_postcommit_sink_failure",
 ]
-COLUMNS = set(
-    "id collector json_pointer before after reason requirement test_id author reviewer".split()
-)
+COLUMNS = {
+    "id", "collector", "json_pointer", "before", "after", "reason", "requirement", "test_id",
+    "author", "reviewer",
+}
 SCHEMA = "ace75b907f9db5cb36949de99492ea78042cec4a570d5f4ac943d361b4b3ad1c"
 
 

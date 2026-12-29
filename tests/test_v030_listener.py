@@ -40,9 +40,10 @@ import threading
 import time
 import types
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 import uvicorn
@@ -186,10 +187,8 @@ class ManagedClient:
     def close(self) -> None:
         sock, self.sock, self._proven = self.sock, None, None
         if sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
 
     def authorization_bytes_sent(self) -> int:
         return sum(chunk.lower().count(b"authorization") for _, chunk in self.sent)
@@ -240,7 +239,7 @@ class ManagedClient:
         self.sock.settimeout(remaining)
         try:
             chunk = self.sock.recv(65536)
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             if got_bytes:
                 raise
             raise _Silent("deadline") from exc
@@ -264,7 +263,7 @@ class ManagedClient:
             self.sock = socket.create_connection(
                 self.addr, timeout=max(0.001, deadline - time.monotonic())
             )
-        except (ConnectionResetError, ConnectionAbortedError, socket.timeout) as exc:
+        except (TimeoutError, ConnectionResetError, ConnectionAbortedError) as exc:
             # Reset or no handshake before the deadline: the listener exists and shed the
             # connection before any byte was exchanged (measured: 2 of 60 resets at accept
             # surface here on Linux instead of on the first read).
@@ -294,10 +293,9 @@ class ManagedClient:
         )
         self.trace.append(f"conn{self.serial}:proof")
         try:
-            try:
+            # a refusal may already be waiting; the read decides
+            with contextlib.suppress(OSError):
                 self._write(request)
-            except OSError:
-                pass  # a refusal may already be waiting; the read decides
             status, headers, reply = self._read_reply(deadline, MAX_PROOF_BODY)
         except _NoReply as exc:
             self.close()
@@ -307,7 +305,7 @@ class ManagedClient:
             if self.silent_timeout == "overloaded" or (prior_overload and limit < proof_deadline):
                 raise overloaded("no response byte within 2 s") from exc
             raise unverified("no proof within 2 s") from exc
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             self.close()
             if prior_overload and limit < proof_deadline:
                 raise overloaded("caller deadline expired during overload retry") from exc
@@ -766,7 +764,7 @@ class ServerHarness:
         else:
             self.server.run(sockets=[self.sock])
 
-    def start(self) -> "ServerHarness":
+    def start(self) -> ServerHarness:
         self.thread.start()
         wait_for(lambda: self.server.started, 10, "server start")
         return self
@@ -900,7 +898,7 @@ def read_to_end(sock: socket.socket, timeout: float = 6.0) -> tuple[bytes, str, 
             if not chunk:
                 break
             data += chunk
-    except socket.timeout:
+    except TimeoutError:
         how = "timeout"
     except OSError:
         how = "reset"
@@ -917,10 +915,8 @@ def status_of(raw: bytes) -> int | None:
 def exchange(port: int, request: bytes) -> tuple[int | None, bytes, str]:
     """Send one request on a new socket and read until the server ends the connection."""
     with connect(port) as sock:
-        try:
+        with contextlib.suppress(OSError):
             sock.sendall(request)
-        except OSError:
-            pass
         raw, how, _ = read_to_end(sock)
     return status_of(raw), raw, how
 
@@ -1278,7 +1274,7 @@ def _timed_close(port: int, feed=None) -> dict:
                 break
             first = first or time.monotonic() - start
             data += chunk
-    except socket.timeout:
+    except TimeoutError:
         how = "timeout"
     except OSError:
         how = "reset"
@@ -1480,9 +1476,9 @@ def test_wrong_method_is_405(server):
 
 def test_wrong_host_is_421_and_missing_or_duplicate_host_is_400(server):
     for host in (
-        "localhost:%d" % server.port,
+        f"localhost:{server.port}",
         "127.0.0.1",
-        "127.0.0.1:%d" % (server.port ^ 1),
+        f"127.0.0.1:{server.port ^ 1}",
         "evil.example",
     ):
         status, raw, _ = exchange(server.port, proof_request(server.bound, host=host))
@@ -2229,7 +2225,7 @@ class Impostor:
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
-        self.bound = "127.0.0.1:%d" % self.sock.getsockname()[1]
+        self.bound = f"127.0.0.1:{self.sock.getsockname()[1]}"
         self.received = b""
         self.accepted = 0
         threading.Thread(target=self._serve, daemon=True).start()
@@ -2663,7 +2659,7 @@ def test_duplicate_origin_is_403_with_zero_dispatch(server):
 # ------------------------------------------------- stuck peers, eviction and vouching ----
 def _on_loop(server, call):
     """Run ``call`` on the server's event loop and return its result."""
-    done: "queue.Queue" = queue.Queue()
+    done: queue.Queue = queue.Queue()
     server.app.loop.call_soon_threadsafe(lambda: done.put(call()))
     return done.get(timeout=5)
 
@@ -2930,8 +2926,8 @@ class CountingBucket:
 
 
 def test_header_sets_digits_pattern_and_limits_are_the_exact_specified_ones():
-    assert adm._FORWARDING == frozenset(name.lower().encode() for name in FORWARDING_NAMES)
-    assert adm._UNFRAMED == frozenset(name.lower().encode() for name in UNFRAMED_NAMES)
+    assert frozenset(name.lower().encode() for name in FORWARDING_NAMES) == adm._FORWARDING
+    assert frozenset(name.lower().encode() for name in UNFRAMED_NAMES) == adm._UNFRAMED
     assert adm._DIGITS.pattern == rb"^(?:0|[1-9][0-9]*)$"
     policy = adm.AdmissionPolicy(expected_host=b"127.0.0.1:1")
     assert (policy.max_anonymous, policy.max_connections, policy.deadline_s) == (
@@ -3884,7 +3880,7 @@ def test_a_hit_verifies_and_a_miss_is_answered_under_the_process_decoy(monkeypat
         assert pin_key == (state.bik if label == "hit" else lst._DECOY), label
         assert response.instance_id == responder.instance_id and len(response.instance_id) == 16
         assert response.bus_epoch == responder.bus_epoch and response.bound == responder.bound
-    assert len(lst._DECOY) == 32 and lst._DECOY != state.bik
+    assert len(lst._DECOY) == 32 and state.bik != lst._DECOY
 
 
 def test_revocation_and_retirement_take_effect_on_the_next_proof(monkeypatch):

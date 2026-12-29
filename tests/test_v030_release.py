@@ -61,12 +61,15 @@ def registry_seen(state):
 
 @pytest.mark.parametrize("index", range(20))
 def test_grid_cell(index, tmp_path):
-    expected = (
-        "ORIGINAL HOLD STOP HOLD MISSING HOLD STOP HOLD REGISTRY VERIFY STOP HOLD "
-        "STOP STOP STOP STOP HOLD HOLD STOP HOLD"
-    ).split()[index]
-    manifest, payload = bundle(tmp_path)
     row, col = divmod(index, 4)
+    expected = [
+        ["ORIGINAL", "HOLD", "STOP", "HOLD"],
+        ["MISSING", "HOLD", "STOP", "HOLD"],
+        ["REGISTRY", "VERIFY", "STOP", "HOLD"],
+        ["STOP", "STOP", "STOP", "STOP"],
+        ["HOLD", "HOLD", "STOP", "HOLD"],
+    ][row][col]
+    manifest, payload = bundle(tmp_path)
     source = dict(
         manifest_sha256=release.digest(manifest),
         pypi=PYPI_SEEN[grid.PYPI[row]],
@@ -176,7 +179,10 @@ def test_changed_draft_and_missing_approval(tmp_path):
     with pytest.raises(ValueError):
         release.draft_identity(doc, assets, path, manifest)
     identity = dict(run_id="1")
-    checks = "ci protected-gate delta security codeql operator_decisions timing study real_host".split()
+    checks = [
+        "ci", "protected-gate", "delta", "security", "codeql",
+        "operator_decisions", "timing", "study", "real_host",
+    ]
     body = dict(
         identity=identity,
         phase="pypi",
@@ -254,7 +260,10 @@ def test_promotion_lock():
 
 
 def ledger_body():
-    checks = "ci protected-gate delta security codeql operator_decisions timing study real_host".split()
+    checks = [
+        "ci", "protected-gate", "delta", "security", "codeql",
+        "operator_decisions", "timing", "study", "real_host",
+    ]
     identity = dict(run_id="1")
     return identity, dict(
         identity=identity,

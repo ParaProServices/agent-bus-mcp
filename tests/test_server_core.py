@@ -142,6 +142,15 @@ def test_id_only_wake_surfaces_never_leak_text(bus):
     assert "SENSITIVE BODY" not in status_str
 
 
+def test_inbox_status_empty_default_and_explicit_invalid_input(bus):
+    expected = {"ok": True, "agent": "agent-b", "rows": [], "missing": []}
+    assert bus.read_inbox_status("agent-b") == expected
+    assert bus.read_inbox_status("agent-b", [1])["missing"] == [1]
+    assert bus.read_inbox_status("agent-b") == expected
+    for invalid in (None, "1", [True], (1,)):
+        assert bus.read_inbox_status("agent-b", invalid)["ok"] is False
+
+
 def test_broadcast_rows_cannot_be_globally_acked_or_completed(bus):
     sent = bus.send_message(
         from_agent="orchestrator",

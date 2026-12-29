@@ -32,7 +32,7 @@ def _private_dir(tmp_path: Path, name: str) -> Path:
 
 def _iso_utc(offset_seconds: float) -> str:
     dt = datetime.datetime.fromtimestamp(
-        time.time() + offset_seconds, tz=datetime.timezone.utc
+        time.time() + offset_seconds, tz=datetime.UTC
     )
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -848,47 +848,46 @@ def test_read_changelog_allowed_threads_exact_nul_matching(
     try:
 
         async def _run() -> None:
-            async with inst.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst.asgi_app),
-                    base_url="http://127.0.0.1:18789",
-                ) as client:
-                    sent = await _call_tool(
-                        client,
-                        token=tok_a,
-                        name="send_message",
-                        arguments={
-                            "from_agent": "seat-a",
-                            "to_agent": "seat-b",
-                            "subject": "secret-prefix",
-                            "body": "private-to-a-and-b",
-                            "thread": "prefix",
-                        },
-                        host="127.0.0.1:18789",
-                    )
-                    assert sent["ok"] is True
-                    comp = await _call_tool(
-                        client,
-                        token=tok_b,
-                        name="complete_message",
-                        arguments={
-                            "agent": "seat-b",
-                            "message_id": sent["message_id"],
-                            "result": "secret-result",
-                        },
-                        host="127.0.0.1:18789",
-                    )
-                    assert comp["ok"] is True
+            async with inst.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:18789",
+            ) as client:
+                sent = await _call_tool(
+                    client,
+                    token=tok_a,
+                    name="send_message",
+                    arguments={
+                        "from_agent": "seat-a",
+                        "to_agent": "seat-b",
+                        "subject": "secret-prefix",
+                        "body": "private-to-a-and-b",
+                        "thread": "prefix",
+                    },
+                    host="127.0.0.1:18789",
+                )
+                assert sent["ok"] is True
+                comp = await _call_tool(
+                    client,
+                    token=tok_b,
+                    name="complete_message",
+                    arguments={
+                        "agent": "seat-b",
+                        "message_id": sent["message_id"],
+                        "result": "secret-result",
+                    },
+                    host="127.0.0.1:18789",
+                )
+                assert comp["ok"] is True
 
-                    rev_log = await _call_tool(
-                        client,
-                        token=tok_rev,
-                        name="read_changelog",
-                        arguments={},
-                        host="127.0.0.1:18789",
-                    )
-                    assert rev_log["ok"] is True
-                    assert rev_log["entries"] == []
+                rev_log = await _call_tool(
+                    client,
+                    token=tok_rev,
+                    name="read_changelog",
+                    arguments={},
+                    host="127.0.0.1:18789",
+                )
+                assert rev_log["ok"] is True
+                assert rev_log["entries"] == []
 
         asyncio.run(_run())
     finally:
@@ -1011,54 +1010,52 @@ def test_read_inbox_mcp_text_block_stays_within_budget(tmp_path: Path) -> None:
             )["ok"]
 
         async def _run() -> None:
-            async with inst1.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst1.asgi_app),
-                    base_url="http://127.0.0.1:18791",
-                ) as client:
-                    raw1 = await _call_tool_raw(
-                        client,
-                        token=None,
-                        name="read_inbox",
-                        arguments={"agent": "seat-b", "unread_only": True},
-                        host="127.0.0.1:18791",
-                    )
-                    text1 = raw1["content"][0]["text"]
-                    assert len(text1.encode("utf-8")) <= 1000, (
-                        f"1-msg MCP text block exceeded 1000 bytes: {len(text1.encode('utf-8'))}"
-                    )
-                    parsed1 = json.loads(text1)
-                    assert parsed1["ok"] is True
-                    assert parsed1["truncated"] is True
-                    assert len(parsed1["messages"]) == 1
-                    assert parsed1["messages"][0]["body_truncated"] is True
+            async with inst1.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst1.asgi_app),
+                base_url="http://127.0.0.1:18791",
+            ) as client:
+                raw1 = await _call_tool_raw(
+                    client,
+                    token=None,
+                    name="read_inbox",
+                    arguments={"agent": "seat-b", "unread_only": True},
+                    host="127.0.0.1:18791",
+                )
+                text1 = raw1["content"][0]["text"]
+                assert len(text1.encode("utf-8")) <= 1000, (
+                    f"1-msg MCP text block exceeded 1000 bytes: {len(text1.encode('utf-8'))}"
+                )
+                parsed1 = json.loads(text1)
+                assert parsed1["ok"] is True
+                assert parsed1["truncated"] is True
+                assert len(parsed1["messages"]) == 1
+                assert parsed1["messages"][0]["body_truncated"] is True
 
-            async with inst2.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst2.asgi_app),
-                    base_url="http://127.0.0.1:18792",
-                ) as client:
-                    raw2 = await _call_tool_raw(
-                        client,
-                        token=None,
-                        name="read_inbox",
-                        arguments={"agent": "seat-b", "unread_only": True, "limit": 40},
-                        host="127.0.0.1:18792",
-                    )
-                    text2 = raw2["content"][0]["text"]
-                    assert len(text2.encode("utf-8")) <= 4000, (
-                        f"40-msg MCP text block exceeded 4000 bytes: {len(text2.encode('utf-8'))}"
-                    )
-                    parsed2 = json.loads(text2)
-                    assert parsed2["ok"] is True
-                    assert parsed2["truncated"] is True
-                    assert len(parsed2["messages"]) > 1
-                    assert len(parsed2["messages"]) < 40
-                    # Newest-first prefix preserved in exact order
-                    expected_subjects = [
-                        f"msg-{39 - idx}" for idx in range(len(parsed2["messages"]))
-                    ]
-                    assert [m["subject"] for m in parsed2["messages"]] == expected_subjects
+            async with inst2.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst2.asgi_app),
+                base_url="http://127.0.0.1:18792",
+            ) as client:
+                raw2 = await _call_tool_raw(
+                    client,
+                    token=None,
+                    name="read_inbox",
+                    arguments={"agent": "seat-b", "unread_only": True, "limit": 40},
+                    host="127.0.0.1:18792",
+                )
+                text2 = raw2["content"][0]["text"]
+                assert len(text2.encode("utf-8")) <= 4000, (
+                    f"40-msg MCP text block exceeded 4000 bytes: {len(text2.encode('utf-8'))}"
+                )
+                parsed2 = json.loads(text2)
+                assert parsed2["ok"] is True
+                assert parsed2["truncated"] is True
+                assert len(parsed2["messages"]) > 1
+                assert len(parsed2["messages"]) < 40
+                # Newest-first prefix preserved in exact order
+                expected_subjects = [
+                    f"msg-{39 - idx}" for idx in range(len(parsed2["messages"]))
+                ]
+                assert [m["subject"] for m in parsed2["messages"]] == expected_subjects
 
         asyncio.run(_run())
     finally:
@@ -1149,40 +1146,39 @@ def test_read_changelog_refuses_off_era_done_by_non_participant(
     try:
 
         async def _run() -> None:
-            async with inst.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst.asgi_app),
-                    base_url="http://127.0.0.1:18793",
-                ) as client:
-                    gm = await _call_tool(
-                        client,
-                        token=tok_x,
-                        name="get_message",
-                        arguments={"agent": "seat-x", "message_id": mid},
-                        host="127.0.0.1:18793",
-                    )
-                    assert gm["ok"] is False
-                    assert gm["error"] == "forbidden_read"
+            async with inst.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:18793",
+            ) as client:
+                gm = await _call_tool(
+                    client,
+                    token=tok_x,
+                    name="get_message",
+                    arguments={"agent": "seat-x", "message_id": mid},
+                    host="127.0.0.1:18793",
+                )
+                assert gm["ok"] is False
+                assert gm["error"] == "forbidden_read"
 
-                    cl = await _call_tool(
-                        client,
-                        token=tok_x,
-                        name="read_changelog",
-                        arguments={},
-                        host="127.0.0.1:18793",
-                    )
-                    assert cl["ok"] is True
-                    assert cl["entries"] == []
+                cl = await _call_tool(
+                    client,
+                    token=tok_x,
+                    name="read_changelog",
+                    arguments={},
+                    host="127.0.0.1:18793",
+                )
+                assert cl["ok"] is True
+                assert cl["entries"] == []
 
-                    # Participants still see it
-                    cl_b = await _call_tool(
-                        client,
-                        token=tok_b,
-                        name="read_changelog",
-                        arguments={},
-                        host="127.0.0.1:18793",
-                    )
-                    assert [e["id"] for e in cl_b["entries"]] == [mid]
+                # Participants still see it
+                cl_b = await _call_tool(
+                    client,
+                    token=tok_b,
+                    name="read_changelog",
+                    arguments={},
+                    host="127.0.0.1:18793",
+                )
+                assert [e["id"] for e in cl_b["entries"]] == [mid]
 
         asyncio.run(_run())
     finally:
@@ -1209,48 +1205,47 @@ def test_alarm_audit_emission_failure_propagates_while_post_commit_swallows(
     try:
 
         async def _run() -> None:
-            async with inst.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst.asgi_app),
-                    base_url="http://127.0.0.1:18794",
-                ) as client:
-                    # 1. Post-commit send_message swallows log_request failure and returns committed id
-                    real_log_req = inst.audit_logger.log_request
+            async with inst.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:18794",
+            ) as client:
+                # 1. Post-commit send_message swallows log_request failure and returns committed id
+                real_log_req = inst.audit_logger.log_request
 
-                    def _fail_req(_row: dict[str, Any]) -> None:
-                        raise OSError("disk full")
+                def _fail_req(_row: dict[str, Any]) -> None:
+                    raise OSError("disk full")
 
-                    monkeypatch.setattr(inst.audit_logger, "log_request", _fail_req)
-                    sent = await _call_tool(
-                        client,
-                        token=tok_a,
-                        name="send_message",
-                        arguments={
-                            "from_agent": "seat-a",
-                            "to_agent": "seat-b",
-                            "subject": "ok",
-                            "body": "committed",
-                        },
-                        host="127.0.0.1:18794",
-                    )
-                    assert sent["ok"] is True
-                    mid = sent["message_id"]
-                    monkeypatch.setattr(inst.audit_logger, "log_request", real_log_req)
+                monkeypatch.setattr(inst.audit_logger, "log_request", _fail_req)
+                sent = await _call_tool(
+                    client,
+                    token=tok_a,
+                    name="send_message",
+                    arguments={
+                        "from_agent": "seat-a",
+                        "to_agent": "seat-b",
+                        "subject": "ok",
+                        "body": "committed",
+                    },
+                    host="127.0.0.1:18794",
+                )
+                assert sent["ok"] is True
+                mid = sent["message_id"]
+                monkeypatch.setattr(inst.audit_logger, "log_request", real_log_req)
 
-                    # 2. alarm=True rejection (forbidden_mutation) propagates log_alarm failure
-                    def _fail_alarm(_row: dict[str, Any]) -> None:
-                        raise RuntimeError("alarm sink down")
+                # 2. alarm=True rejection (forbidden_mutation) propagates log_alarm failure
+                def _fail_alarm(_row: dict[str, Any]) -> None:
+                    raise RuntimeError("alarm sink down")
 
-                    monkeypatch.setattr(inst.audit_logger, "log_alarm", _fail_alarm)
-                    raw_rej = await _call_tool_raw(
-                        client,
-                        token=tok_a,
-                        name="ack_message",
-                        arguments={"agent": "seat-a", "message_id": mid},
-                        host="127.0.0.1:18794",
-                    )
-                    assert raw_rej.get("isError") is True
-                    assert "alarm sink down" in raw_rej["content"][0]["text"]
+                monkeypatch.setattr(inst.audit_logger, "log_alarm", _fail_alarm)
+                raw_rej = await _call_tool_raw(
+                    client,
+                    token=tok_a,
+                    name="ack_message",
+                    arguments={"agent": "seat-a", "message_id": mid},
+                    host="127.0.0.1:18794",
+                )
+                assert raw_rej.get("isError") is True
+                assert "alarm sink down" in raw_rej["content"][0]["text"]
 
         asyncio.run(_run())
     finally:
@@ -1512,58 +1507,57 @@ def test_read_changelog_single_thread_fast_path(tmp_path: Path) -> None:
     try:
 
         async def _run() -> None:
-            async with inst.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst.asgi_app),
-                    base_url="http://127.0.0.1:18795",
-                ) as client:
-                    for th in ("t-allow-1", "t-secret"):
-                        s = await _call_tool(
-                            client,
-                            token=tok_a,
-                            name="send_message",
-                            arguments={
-                                "from_agent": "seat-a",
-                                "to_agent": "seat-a",
-                                "subject": th,
-                                "body": "done",
-                                "thread": th,
-                            },
-                            host="127.0.0.1:18795",
-                        )
-                        assert s["ok"]
-                        c = await _call_tool(
-                            client,
-                            token=tok_a,
-                            name="complete_message",
-                            arguments={
-                                "agent": "seat-a",
-                                "message_id": s["message_id"],
-                                "result": "ok",
-                            },
-                            host="127.0.0.1:18795",
-                        )
-                        assert c["ok"]
-
-                    denied = await _call_tool(
+            async with inst.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:18795",
+            ) as client:
+                for th in ("t-allow-1", "t-secret"):
+                    s = await _call_tool(
                         client,
-                        token=tok_rev,
-                        name="read_changelog",
-                        arguments={"thread": "t-secret"},
+                        token=tok_a,
+                        name="send_message",
+                        arguments={
+                            "from_agent": "seat-a",
+                            "to_agent": "seat-a",
+                            "subject": th,
+                            "body": "done",
+                            "thread": th,
+                        },
                         host="127.0.0.1:18795",
                     )
-                    assert denied["ok"] is True
-                    assert denied["entries"] == []
-
-                    allowed = await _call_tool(
+                    assert s["ok"]
+                    c = await _call_tool(
                         client,
-                        token=tok_rev,
-                        name="read_changelog",
-                        arguments={"thread": "t-allow-1"},
+                        token=tok_a,
+                        name="complete_message",
+                        arguments={
+                            "agent": "seat-a",
+                            "message_id": s["message_id"],
+                            "result": "ok",
+                        },
                         host="127.0.0.1:18795",
                     )
-                    assert allowed["ok"] is True
-                    assert [e["thread"] for e in allowed["entries"]] == ["t-allow-1"]
+                    assert c["ok"]
+
+                denied = await _call_tool(
+                    client,
+                    token=tok_rev,
+                    name="read_changelog",
+                    arguments={"thread": "t-secret"},
+                    host="127.0.0.1:18795",
+                )
+                assert denied["ok"] is True
+                assert denied["entries"] == []
+
+                allowed = await _call_tool(
+                    client,
+                    token=tok_rev,
+                    name="read_changelog",
+                    arguments={"thread": "t-allow-1"},
+                    host="127.0.0.1:18795",
+                )
+                assert allowed["ok"] is True
+                assert [e["thread"] for e in allowed["entries"]] == ["t-allow-1"]
 
         asyncio.run(_run())
     finally:
@@ -1617,76 +1611,75 @@ def test_enforced_ack_and_complete_survive_post_commit_touch_lock(
     try:
 
         async def _run() -> None:
-            async with inst.lifespan():
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=inst.asgi_app),
-                    base_url="http://127.0.0.1:18796",
-                ) as client:
-                    sent = await _call_tool(
+            async with inst.lifespan(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=inst.asgi_app),
+                base_url="http://127.0.0.1:18796",
+            ) as client:
+                sent = await _call_tool(
+                    client,
+                    token=tok_a,
+                    name="send_message",
+                    arguments={
+                        "from_agent": "seat-a",
+                        "to_agent": "seat-b",
+                        "subject": "touch lock test",
+                        "body": "hello",
+                        "notify_on_complete": True,
+                    },
+                    host="127.0.0.1:18796",
+                )
+                assert sent["ok"] is True
+                mid = sent["message_id"]
+
+                fail_presence_writes["enabled"] = True
+                with caplog.at_level(logging.WARNING, logger="bus_auth_server"):
+                    ack_res = await _call_tool(
                         client,
-                        token=tok_a,
-                        name="send_message",
-                        arguments={
-                            "from_agent": "seat-a",
-                            "to_agent": "seat-b",
-                            "subject": "touch lock test",
-                            "body": "hello",
-                            "notify_on_complete": True,
-                        },
+                        token=tok_b,
+                        name="ack_message",
+                        arguments={"message_id": mid},
                         host="127.0.0.1:18796",
                     )
-                    assert sent["ok"] is True
-                    mid = sent["message_id"]
+                    comp_res = await _call_tool(
+                        client,
+                        token=tok_b,
+                        name="complete_message",
+                        arguments={"message_id": mid, "result": "verified"},
+                        host="127.0.0.1:18796",
+                    )
 
-                    fail_presence_writes["enabled"] = True
-                    with caplog.at_level(logging.WARNING, logger="bus_auth_server"):
-                        ack_res = await _call_tool(
-                            client,
-                            token=tok_b,
-                            name="ack_message",
-                            arguments={"message_id": mid},
-                            host="127.0.0.1:18796",
-                        )
-                        comp_res = await _call_tool(
-                            client,
-                            token=tok_b,
-                            name="complete_message",
-                            arguments={"message_id": mid, "result": "verified"},
-                            host="127.0.0.1:18796",
-                        )
+                assert ack_res == {
+                    "ok": True,
+                    "message_id": mid,
+                    "newly_acked": 1,
+                }
+                assert comp_res["ok"] is True
+                assert comp_res["message_id"] == mid
+                assert comp_res["completed"] is True
+                assert comp_res["notified"] is True
+                assert isinstance(comp_res.get("completion_notice_id"), int)
 
-                    assert ack_res == {
-                        "ok": True,
-                        "message_id": mid,
-                        "newly_acked": 1,
-                    }
-                    assert comp_res["ok"] is True
-                    assert comp_res["message_id"] == mid
-                    assert comp_res["completed"] is True
-                    assert comp_res["notified"] is True
-                    assert isinstance(comp_res.get("completion_notice_id"), int)
+                # Non-post-commit callers (default swallow_errors=False) still propagate.
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    inst._touch("seat-b")
 
-                    # Non-post-commit callers (default swallow_errors=False) still propagate.
-                    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-                        inst._touch("seat-b")
+                # Clock failure inside _touch is also caught when swallow_errors=True.
+                # Replace auth_server.time with a stub (not time.time globally) so stdlib
+                # logging on Python 3.12 keeps a working clock when creating LogRecords.
+                import types
 
-                    # Clock failure inside _touch is also caught when swallow_errors=True.
-                    # Replace auth_server.time with a stub (not time.time globally) so stdlib
-                    # logging on Python 3.12 keeps a working clock when creating LogRecords.
-                    import types
-
-                    with (
-                        caplog.at_level(logging.WARNING, logger="bus_auth_server"),
-                        monkeypatch.context() as mp,
-                    ):
-                        mp.setattr(
-                            auth_server,
-                            "time",
-                            types.SimpleNamespace(
-                                time=lambda: (_ for _ in ()).throw(OSError("clock error")),
-                            ),
-                        )
-                        inst._touch("seat-b", swallow_errors=True)
+                with (
+                    caplog.at_level(logging.WARNING, logger="bus_auth_server"),
+                    monkeypatch.context() as mp,
+                ):
+                    mp.setattr(
+                        auth_server,
+                        "time",
+                        types.SimpleNamespace(
+                            time=lambda: (_ for _ in ()).throw(OSError("clock error")),
+                        ),
+                    )
+                    inst._touch("seat-b", swallow_errors=True)
 
         asyncio.run(_run())
     finally:

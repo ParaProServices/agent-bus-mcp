@@ -1093,6 +1093,32 @@ def test_ruff_configuration_cannot_be_weakened(tmp_path: Path, label: str, table
     assert verify_hygiene.ruff_weakening(table)
 
 
+def test_ruff_style_exception_requires_exact_fixture_and_code(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, "frozen_fixture")
+    name = "tests/test_claude_code_plugin.py"
+    fixture = repo / name
+    fixture.parent.mkdir()
+    fixture.write_bytes((ROOT / name).read_bytes())
+    config = repo / "pyproject.toml"
+    table = f'[tool.ruff.lint.per-file-ignores]\n"{name}" = ["SIM105"]\n'
+    config.write_text(table, encoding="utf-8")
+    pinned = _commit_all(repo, "reviewed fixture")
+    assert verify_hygiene.verify_ruff_config(repo, pinned) == []
+
+    for change in (
+        table.replace("SIM105", "SIM"),
+        table.replace("SIM105", "F401"),
+        table.replace(name, "tests/*.py"),
+        table + '"src/*.py" = ["SIM105"]\n',
+    ):
+        config.write_text(change, encoding="utf-8")
+        assert verify_hygiene.verify_ruff_config(repo, _commit_all(repo, "expanded exception"))
+    config.write_text(table, encoding="utf-8")
+    fixture.write_bytes(fixture.read_bytes() + b"\n")
+    assert verify_hygiene.verify_ruff_config(repo, _commit_all(repo, "changed fixture"))
+    assert verify_hygiene.verify_ruff_config(repo, pinned) == []
+
+
 def test_ruff_configuration_lives_in_one_file(tmp_path: Path) -> None:
     for name in ("ruff.toml", ".ruff.toml", "tools/ruff.toml", "tools/pyproject.toml"):
         repo = _init_repo(tmp_path, "one_" + name.replace("/", "_").replace(".", "_"))

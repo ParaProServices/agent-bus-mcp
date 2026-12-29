@@ -21,7 +21,7 @@ from check_contract import canonical, digest, read, require
 SEATS = ("seat-a", "seat-b")
 PROFILE = ["--profile", "default"]
 FOREIGN = {"command": "unrelated", "args": ["--help"]}
-LEGACY = "mcp admin auth-admin exit-wake poller web".split()
+LEGACY = ["mcp", "admin", "auth-admin", "exit-wake", "poller", "web"]
 
 
 def port():

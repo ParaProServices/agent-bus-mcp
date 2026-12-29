@@ -337,17 +337,19 @@ def test_once_stdout_or_timeout_is_terminal(spec, monkeypatch):
 def test_daemon_graceful_exit_clears_active_lease(spec, monkeypatch):
     from agent_bus_mcp._watch_worker import request_graceful_stop
 
-    with live_bus(spec, monkeypatch):
-        with daemon(spec.root, type("Owner", (), {"pid": os.getpid()})()) as proc:
-            frame = readframe(proc.stdout)
-            assert frame.get("armed"), frame
-            if os.name == "nt":
-                request_graceful_stop(frame["worker_pid"])
-            else:
-                with suppress(ProcessLookupError):
-                    proc.send_signal(signal.SIGTERM)
-            assert proc.wait(4) == 0, proc.communicate()
-            assert json.loads(cli(spec.root, "watch", "--status").stdout)["state"] == "idle"
+    with (
+        live_bus(spec, monkeypatch),
+        daemon(spec.root, type("Owner", (), {"pid": os.getpid()})()) as proc,
+    ):
+        frame = readframe(proc.stdout)
+        assert frame.get("armed"), frame
+        if os.name == "nt":
+            request_graceful_stop(frame["worker_pid"])
+        else:
+            with suppress(ProcessLookupError):
+                proc.send_signal(signal.SIGTERM)
+        assert proc.wait(4) == 0, proc.communicate()
+        assert json.loads(cli(spec.root, "watch", "--status").stdout)["state"] == "idle"
 
 
 def test_once_watchdog_reserves_unwind_and_output(spec, monkeypatch):

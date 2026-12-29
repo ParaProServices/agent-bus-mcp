@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import quality
@@ -96,7 +96,7 @@ def sign(writer, key):
 
 
 def utc():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def select(only):
@@ -163,7 +163,7 @@ def worker(selection):
 
 
 def record(writer, name, state, data, reason=None, times=None):
-    start, end = [datetime.fromtimestamp(t, timezone.utc).isoformat() for t in times] if times else (utc(), utc())
+    start, end = [datetime.fromtimestamp(t, UTC).isoformat() for t in times] if times else (utc(), utc())
     writer.record_case(
         case_id=name,
         os_name=platform.system(),

@@ -249,7 +249,7 @@ def verify_wheel(wheel_path: Path) -> tuple[list[str], dict[str, Any]]:
             return ["wheel:dist_info_structure"], {}
         errors.extend(_check_core_metadata(zf.read(meta_names[0]), "wheel"))
         cfg = configparser.ConfigParser()
-        setattr(cfg, "optionxform", str)
+        cfg.optionxform = str
         cfg.read_string(zf.read(ep_names[0]).decode("utf-8"))
         scripts = dict(cfg.items("console_scripts")) if cfg.has_section("console_scripts") else {}
         if scripts != EXPECTED_SCRIPTS:

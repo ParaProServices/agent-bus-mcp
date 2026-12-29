@@ -14,7 +14,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 VALID_STATES = frozenset({"pass", "fail", "deferred", "skipped", "unknown", "missing"})
@@ -79,9 +79,11 @@ def source_hash(root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], str
 
 def environment_header() -> dict[str, object]:
     """The run.start fields the writer can measure for itself. No host name, user or path."""
-    image = os.environ.get("ImageOS")
+    # GitHub-hosted runner metadata has case-sensitive, mixed-case names on POSIX.
+    image_os, image_version = "ImageOS", "ImageVersion"
+    image = os.environ.get(image_os)
     return {
-        "image": f"{image}/{os.environ.get('ImageVersion', '')}" if image else platform.platform(terse=True),
+        "image": f"{image}/{os.environ.get(image_version, '')}" if image else platform.platform(terse=True),
         "architecture": platform.machine(),
         "python_build": " ".join(
             (platform.python_implementation(), platform.python_version(), platform.python_build()[0])
@@ -219,7 +221,7 @@ def verify_schema_rows(doc: object, expected_sha256: str) -> list[str]:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _canon_line(record: dict[str, object]) -> bytes:
@@ -363,9 +365,11 @@ def _header_errors(name: str, start: dict[str, object], profile: str) -> list[st
     if missing:
         errors.append(f"{name}: run.start missing fields {missing}")
     files = start.get("file_map")
-    if files is not None:
-        if not isinstance(files, dict) or file_map_hash(files) != start.get("code_sha256"):
-            errors.append(f"{name}: file_map does not reproduce code_sha256")
+    if (
+        files is not None
+        and (not isinstance(files, dict) or file_map_hash(files) != start.get("code_sha256"))
+    ):
+        errors.append(f"{name}: file_map does not reproduce code_sha256")
     if profile == "protected":
         unbound = [key for key in PROTECTED_HEADER_KEYS if not start.get(key)]
         if unbound:

@@ -353,7 +353,7 @@ def gate_evidence(folder, source, tree, wheel_sha, recorded):
         for row in (json.loads(line) for line in lines[1:-1])
         if row.get("state") == "pass"
     }
-    require(PROTECTED_CASES == passed, "gate evidence missing protected cases")
+    require(passed == PROTECTED_CASES, "gate evidence missing protected cases")
     require(recorded == digest(path), "ledger names other gate evidence")
 
 
@@ -400,7 +400,7 @@ def sarif_counts(doc):
         require(driver["name"] == "CodeQL" and all(isinstance(group, list) for group in rules)
                 and any(rules), "CodeQL rules missing")
         by_id = [{rule["id"]: rule for rule in group} for group in rules]
-        require(all(len(ids) == len(group) and all(ids) for ids, group in zip(by_id, rules)),
+        require(all(len(ids) == len(group) and all(ids) for ids, group in zip(by_id, rules, strict=True)),
                 "ambiguous CodeQL rule IDs")
         require(isinstance(run["results"], list), "CodeQL results missing")
         for result in run["results"]:

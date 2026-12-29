@@ -63,9 +63,10 @@ def test_latched_matrix(spec):
         assert set(ARGS) == wa.MUTATING_TOOLS
         for name in ARGS:
             assert call(bus, name) == BLOCKED
+        assert before == snapshot(bus)
         for name in READS:
-            before = snapshot(bus)
-        assert call(bus, name).get("ok", True)
+            assert call(bus, name).get("ok", True), name
+            assert before == snapshot(bus), name
         assert call(bus, "tools/list")
         assert before == snapshot(bus)
 
@@ -114,7 +115,7 @@ def test_bootstrap_and_upgrade_first_serve(spec):
 
 def test_reserve_edges(monkeypatch, capsys):
     for free in (0, 2**28 - 1, 2**28, 2**28 + 1, 2**30 - 1, 2**30, 2**30 + 1, None):
-        monkeypatch.setattr(private.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+        monkeypatch.setattr(private.shutil, "disk_usage", lambda _, free=free: SimpleNamespace(free=free))
         if free is None or free <= 2**28:
             with pytest.raises(ValueError):
                 private.reserve(Path.cwd())
@@ -164,7 +165,7 @@ if __name__ == "__main__":
         fault = sys.argv[3]
         if fault == "wrap":
             with live._conn() as anchor:
-                for i in range(4):
+                for _ in range(4):
                     assert call(live, body="x" * 60000)["ok"]
                 assert anchor.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0] == 0
                 assert call(live, "ping")["ok"]

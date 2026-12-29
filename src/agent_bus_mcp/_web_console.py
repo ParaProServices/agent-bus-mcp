@@ -815,7 +815,7 @@ class ConsoleApp:
                         last_ok = now_mono
                         event, data = "snapshot", snap
                     payload = json.dumps(data, separators=(",", ":"))
-                    frame = f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
+                    frame = f"event: {event}\ndata: {payload}\n\n".encode()
                     await send({"type": "http.response.body", "body": frame, "more_body": True})
                     if disconnect.done() or self.state.shutdown_event.is_set():
                         break

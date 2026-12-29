@@ -132,162 +132,160 @@ def test_facade_existence_probes_do_not_advance_messages_sequence(
     )
 
     # Seed an internal private message (foreign to ext-probe).
-    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-        with c:
-            cur = c.execute(
-                "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
-                "VALUES(?,?,?,?,?,?)",
-                (
-                    time.time(),
-                    "seat-other",
-                    "seat-bridge",
-                    "private",
-                    "secret",
-                    "internal",
-                ),
-            )
-            foreign_id = int(cur.lastrowid)
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+        cur = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                time.time(),
+                "seat-other",
+                "seat-bridge",
+                "private",
+                "secret",
+                "internal",
+            ),
+        )
+        foreign_id = int(cur.lastrowid)
 
     async def _run() -> dict[str, int]:
         ids: dict[str, int] = {}
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                # Baseline publish
-                r1 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "m1"},
-                    },
-                    token=tok_ext,
-                    req_id=1,
-                )
-                d1 = _parse_tool_result(r1)
-                assert d1["ok"] is True
-                ids["pub_1"] = int(d1["message_id"])
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # Baseline publish
+            r1 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "m1"},
+                },
+                token=tok_ext,
+                req_id=1,
+            )
+            d1 = _parse_tool_result(r1)
+            assert d1["ok"] is True
+            ids["pub_1"] = int(d1["message_id"])
 
-                # Probe existing foreign ID via get_result (triggers forbidden_task alarm)
-                r_gr_exist = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {"name": "get_result", "arguments": {"task_id": foreign_id}},
-                    token=tok_ext,
-                    req_id=2,
-                )
-                assert _parse_tool_result(r_gr_exist) == {
-                    "ok": False,
-                    "error": "not_found",
-                }
+            # Probe existing foreign ID via get_result (triggers forbidden_task alarm)
+            r_gr_exist = await _rpc_call(
+                client,
+                "tools/call",
+                {"name": "get_result", "arguments": {"task_id": foreign_id}},
+                token=tok_ext,
+                req_id=2,
+            )
+            assert _parse_tool_result(r_gr_exist) == {
+                "ok": False,
+                "error": "not_found",
+            }
 
-                # Next publish must allocate immediately consecutive ID (+1, no gap)
-                r2 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "m2"},
-                    },
-                    token=tok_ext,
-                    req_id=3,
-                )
-                d2 = _parse_tool_result(r2)
-                assert d2["ok"] is True
-                ids["pub_2"] = int(d2["message_id"])
+            # Next publish must allocate immediately consecutive ID (+1, no gap)
+            r2 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "m2"},
+                },
+                token=tok_ext,
+                req_id=3,
+            )
+            d2 = _parse_tool_result(r2)
+            assert d2["ok"] is True
+            ids["pub_2"] = int(d2["message_id"])
 
-                # Control: probe nonexistent ID via get_result
-                r_gr_missing = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {"name": "get_result", "arguments": {"task_id": 999_999}},
-                    token=tok_ext,
-                    req_id=4,
-                )
-                assert _parse_tool_result(r_gr_missing) == {
-                    "ok": False,
-                    "error": "not_found",
-                }
+            # Control: probe nonexistent ID via get_result
+            r_gr_missing = await _rpc_call(
+                client,
+                "tools/call",
+                {"name": "get_result", "arguments": {"task_id": 999_999}},
+                token=tok_ext,
+                req_id=4,
+            )
+            assert _parse_tool_result(r_gr_missing) == {
+                "ok": False,
+                "error": "not_found",
+            }
 
-                # Next send_task must also allocate immediately consecutive ID (+1)
-                r3 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "send_task",
-                        "arguments": {"to_agent": "seat-bridge", "task": "t1"},
-                    },
-                    token=tok_ext,
-                    req_id=5,
-                )
-                d3 = _parse_tool_result(r3)
-                assert d3["ok"] is True
-                ids["task_1"] = int(d3["task_id"])
+            # Next send_task must also allocate immediately consecutive ID (+1)
+            r3 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "send_task",
+                    "arguments": {"to_agent": "seat-bridge", "task": "t1"},
+                },
+                token=tok_ext,
+                req_id=5,
+            )
+            d3 = _parse_tool_result(r3)
+            assert d3["ok"] is True
+            ids["task_1"] = int(d3["task_id"])
 
-                # Probe existing foreign ID via ack_items (triggers forbidden_ack_item alarm)
-                r_ack_exist = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {"name": "ack_items", "arguments": {"message_ids": [foreign_id]}},
-                    token=tok_ext,
-                    req_id=6,
-                )
-                assert _parse_tool_result(r_ack_exist) == {
-                    "ok": True,
-                    "acked_ids": [],
-                    "already_acked_ids": [],
-                    "ignored_ids": [foreign_id],
-                }
+            # Probe existing foreign ID via ack_items (triggers forbidden_ack_item alarm)
+            r_ack_exist = await _rpc_call(
+                client,
+                "tools/call",
+                {"name": "ack_items", "arguments": {"message_ids": [foreign_id]}},
+                token=tok_ext,
+                req_id=6,
+            )
+            assert _parse_tool_result(r_ack_exist) == {
+                "ok": True,
+                "acked_ids": [],
+                "already_acked_ids": [],
+                "ignored_ids": [foreign_id],
+            }
 
-                # Next send_task must allocate immediately consecutive ID (+1, no gap)
-                r4 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "send_task",
-                        "arguments": {"to_agent": "seat-bridge", "task": "t2"},
-                    },
-                    token=tok_ext,
-                    req_id=7,
-                )
-                d4 = _parse_tool_result(r4)
-                assert d4["ok"] is True
-                ids["task_2"] = int(d4["task_id"])
+            # Next send_task must allocate immediately consecutive ID (+1, no gap)
+            r4 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "send_task",
+                    "arguments": {"to_agent": "seat-bridge", "task": "t2"},
+                },
+                token=tok_ext,
+                req_id=7,
+            )
+            d4 = _parse_tool_result(r4)
+            assert d4["ok"] is True
+            ids["task_2"] = int(d4["task_id"])
 
-                # Mixed ack_items (visible + existing foreign) must also not allocate messages IDs
-                r_ack_mixed = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "ack_items",
-                        "arguments": {"message_ids": [ids["pub_1"], foreign_id]},
-                    },
-                    token=tok_ext,
-                    req_id=8,
-                )
-                assert _parse_tool_result(r_ack_mixed) == {
-                    "ok": True,
-                    "acked_ids": [ids["pub_1"]],
-                    "already_acked_ids": [],
-                    "ignored_ids": [foreign_id],
-                }
+            # Mixed ack_items (visible + existing foreign) must also not allocate messages IDs
+            r_ack_mixed = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "ack_items",
+                    "arguments": {"message_ids": [ids["pub_1"], foreign_id]},
+                },
+                token=tok_ext,
+                req_id=8,
+            )
+            assert _parse_tool_result(r_ack_mixed) == {
+                "ok": True,
+                "acked_ids": [ids["pub_1"]],
+                "already_acked_ids": [],
+                "ignored_ids": [foreign_id],
+            }
 
-                # Final publish must allocate immediately consecutive ID (+1)
-                r5 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "m3"},
-                    },
-                    token=tok_ext,
-                    req_id=9,
-                )
-                d5 = _parse_tool_result(r5)
-                assert d5["ok"] is True
-                ids["pub_3"] = int(d5["message_id"])
+            # Final publish must allocate immediately consecutive ID (+1)
+            r5 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "m3"},
+                },
+                token=tok_ext,
+                req_id=9,
+            )
+            d5 = _parse_tool_result(r5)
+            assert d5["ok"] is True
+            ids["pub_3"] = int(d5["message_id"])
         return ids
 
     try:
@@ -384,15 +382,14 @@ def test_auth_alerts_rate_limiting_and_legacy_db_upgrade(
         broadcast_inboxes=["fleet-primary"],
     )
     inst0.close()
-    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-        with c:
-            c.execute("DROP TABLE IF EXISTS auth_alerts")
-            cur = c.execute(
-                "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
-                "VALUES(?,?,?,?,?,?)",
-                (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
-            )
-            foreign_id = int(cur.lastrowid)
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+        c.execute("DROP TABLE IF EXISTS auth_alerts")
+        cur = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
+            "VALUES(?,?,?,?,?,?)",
+            (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
+        )
+        foreign_id = int(cur.lastrowid)
 
     inst = auth_server.AuthenticatedBusInstance(
         db_path=db_path,
@@ -404,37 +401,36 @@ def test_auth_alerts_rate_limiting_and_legacy_db_upgrade(
     )
 
     async def _run() -> None:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                # 3 probes within 60s window -> only 1 auth_alerts row emitted.
-                for req_id in (1, 2, 3):
-                    r = await _rpc_call(
-                        client,
-                        "tools/call",
-                        {"name": "get_result", "arguments": {"task_id": foreign_id}},
-                        token=tok_ext,
-                        req_id=req_id,
-                    )
-                    assert _parse_tool_result(r) == {"ok": False, "error": "not_found"}
-
-                # Non-existence alert (forbidden_channel) still notifies orchestrator in messages.
-                r_fc = await _rpc_call(
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # 3 probes within 60s window -> only 1 auth_alerts row emitted.
+            for req_id in (1, 2, 3):
+                r = await _rpc_call(
                     client,
                     "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "not-granted", "body": "hi"},
-                    },
+                    {"name": "get_result", "arguments": {"task_id": foreign_id}},
                     token=tok_ext,
-                    req_id=4,
+                    req_id=req_id,
                 )
-                assert _parse_tool_result(r_fc) == {
-                    "ok": False,
-                    "error": "forbidden_channel",
-                }
+                assert _parse_tool_result(r) == {"ok": False, "error": "not_found"}
+
+            # Non-existence alert (forbidden_channel) still notifies orchestrator in messages.
+            r_fc = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "not-granted", "body": "hi"},
+                },
+                token=tok_ext,
+                req_id=4,
+            )
+            assert _parse_tool_result(r_fc) == {
+                "ok": False,
+                "error": "forbidden_channel",
+            }
 
     try:
         asyncio.run(_run())
@@ -513,69 +509,67 @@ def test_ack_items_survives_auth_alerts_write_failure_without_id_leak(
         alarm_window_seconds=0.0,
     )
 
-    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-        with c:
-            cur = c.execute(
-                "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
-                "VALUES(?,?,?,?,?,?)",
-                (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
-            )
-            foreign_id = int(cur.lastrowid)
-            # Fail on the second recipient to verify atomic rollback across recipients.
-            c.execute(
-                "CREATE TRIGGER fail_auth_alerts "
-                "BEFORE INSERT ON auth_alerts "
-                "WHEN NEW.recipient = 'sec-ops' "
-                "BEGIN SELECT RAISE(ABORT, 'simulated auth_alerts failure'); END"
-            )
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+        cur = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
+            "VALUES(?,?,?,?,?,?)",
+            (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
+        )
+        foreign_id = int(cur.lastrowid)
+        # Fail on the second recipient to verify atomic rollback across recipients.
+        c.execute(
+            "CREATE TRIGGER fail_auth_alerts "
+            "BEFORE INSERT ON auth_alerts "
+            "WHEN NEW.recipient = 'sec-ops' "
+            "BEGIN SELECT RAISE(ABORT, 'simulated auth_alerts failure'); END"
+        )
 
     async def _run() -> tuple[int, int]:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                r1 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "m1"},
-                    },
-                    token=tok_ext,
-                    req_id=1,
-                )
-                id1 = int(_parse_tool_result(r1)["message_id"])
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            r1 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "m1"},
+                },
+                token=tok_ext,
+                req_id=1,
+            )
+            id1 = int(_parse_tool_result(r1)["message_id"])
 
-                r_ack = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "ack_items",
-                        "arguments": {"message_ids": [id1, foreign_id]},
-                    },
-                    token=tok_ext,
-                    req_id=2,
-                )
-                assert _parse_tool_result(r_ack) == {
-                    "ok": True,
-                    "acked_ids": [id1],
-                    "already_acked_ids": [],
-                    "ignored_ids": [foreign_id],
-                }
+            r_ack = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "ack_items",
+                    "arguments": {"message_ids": [id1, foreign_id]},
+                },
+                token=tok_ext,
+                req_id=2,
+            )
+            assert _parse_tool_result(r_ack) == {
+                "ok": True,
+                "acked_ids": [id1],
+                "already_acked_ids": [],
+                "ignored_ids": [foreign_id],
+            }
 
-                r2 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "m2"},
-                    },
-                    token=tok_ext,
-                    req_id=3,
-                )
-                id2 = int(_parse_tool_result(r2)["message_id"])
-                return id1, id2
+            r2 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "m2"},
+                },
+                token=tok_ext,
+                req_id=3,
+            )
+            id2 = int(_parse_tool_result(r2)["message_id"])
+            return id1, id2
 
     try:
         id1, id2 = asyncio.run(_run())
@@ -635,14 +629,13 @@ def test_failed_alert_delivery_and_empty_recipients_do_not_consume_rate_limit(
         alarm_window_seconds=60.0,
     )
 
-    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-        with c:
-            cur = c.execute(
-                "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
-                "VALUES(?,?,?,?,?,?)",
-                (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
-            )
-            foreign_id = int(cur.lastrowid)
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+        cur = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
+            "VALUES(?,?,?,?,?,?)",
+            (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
+        )
+        foreign_id = int(cur.lastrowid)
 
     ctx = auth_server.AuthContext(
         correlation_id="corr-retry",
@@ -676,22 +669,20 @@ def test_failed_alert_delivery_and_empty_recipients_do_not_consume_rate_limit(
         # 2. Configure two recipients and fail the second insert at t=101 -> rolls back
         # and releases reservation with count=1 restored.
         monkeypatch.setenv("AGENT_BUS_SECURITY_ALERT_RECIPIENTS", "orchestrator,sec-ops")
-        with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-            with c:
-                c.execute(
-                    "CREATE TRIGGER fail_second_recip "
-                    "BEFORE INSERT ON auth_alerts "
-                    "WHEN NEW.recipient = 'sec-ops' "
-                    "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
-                )
+        with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+            c.execute(
+                "CREATE TRIGGER fail_second_recip "
+                "BEFORE INSERT ON auth_alerts "
+                "WHEN NEW.recipient = 'sec-ops' "
+                "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
         with pytest.raises(sqlite3.IntegrityError):
             inst.emit_audit_log(_log_row(101.0), ctx=ctx, alarm=True)
 
         # 3. Recover DB and retry at t=102 (still inside the 60s window!) -> MUST emit
         # for both recipients with repeat_count == 2 (failed attempt + retry).
-        with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-            with c:
-                c.execute("DROP TRIGGER fail_second_recip")
+        with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+            c.execute("DROP TRIGGER fail_second_recip")
         inst.emit_audit_log(_log_row(102.0), ctx=ctx, alarm=True)
 
         # 4. Subsequent call at t=103 inside the now-committed window IS suppressed.
@@ -790,82 +781,80 @@ def test_get_result_foreign_and_missing_id_replies_identical_when_auth_alerts_fa
         broadcast_inboxes=["fleet-primary"],
     )
 
-    with contextlib.closing(sqlite3.connect(str(db_path))) as c:
-        with c:
-            cur = c.execute(
-                "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
-                "VALUES(?,?,?,?,?,?)",
-                (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
-            )
-            foreign_id = int(cur.lastrowid)
-            c.execute(
-                "CREATE TRIGGER fail_auth_alerts_get_result "
-                "BEFORE INSERT ON auth_alerts "
-                "BEGIN SELECT RAISE(ABORT, 'auth_alerts fault'); END"
-            )
+    with contextlib.closing(sqlite3.connect(str(db_path))) as c, c:
+        cur = c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body,thread) "
+            "VALUES(?,?,?,?,?,?)",
+            (time.time(), "seat-a", "seat-b", "priv", "secret", "internal"),
+        )
+        foreign_id = int(cur.lastrowid)
+        c.execute(
+            "CREATE TRIGGER fail_auth_alerts_get_result "
+            "BEFORE INSERT ON auth_alerts "
+            "BEGIN SELECT RAISE(ABORT, 'auth_alerts fault'); END"
+        )
 
     missing_id = foreign_id + 9999
 
     async def _run() -> tuple[list[tuple[int, bool, str]], int, int]:
-        async with inst.mcp.session_manager.run():
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=inst.asgi_app),
-                base_url="http://127.0.0.1:8765",
-            ) as client:
-                r1 = await _rpc_call(
+        async with inst.mcp.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=inst.asgi_app),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            r1 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "before"},
+                },
+                token=tok_ext,
+                req_id=1,
+            )
+            id1 = int(_parse_tool_result(r1)["message_id"])
+
+            # Probe existing foreign ID and missing ID twice each while auth_alerts fails.
+            raw_replies: list[tuple[int, bool, str]] = []
+            req_id = 2
+            for probe_id in (foreign_id, missing_id, foreign_id, missing_id):
+                resp = await _rpc_call(
                     client,
                     "tools/call",
                     {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "before"},
-                    },
-                    token=tok_ext,
-                    req_id=1,
-                )
-                id1 = int(_parse_tool_result(r1)["message_id"])
-
-                # Probe existing foreign ID and missing ID twice each while auth_alerts fails.
-                raw_replies: list[tuple[int, bool, str]] = []
-                req_id = 2
-                for probe_id in (foreign_id, missing_id, foreign_id, missing_id):
-                    resp = await _rpc_call(
-                        client,
-                        "tools/call",
-                        {
-                            "name": "get_result",
-                            "arguments": {"task_id": probe_id},
-                        },
-                        token=tok_ext,
-                        req_id=req_id,
-                    )
-                    req_id += 1
-                    ctype = resp.headers.get("content-type", "")
-                    if "text/event-stream" in ctype:
-                        payload = None
-                        for line in resp.text.splitlines():
-                            if line.startswith("data: "):
-                                payload = json.loads(line[len("data: ") :])
-                        assert payload is not None, resp.text
-                    else:
-                        payload = resp.json()
-                    assert "error" not in payload, payload
-                    result = payload["result"]
-                    is_error = bool(result.get("isError", False))
-                    text = result["content"][0]["text"]
-                    raw_replies.append((resp.status_code, is_error, text))
-
-                r2 = await _rpc_call(
-                    client,
-                    "tools/call",
-                    {
-                        "name": "publish",
-                        "arguments": {"channel": "partner-updates", "body": "after"},
+                        "name": "get_result",
+                        "arguments": {"task_id": probe_id},
                     },
                     token=tok_ext,
                     req_id=req_id,
                 )
-                id2 = int(_parse_tool_result(r2)["message_id"])
-                return raw_replies, id1, id2
+                req_id += 1
+                ctype = resp.headers.get("content-type", "")
+                if "text/event-stream" in ctype:
+                    payload = None
+                    for line in resp.text.splitlines():
+                        if line.startswith("data: "):
+                            payload = json.loads(line[len("data: ") :])
+                    assert payload is not None, resp.text
+                else:
+                    payload = resp.json()
+                assert "error" not in payload, payload
+                result = payload["result"]
+                is_error = bool(result.get("isError", False))
+                text = result["content"][0]["text"]
+                raw_replies.append((resp.status_code, is_error, text))
+
+            r2 = await _rpc_call(
+                client,
+                "tools/call",
+                {
+                    "name": "publish",
+                    "arguments": {"channel": "partner-updates", "body": "after"},
+                },
+                token=tok_ext,
+                req_id=req_id,
+            )
+            id2 = int(_parse_tool_result(r2)["message_id"])
+            return raw_replies, id1, id2
 
     try:
         raw_replies, id1, id2 = asyncio.run(_run())
