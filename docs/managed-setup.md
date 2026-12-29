@@ -127,21 +127,44 @@ refused with `fts5_unavailable` on a Python whose SQLite has no FTS5: use a Pyth
 
 ## Going back to 1.0.0
 
-The version after 1.0.0 adds the tools `claim_message`, `renew_claim` and `release_claim`. The store stays the same,
-but 1.0.0 refuses the whole key file (`tools outside bus scope`) if any key lists one of these names. Removing the
-seats is not enough, because a revoked key stays in the file. To go back:
+This works only for a store that 1.0.0 made or upgraded. A store keeps the version that made, upgraded or restored
+it last, and 1.0.0 refuses one from a later version (`metadata`).
+
+The version after 1.0.0 adds the tools `claim_message`, `renew_claim` and `release_claim`. The format of the store
+stays the same, but 1.0.0 refuses the whole key file (`tools outside bus scope`) if any key lists one of these names.
+Removing the seats is not enough, because a revoked key stays in the file. To go back:
 
 1. Stop the server and every `watch` process of the profile.
-2. Make a copy of `auth/auth_keys.json` in the profile folder. Keep it in that folder, so that it stays private.
-3. In `auth/auth_keys.json`, delete the three names from every `allowed_tools` list, also from revoked keys. Change
-   nothing else, and mind the commas. The tokens stay valid.
-4. Install 1.0.0 and start the server.
-5. Make two new backups. Version 1.0.0 cannot restore a backup from before this change, because it contains the old
-   key file.
+2. Copy `auth/auth_keys.json` to the profile folder itself, for example as `auth_keys.before.json`. Do not put the
+   copy into `auth/`, because every backup contains that folder.
+3. Remove the three names from every key. Save this as `remove_claim_tools.py` and run it with the path of
+   `auth/auth_keys.json`:
+
+   ```python
+   import json
+   import sys
+
+   names = {"claim_message", "renew_claim", "release_claim"}
+   with open(sys.argv[1], "r+", encoding="utf-8") as file:
+       data = json.load(file)
+       for key in data["keys"]:
+           key["allowed_tools"] = [name for name in key["allowed_tools"] if name not in names]
+       file.seek(0)
+       json.dump(data, file, indent=2)
+       file.truncate()
+   ```
+
+   The script changes the file in place, so its permissions stay as they are. An editor may replace the file, and
+   the server refuses a key file that other users can read or that inherits its permissions. The tokens stay valid.
+4. Install 1.0.0. Before you start the server, make two new backups with
+   `agent-bus-server admin backup --out <NEW_FOLDER> --apply`, each in its own new folder in `backups/exports/` of the
+   profile folder. Version 1.0.0 cannot restore a backup from before this change, because it contains the old key file.
+5. Start the server. When the seats can sign in, delete the copy from step 2.
 
 Version 1.0.0 does not enforce claims. `list_leases` shows them there as reservations in the workspace
 `:task-claims`, with the message number, the holder and the reason, to every `bus` key. They end by themselves,
-after at most four hours unless the holder renews them there. Seats have to be removed and enrolled again to use claims after a new upgrade.
+after at most four hours unless the holder renews them there. After a new upgrade, remove the seats and enroll them
+again to use claims.
 
 ## Host JSON files, and removing a seat
 
