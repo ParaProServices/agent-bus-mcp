@@ -245,7 +245,10 @@ def _once(root, opts, meta, launch, wd):
     )
     if not written.ok:
         _raw(
-            "stderr", _diagnostic("stdout_write_failed", opts["seat"], opts.get("json")), effective
+            "stderr",
+            _diagnostic("stdout_write_failed", opts["seat"], opts.get("json")),
+            effective,
+            cap=0.5,  # macOS can end each wait some 0.07 seconds late.
         )
         _result(wd.disarm(gen))
         os._exit(1)

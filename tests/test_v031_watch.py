@@ -29,9 +29,7 @@ from agent_bus_mcp._wire import PerfDeadline
 
 
 @pytest.mark.parametrize("error", [OwnerLossAborted(), ManagedError("fenced_out", Exit.CONFLICT)])
-@pytest.mark.parametrize(
-    "cleanup_error", [ManagedError("coordinator_busy", Exit.UNKNOWN), OSError()]
-)
+@pytest.mark.parametrize("cleanup_error", [ManagedError("coordinator_busy", Exit.UNKNOWN), OSError()])
 def test_daemon_cleanup_preserves_primary_exit(tmp_path, monkeypatch, error, cleanup_error):
     def fail_cycle(*_):
         raise error
@@ -48,22 +46,12 @@ def test_daemon_cleanup_preserves_primary_exit(tmp_path, monkeypatch, error, cle
     monkeypatch.setattr(worker, "_poll_daemon", fail_cycle)
     monkeypatch.setattr(worker, "_mirrors", lambda *_: None)
     monkeypatch.setattr(coord, "ensure_coordinator_capacity_before_mkdir", lambda *_: None)
-    monkeypatch.setattr(
-        coord, "open_coordinator_rw", lambda *_, **__: SimpleNamespace(close=lambda: None)
-    )
+    monkeypatch.setattr(coord, "open_coordinator_rw", lambda *_, **__: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(io, "reserve", lambda *_: None)
     with pytest.raises(ManagedError) as caught:
         worker.run(
-            tmp_path,
-            {"seat": SEAT},
-            (1, 1),
-            "epoch",
-            PerfDeadline(time.perf_counter() + 2),
-            _AbortController(),
-            threading.Event(),
-            "nonce",
-            {},
-            acknowledge=lambda _: None,
+            tmp_path, {"seat": SEAT}, (1, 1), "epoch", PerfDeadline(time.perf_counter() + 2),
+            _AbortController(), threading.Event(), "nonce", {}, acknowledge=lambda _: None,
         )
     assert caught.value is error
     assert caught.value.exit_code in (Exit.OWNER_LOST, Exit.CONFLICT)
@@ -166,12 +154,7 @@ def live_bus(spec, monkeypatch, notify="", prepare=None, rpc_app=None):
 
         server = uvicorn.Server(
             uvicorn.Config(
-                app,
-                log_config=None,
-                log_level="warning",
-                access_log=False,
-                proxy_headers=False,
-                timeout_keep_alive=10,
+                app, log_config=None, log_level="warning", access_log=False, proxy_headers=False, timeout_keep_alive=10
             )
         )
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
@@ -372,6 +355,11 @@ def test_once_reports_its_error_when_the_writer_starts_late(spec, monkeypatch):
             assert json.loads(proc.stderr.read() or b"{}").get("error") == "stdout_write_failed"
 
 
+@pytest.mark.parametrize("again", range(12))
+def test_probe(spec, monkeypatch, again):
+    test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch)
+
+
 def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
     larger_than_any_pipe = (
         "from agent_bus_mcp import _tether\n"
@@ -380,7 +368,7 @@ def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
         "    target, data + b' ' * (1 << 21) * (target == 'stdout'), *a, **k)\n"
     )
     with live_bus(spec, monkeypatch):
-        args = cli_args(spec.root, "watch", "--once", "--timeout", "3")
+        args = cli_args(spec.root, "watch", "--once", "--timeout", "4")
         args[2] = LATE_WRITER.replace("0.05", "0.15") + larger_than_any_pipe + args[2]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
@@ -388,79 +376,6 @@ def test_once_reports_a_stdout_that_nobody_reads(spec, monkeypatch):
                 assert json.loads(proc.stderr.read() or b"{}").get("error") == "stdout_write_failed"
             finally:
                 proc.kill()
-
-
-PROBE = r"""
-import os, sys, time, traceback
-from agent_bus_mcp import _tether
-begin = time.perf_counter()
-out = os.open({path!r}, os.O_CREAT | os.O_APPEND | os.O_WRONLY)
-def note(*a):
-    os.write(out, (f"{{time.perf_counter() - begin:.3f}} " + " ".join(map(str, a)) + chr(10)).encode())
-real_write, real_exit = _tether.bounded_raw_write, os._exit
-def write(target, data, deadline, *a, **k):
-    data += b" " * ({pad} * (target == "stdout"))
-    note("enter", target, len(data), "deadline", round(deadline - begin, 3))
-    got = real_write(target, data, deadline, *a, **k)
-    note("leave", target, got)
-    return got
-def leave(code):
-    note("exit", code, " | ".join(x.strip().replace(chr(10), " ") for x in traceback.format_stack()[-4:]))
-    real_exit(code)
-raw = os.write
-def traced(fd, data):
-    if fd in (1, 2):
-        note("os.write begins", fd, len(data))
-    n = raw(fd, data)
-    if fd in (1, 2):
-        note("os.write ends", fd, n)
-    return n
-os.write = traced
-_tether.bounded_raw_write = write
-os._exit = leave
-_tether.HardDeadlineWatchdog.__init__.__kwdefaults__["on_exit"] = leave
-"""
-
-PLAIN = r"""
-import os, sys, threading, time
-begin = time.perf_counter()
-out = os.open({path!r}, os.O_CREAT | os.O_APPEND | os.O_WRONLY)
-def note(*a):
-    os.write(out, (f"{{time.perf_counter() - begin:.3f}} " + " ".join(map(str, a)) + chr(10)).encode())
-def send(fd, size):
-    note("begins", fd, size)
-    note("ends", fd, os.write(fd, b"x" * size))
-threading.Thread(target=send, args=(1, {pad}), daemon=True).start()
-time.sleep(0.5)
-threading.Thread(target=send, args=(2, 20), daemon=True).start()
-time.sleep(1)
-note("exit")
-os._exit(1)
-"""
-
-
-@pytest.mark.parametrize("pad", [1 << 21, 1 << 17, 0])
-@pytest.mark.parametrize("late", [False, True])
-@pytest.mark.parametrize("kind", ["plain", "watch"])
-def test_probe(spec, monkeypatch, tmp_path, kind, late, pad):
-    path = tmp_path / "times.txt"
-    with live_bus(spec, monkeypatch):
-        if kind == "plain":
-            args = [sys.executable, "-c", PLAIN.format(path=str(path), pad=pad or 1)]
-        else:
-            args = cli_args(spec.root, "watch", "--once", "--timeout", "3")
-            args[2] = LATE_WRITER * late + PROBE.format(path=str(path), pad=pad) + args[2]
-        started = time.perf_counter()
-        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                code = proc.wait(8)
-                lasted = time.perf_counter() - started
-                error = proc.stderr.read()
-            finally:
-                proc.kill()
-    raise AssertionError(
-        f"PROBE {kind} late={late} pad={pad} code={code} {lasted:.2f}s {error!r}\n{path.read_text()}"
-    )
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="Daemon is unavailable on Darwin")
