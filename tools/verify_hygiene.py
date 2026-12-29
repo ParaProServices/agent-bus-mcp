@@ -51,10 +51,6 @@ FROZEN_FIXTURE_STYLES = {
         ["SIM105"],
         "7f8c087207287a9fda98527a49625addf59cfa6d1c6c10e0590de0be7eac69e8",
     ),
-    "tests/test_poller.py": (
-        ["SIM105", "SIM115"],
-        "db2285ec86811ad8b73277863f68d11506e0727d97e39a2e1314a4da9cb8015b",
-    ),
     "tests/test_v02_step1_auth_cli.py": (
         ["UP017"],
         "7209437082832ed3b07323be1af8016eaceee39ef4d6b69a4dd183cae6963afa",

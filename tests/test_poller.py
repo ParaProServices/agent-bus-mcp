@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
@@ -11,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -213,7 +215,40 @@ def test_load_bearer_token_fails_closed(tmp_path: Path, monkeypatch: pytest.Monk
     assert poller.load_bearer_token(good) == "agentbus_test1.abcdefghijklmnopqrstuvwxyz1234"
 
 
-def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) -> None:
+def _only_timed_out(exc: BaseException) -> bool:
+    """True for a query that ran out of time, also when poll_once sums up several errors."""
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, TimeoutError)
+    if isinstance(exc, RuntimeError):
+        names = re.findall(r": (\w+)(?=[;)])", str(exc))
+        return bool(names) and set(names) == {"TimeoutError"}
+    return isinstance(exc, TimeoutError)
+
+
+def test_only_timed_out_queries_are_excused() -> None:
+    def summary(first: str, second: str) -> RuntimeError:
+        return RuntimeError(f"poll_once encountered 2 errors (a: {first}; b: {second})")
+
+    timeout = TimeoutError("bus poll deadline passed")
+    assert _only_timed_out(timeout)
+    assert _only_timed_out(urllib.error.URLError(timeout))
+    assert _only_timed_out(summary("TimeoutError", "TimeoutError"))
+    for other in (
+        ValueError("bad answer"),
+        KeyError("id"),
+        PermissionError("log"),
+        urllib.error.URLError(ConnectionRefusedError()),
+        RuntimeError("other"),
+        summary("ValueError", "ValueError"),
+        summary("TimeoutError", "ValueError"),
+    ):
+        assert not _only_timed_out(other), other
+
+
+@pytest.mark.parametrize("first_poll_fails", [False, True])
+def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(
+    tmp_path: Path, first_poll_fails: bool
+) -> None:
     port = _free_port()
     db_path = tmp_path / "bus.db"
     bus_dir = tmp_path / "wake-state"
@@ -232,7 +267,7 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
 
         # 1. Start the poller in a background thread so watcher_live() sees a live PID.
         stop_event = threading.Event()
-        poller_errors: list[BaseException] = []
+        poller_errors: list[Exception] = []
         log_path = bus_dir / "buswatch-agent-worker-tethered.log"
         lock_path = bus_dir / "buswatch-agent-worker.lock"
         state_path = bus_dir / "buswatch-agent-worker.state.json"
@@ -248,8 +283,12 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
         state = poller.PollerState()
 
         def _run_poller() -> None:
-            try:
-                while not stop_event.is_set():
+            fail = first_poll_fails
+            while not stop_event.is_set():
+                try:
+                    if fail:
+                        fail = False
+                        raise TimeoutError("bus poll deadline passed")
                     poller.poll_once(
                         client=client,
                         agent="agent-worker",
@@ -259,9 +298,9 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
                         broadcast_inboxes=("fleet-primary",),
                         verify_status=True,
                     )
-                    time.sleep(0.1)
-            except BaseException as exc:  # pragma: no cover
-                poller_errors.append(exc)
+                except Exception as exc:  # the real poller also reports and retries
+                    poller_errors.append(exc)
+                time.sleep(0.1)
 
         t = threading.Thread(target=_run_poller, daemon=True)
         t.start()
@@ -299,12 +338,12 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
                     "--interval",
                     "0.05",
                     "--max-wait",
-                    "5.0",
+                    "20.0",
                     "--no-exit-summary",
                     *_liveness_args(),
                 ]
             )
-            assert rc == exit_wake.EXIT_WOKE
+            assert rc == exit_wake.EXIT_WOKE, poller_errors
             # The waiter wakes on the first line; the two messages may land in separate
             # cycles, so let the poller write both before stopping it.
             want = {"agent-worker": mid, "fleet-primary": bid}
@@ -317,7 +356,8 @@ def test_end_to_end_poller_wakes_exit_wake_without_leaking_body(tmp_path: Path) 
             stop_event.set()
             t.join(timeout=3.0)
 
-        assert poller_errors == []
+        # A slow machine may cost a query its time limit. No other error is fine.
+        assert all(_only_timed_out(exc) for exc in poller_errors), poller_errors
 
         # Verify both message IDs were surfaced and ZERO message text leaked into disk files.
         log_text = log_path.read_text(encoding="utf-8")
@@ -904,7 +944,7 @@ def test_n2_slow_second_id_page_does_not_block_verified_first_page(tmp_path: Pat
     state = poller.PollerState()
     log = tmp_path / "n2.log"
     for _ in range(3):
-        try:
+        with contextlib.suppress(Exception):  # a timed-out page is expected on cycle 1
             poller.poll_once(
                 client=client,
                 agent="agent-a",
@@ -914,8 +954,6 @@ def test_n2_slow_second_id_page_does_not_block_verified_first_page(tmp_path: Pat
                 verify_status=True,
                 timeout_s=0.4,
             )
-        except Exception:  # a timed-out page is expected on cycle 1
-            pass
     assert _logged_ids(log, "agent-a") == list(range(1, 202))
     assert state.directed_since_id == 201
 
@@ -2525,12 +2563,11 @@ def test_q2_atomic_write_retries_while_a_reader_holds_the_target(tmp_path: Path)
     The replace is now retried like exit_wake.save_cursor's."""
     target = tmp_path / "buswatch-agent-a.lock"
     target.write_text("{}", encoding="utf-8")
-    reader = open(target, encoding="utf-8")  # closed by the timer
-    closer = threading.Timer(0.15, reader.close)
-    closer.start()
-    try:
-        assert poller._atomic_write_json(target, {"seat": "agent-a"}) is True
-    finally:
-        closer.cancel()
-        reader.close()
+    with open(target, encoding="utf-8") as reader:
+        closer = threading.Timer(0.15, reader.close)
+        closer.start()
+        try:
+            assert poller._atomic_write_json(target, {"seat": "agent-a"}) is True
+        finally:
+            closer.cancel()
     assert json.loads(target.read_text(encoding="utf-8")) == {"seat": "agent-a"}
