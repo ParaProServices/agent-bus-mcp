@@ -67,6 +67,8 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - id: build
         name: Build and verify distribution bundle
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           python -m build --no-isolation --outdir bundle/payload
@@ -76,6 +78,12 @@ jobs:
           python tools/release_verify.py --create --phase prepare --manifest bundle/manifest.json --dir bundle/payload
           python tools/release_verify.py --check-payload --phase prepare --manifest bundle/manifest.json --dir bundle/payload
           python tools/privacy_guard.py payload --manifest bundle/manifest.json --dir bundle/payload
+          # Start the built package before anything is uploaded. Its dependencies are the locked ones.
+          python -m venv --system-site-packages "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install --no-index --no-deps bundle/payload/*.whl
+          test "$("$RUNNER_TEMP/smoke/bin/agent-bus-server" --version)" = "$VERSION"
+          "$RUNNER_TEMP/smoke/bin/agent-bus-server" --help > /dev/null
+          "$RUNNER_TEMP/smoke/bin/agent-bus-mcp" --help > /dev/null
           WHEEL_SHA="$(sha256sum bundle/payload/*.whl | cut -d' ' -f1)"
           echo "wheel_sha256=$WHEEL_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
