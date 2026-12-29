@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.fastmcp import FastMCP
 from pydantic import StrictBool, StrictInt
 
-from agent_bus_mcp import _schema, _write_admission
+from agent_bus_mcp import _schema
 from agent_bus_mcp._bus.identity import CHANNEL_NAME_RE, Principal, _is_valid_utf8_str
 from agent_bus_mcp._bus.tools.inbox import (
     UNTRUSTED_CONTENT_TRUST_LABEL,
@@ -366,12 +366,7 @@ def _execute_search_query(
             ((t,) for t in allowed_threads_filter),
         )
 
-    use_fts = False
-    if _schema.fts5_available():
-        if _schema.has_fts5_schema(c):
-            use_fts = True
-        elif not _write_admission.blocked(inst):
-            use_fts = _schema.ensure_fts5_index(c)
+    use_fts = _schema.fts5_available() and _schema.has_fts5_schema(c)
 
     if use_fts:
         match_expr = _build_fts5_match(terms)
@@ -544,7 +539,8 @@ def register_search_messages(inst: AuthenticatedBusInstance, mcp: FastMCP):
             )
 
         if not terms:
-            backend = "fts5" if _schema.fts5_available() else "like"
+            with inst._conn() as c:
+                backend = "fts5" if (_schema.fts5_available() and _schema.has_fts5_schema(c)) else "like"
             all_msgs: list[dict[str, Any]] = []
         else:
             limit_val = max(1, min(int(limit), 200))

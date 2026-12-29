@@ -42,67 +42,6 @@ _FTS5_TRIGGERS = (
     ),
 )
 _FTS5_REBUILD = "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')"
-# Exact sqlite_schema rows produced by _FTS5_TABLE + _FTS5_TRIGGERS so v2
-# FTS5-backed stores still pass schema validation on SQLite builds without FTS5.
-_FTS5_EXPECTED_OBJECTS = (
-    (
-        "table",
-        "messages_fts",
-        "messages_fts",
-        "CREATE VIRTUAL TABLE messages_fts USING fts5("
-        "subject, body, content='messages', content_rowid='id', tokenize='unicode61')",
-    ),
-    (
-        "table",
-        "messages_fts_config",
-        "messages_fts_config",
-        "CREATE TABLE 'messages_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID",
-    ),
-    (
-        "table",
-        "messages_fts_data",
-        "messages_fts_data",
-        "CREATE TABLE 'messages_fts_data'(id INTEGER PRIMARY KEY, block BLOB)",
-    ),
-    (
-        "table",
-        "messages_fts_docsize",
-        "messages_fts_docsize",
-        "CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
-    ),
-    (
-        "table",
-        "messages_fts_idx",
-        "messages_fts_idx",
-        "CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
-    ),
-    (
-        "trigger",
-        "messages_fts_ad",
-        "messages",
-        "CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN "
-        "INSERT INTO messages_fts(messages_fts, rowid, subject, body) "
-        "VALUES('delete', old.id, old.subject, old.body); END",
-    ),
-    (
-        "trigger",
-        "messages_fts_ai",
-        "messages",
-        "CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN "
-        "INSERT INTO messages_fts(rowid, subject, body) "
-        "VALUES (new.id, new.subject, new.body); END",
-    ),
-    (
-        "trigger",
-        "messages_fts_au",
-        "messages",
-        "CREATE TRIGGER messages_fts_au AFTER UPDATE OF subject, body ON messages BEGIN "
-        "INSERT INTO messages_fts(messages_fts, rowid, subject, body) "
-        "VALUES('delete', old.id, old.subject, old.body); "
-        "INSERT INTO messages_fts(rowid, subject, body) "
-        "VALUES (new.id, new.subject, new.body); END",
-    ),
-)
 
 
 def is_managed_version(version):
@@ -120,9 +59,12 @@ def fts5_available():
 
 
 def has_fts5_schema(conn):
-    """Return True when ``messages_fts`` exists in *conn*."""
+    """Return True when ``messages_fts`` table or sync triggers exist in *conn*."""
     row = conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='messages_fts'"
+        "SELECT 1 FROM sqlite_schema WHERE "
+        "(type='table' AND name='messages_fts') OR "
+        "(type='trigger' AND name IN ('messages_fts_ai', 'messages_fts_ad', 'messages_fts_au')) "
+        "LIMIT 1"
     ).fetchone()
     return row is not None
 
@@ -137,40 +79,6 @@ def apply_fts5_schema(conn, *, rebuild=True):
     if rebuild:
         conn.execute(_FTS5_REBUILD)
     return True
-
-
-def ensure_fts5_index(conn):
-    """Ensure ``messages_fts`` exists on *conn*, upgrading managed v1/v2 stores cleanly.
-
-    Returns True if FTS5 is ready on *conn*, or False if FTS5 is unavailable or
-    *conn* is read-only. Uses a savepoint so failed DDL never poisons an outer
-    transaction.
-    """
-    if has_fts5_schema(conn):
-        return fts5_available()
-    if not fts5_available():
-        return False
-    conn.execute("SAVEPOINT fts5_init")
-    try:
-        if not apply_fts5_schema(conn, rebuild=True):
-            conn.execute("ROLLBACK TO fts5_init")
-            conn.execute("RELEASE fts5_init")
-            return False
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version in (1, 2):
-            conn.execute("UPDATE bus_meta SET value='2' WHERE key='schema_version'")
-            conn.execute("UPDATE bus_meta SET value=? WHERE key='last_migrated_by'", (BUILD,))
-            conn.execute("INSERT OR REPLACE INTO bus_meta VALUES('fts5_enabled','1')")
-            conn.execute("PRAGMA user_version=2")
-        conn.execute("RELEASE fts5_init")
-        return True
-    except sqlite3.OperationalError:
-        try:
-            conn.execute("ROLLBACK TO fts5_init")
-            conn.execute("RELEASE fts5_init")
-        except sqlite3.OperationalError:
-            pass
-        return False
 
 
 def _page(data):
@@ -618,15 +526,13 @@ def validate(conn, managed):
         fts_flag = meta.get("fts5_enabled")
         check(fts_flag in ("0", "1"), "unsupported schema")
         check(fts == (fts_flag == "1"), "unsupported schema")
+    if fts and not fts5_available():
+        raise ManagedError(Evidence.FTS5_UNAVAILABLE)
     with closing(sqlite3.connect(":memory:")) as reference:
         stage_fresh_v0_db_on(reference)
         if managed:
             reference.execute(_META)
-        if fts and fts5_available():
-            check(apply_fts5_schema(reference, rebuild=False), "unsupported schema")
-            expected = objects(reference)
-        elif fts:
-            expected = sorted([*objects(reference), *_FTS5_EXPECTED_OBJECTS])
-        else:
-            expected = objects(reference)
+        if fts:
+            check(apply_fts5_schema(reference, rebuild=False), Evidence.FTS5_UNAVAILABLE)
+        expected = objects(reference)
         check(expected == objects(conn), "unsupported schema")

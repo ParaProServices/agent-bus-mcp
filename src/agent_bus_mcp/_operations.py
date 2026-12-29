@@ -166,6 +166,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         if not _schema.is_managed_version(_schema.preflight(root / "bus.db")):
             raise ManagedError("schema_invalid", 2)
         with _schema.inspect(root / "bus.db") as conn:
+            _schema.validate(conn, True)
             _paths.validate(profile, root, _schema.epoch_of(conn))
         if not profile.get("seats"):
             raise ManagedError("no_live_keys", 2)

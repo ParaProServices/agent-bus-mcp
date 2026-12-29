@@ -196,6 +196,10 @@ def test_search_cross_seat_broadcast_channel_thread_and_facade_isolation(
         principal=dataclasses.replace(orig_svc.principal, allowed_channels=frozenset({"pub"})),
     )
     ids = _seed_isolated_messages(inst)
+    if fts5_enabled:
+        with inst._conn() as c:
+            assert _schema.apply_fts5_schema(c, rebuild=True) is True
+            c.commit()
     expected_backend = "fts5" if fts5_enabled else "like"
 
     async def _run() -> None:
@@ -520,10 +524,13 @@ def test_search_runtime_fts5_operational_error_falls_back_to_like(
     """If FTS5 MATCH raises OperationalError at runtime, search cleanly falls back to LIKE."""
     inst = auth_server.AuthenticatedBusInstance(db_path=tmp_path / "bus.db", mode="off")
     try:
+        with inst._conn() as c:
+            assert _schema.apply_fts5_schema(c, rebuild=True) is True
+            c.commit()
         mid = inst.tools["send_message"](
             "seat-a", "fallback subject", "fallback needle body", from_agent="seat-b"
         )["message_id"]
-        # First call initializes FTS5 normally.
+        # First call uses FTS5 normally.
         first = inst.tools["search_messages"](query="needle", agent="seat-a")
         assert first["ok"] is True and first["search_backend"] == "fts5"
         assert [m["id"] for m in first["messages"]] == [mid]
@@ -671,16 +678,15 @@ def _managed_search(
 
 
 def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> None:
-    """A managed v1 store upgrades cleanly on live search, passes doctor, and survives backup/restore."""
+    """A freshly initialized managed store starts at v2 with FTS5, passes doctor, and survives restore."""
     expected_backend = "fts5" if _HAS_FTS5 else "like"
-    expected_version = 2 if _HAS_FTS5 else 1
     initialized(spec)
+    assert _schema.preflight(spec.root / "bus.db") == 2
     with serve(spec) as bus:
         sent1 = managed_call(
             bus, "send_message", to_agent="seat-a", subject="before search", body="alpha needle one"
         )
         assert sent1["ok"] is True
-        # First search upgrades managed v1 -> v2 (when FTS5 is available) and backfills messages
         found1 = _managed_search(bus, query="needle", agent="seat-a")
         assert found1["ok"] is True and found1["search_backend"] == expected_backend
         assert [m["id"] for m in found1["messages"]] == [sent1["message_id"]]
@@ -694,9 +700,9 @@ def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> N
         assert found2["ok"] is True and found2["search_backend"] == expected_backend
         assert [m["id"] for m in found2["messages"]] == [sent2["message_id"]]
 
-    assert _schema.preflight(spec.root / "bus.db") == expected_version
+    assert _schema.preflight(spec.root / "bus.db") == 2
     first = export(spec, "v2-one")
-    assert _private_io.read(first)["user_version"] == expected_version
+    assert _private_io.read(first)["user_version"] == 2
     with serve(spec) as bus:
         sent3 = managed_call(
             bus, "send_message", to_agent="seat-a", subject="third", body="gamma needle three"
@@ -706,7 +712,7 @@ def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> N
     inventory = {p.parent.name: _private_io.digest(p) for p in (first, last)}
     res = _restore.restore(spec.root, first, last, inventory, apply=True)
     assert res["changed"] is True
-    assert _schema.preflight(spec.root / "bus.db") == expected_version
+    assert _schema.preflight(spec.root / "bus.db") == 2
 
     # Restored store retains all 3 messages and search works immediately
     with serve(spec) as bus:
@@ -717,6 +723,109 @@ def test_managed_v1_to_v2_upgrade_live_search_backup_and_restore(spec: Any) -> N
             sent2["message_id"],
             sent3["message_id"],
         }
+
+
+def test_search_is_strictly_read_only_on_store_without_fts5(spec: Any, tmp_path: Path) -> None:
+    """Searching a store without messages_fts uses LIKE and never mutates schema or user_version."""
+    # 1. Standalone v0 store without messages_fts
+    standalone_db = tmp_path / "standalone_v0.db"
+    inst = auth_server.AuthenticatedBusInstance(db_path=standalone_db, mode="off")
+    try:
+        mid = inst.tools["send_message"](
+            "seat-a", "readonly subject", "immutable needle text", from_agent="seat-b"
+        )["message_id"]
+        with inst._conn() as c:
+            before_schema = _schema.objects(c)
+            before_version = c.execute("PRAGMA user_version").fetchone()[0]
+        assert before_version == 0
+        assert not any(row[1] == "messages_fts" for row in before_schema)
+
+        res = inst.tools["search_messages"](query="needle", agent="seat-a")
+        assert res["ok"] is True and res["search_backend"] == "like"
+        assert [m["id"] for m in res["messages"]] == [mid]
+        punct = inst.tools["search_messages"](query="!!!", agent="seat-a")
+        assert punct["ok"] is True and punct["search_backend"] == "like"
+
+        with inst._conn() as c:
+            assert _schema.objects(c) == before_schema
+            assert c.execute("PRAGMA user_version").fetchone()[0] == before_version
+    finally:
+        inst.close()
+
+    # 2. Managed v1 store (adopted from pre-v1 store, no messages_fts)
+    _private_io.private(spec.root)
+    legacy_db = spec.root / "bus.db"
+    _schema.stage_fresh_v0_db(legacy_db)
+    with closing(sqlite3.connect(legacy_db)) as c:
+        c.execute(
+            "INSERT INTO messages(ts,from_agent,to_agent,subject,body) "
+            "VALUES(10.0,'seat-b','seat-a','v1 subject','v1 needle body')"
+        )
+        c.commit()
+    initialized(spec)
+    assert _schema.preflight(legacy_db) == 1
+    with _schema.inspect(legacy_db) as c:
+        v1_schema_before = _schema.objects(c)
+        assert not _schema.has_fts5_schema(c)
+
+    with serve(spec) as bus:
+        found = _managed_search(bus, query="needle", agent="seat-a")
+        assert found["ok"] is True and found["search_backend"] == "like"
+        assert len(found["messages"]) == 1 and found["messages"][0]["subject"] == "v1 subject"
+        punct = _managed_search(bus, query="---", agent="seat-a")
+        assert punct["ok"] is True and punct["search_backend"] == "like"
+
+    assert _schema.preflight(legacy_db) == 1
+    with _schema.inspect(legacy_db) as c:
+        assert _schema.objects(c) == v1_schema_before
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert not _schema.has_fts5_schema(c)
+
+
+@pytest.mark.skipif(not _HAS_FTS5, reason="SQLite build lacks FTS5")
+def test_fts5_indexed_store_refused_when_sqlite_lacks_fts5(
+    spec: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both serve and doctor must refuse an FTS5-indexed store when SQLite lacks FTS5."""
+    from test_v030_generation import SEAT, setup_state
+
+    from agent_bus_mcp import doctor
+
+    setup_state(spec, monkeypatch)
+    assert _schema.preflight(spec.root / "bus.db") == 2
+    with _schema.inspect(spec.root / "bus.db") as conn:
+        assert _schema.has_fts5_schema(conn) is True
+
+    monkeypatch.setattr(_schema, "fts5_available", lambda: False)
+
+    # 1. Direct schema.validate refuses with fts5_unavailable
+    with _schema.inspect(spec.root / "bus.db") as conn:
+        with pytest.raises(ManagedError, match="fts5_unavailable") as exc_info:
+            _schema.validate(conn, True)
+        assert exc_info.value.exit_code == 2
+
+    # 2. Managed serve (store open/validate via write_admission.bind) refuses cleanly
+    with pytest.raises(ManagedError, match="fts5_unavailable") as serve_exc:
+        with serve(spec):
+            pass
+    assert serve_exc.value.exit_code == 2
+
+    # 3. doctor reports unsafe with explicit fts5_unavailable evidence and exit code 2
+    report = doctor.run(
+        spec.root,
+        seat=SEAT,
+        offline=True,
+        identity=lambda: {"distribution": "agent-bus-server", "version": "0.3.1"},
+    )
+    checks = {c["id"]: c for c in report["checks"]}
+    assert report["exit"] == 2
+    assert checks["db"]["status"] == "unsafe"
+    assert checks["db"]["evidence"] == "fts5_unavailable"
+
+    # 4. _operations.run_serve refuses before binding listener socket
+    with pytest.raises(ManagedError, match="fts5_unavailable") as run_exc:
+        _operations.run_serve(spec.root)
+    assert run_exc.value.exit_code == 2
 
 
 class _FakeTTY(stdlib_io.StringIO):
@@ -927,7 +1036,7 @@ def test_cli_search_parser_and_live_managed_end_to_end(
         assert rc in (0, 4) and err == ""
         checks = {c["id"]: c for c in json.loads(out)["checks"]}
         assert checks["schema"]["status"] == "pass"
-        assert checks["schema"]["evidence"] == ("schema_v2" if _HAS_FTS5 else "schema_v1")
+        assert checks["schema"]["evidence"] == "schema_v2"
         assert checks["db"]["status"] == "pass"
     finally:
         if "server" in server_box:
@@ -1102,7 +1211,7 @@ def test_schema_v2_without_fts5_and_restore_version_lineage_guards(
             assert meta["schema_version"] == "2" and meta["fts5_enabled"] == "0"
             assert _schema.has_fts5_schema(conn) is False
 
-    # Existing FTS5-backed v2 DB still validates when opened on an FTS5-less SQLite build
+    # Existing FTS5-backed v2 DB is refused cleanly when opened on an FTS5-less SQLite build
     if _HAS_FTS5:
         db_fts = scratch / "bus_fts.db"
         _schema.stage_fresh_v0_db(db_fts)
@@ -1111,23 +1220,25 @@ def test_schema_v2_without_fts5_and_restore_version_lineage_guards(
             mp.setattr(_schema, "fts5_available", lambda: False)
             with _schema.inspect(db_fts) as conn:
                 assert _schema.epoch_of(conn) == epoch
-                _schema.validate(conn, True)
+                with pytest.raises(ManagedError, match="fts5_unavailable"):
+                    _schema.validate(conn, True)
 
     # Restore _verify rejects manifest user_version mismatch & _lineage rejects v2 -> v1 downgrade
     initialized(spec)
-    first = export(spec, "v1-snap")
-    with serve(spec) as bus:
-        assert managed_call(bus, "send_message", to_agent="seat-a", subject="s", body="needle")["ok"]
-        assert _managed_search(bus, query="needle", agent="seat-a")["ok"]
-    if _HAS_FTS5:
-        second = export(spec, "v2-snap")
-        # v2 -> v1 downgrade in _lineage must fail
-        with pytest.raises(ValueError, match="schema downgrade"):
-            _restore._lineage(second.parent, first.parent)
-        # Manifest claiming user_version=1 for a v2 DB must fail _verify
-        tampered = _private_io.read(second)
-        tampered["user_version"] = 1
-        _private_io.persist(second, tampered)
-        inv = {second.parent.name: _private_io.digest(second)}
-        with pytest.raises(ValueError, match="user_version mismatch"):
-            _restore._verify(spec.root, second, inv)
+    second = export(spec, "v2-snap")
+    assert _private_io.read(second)["user_version"] == 2
+    # Stage a real v1 snapshot sibling with the same epoch to verify _lineage blocks v2 -> v1 downgrade
+    first_dir = _private_io.private(second.parent.parent / "v1-snap")
+    v1_db = first_dir / "bus.db"
+    _schema.stage_fresh_v0_db(v1_db)
+    store_epoch = _private_io.read(spec.root / "profile.json")["bus_epoch"]
+    _schema.migrate(v1_db, store_epoch, enable_fts5=False)
+    with pytest.raises(ValueError, match="schema downgrade"):
+        _restore._lineage(second.parent, first_dir)
+    # Manifest claiming user_version=1 for a v2 DB must fail _verify
+    tampered = _private_io.read(second)
+    tampered["user_version"] = 1
+    _private_io.persist(second, tampered)
+    inv = {second.parent.name: _private_io.digest(second)}
+    with pytest.raises(ValueError, match="user_version mismatch"):
+        _restore._verify(spec.root, second, inv)

@@ -11,6 +11,7 @@ class Evidence(StrEnum):
     LOW_STORAGE = "low_storage"
     AUDIT_CHECKPOINT_FAILED = "audit_checkpoint_failed"
     SCHEMA_TOO_NEW = "schema_too_new"
+    FTS5_UNAVAILABLE = "fts5_unavailable"
     CONFLICT = "managed_conflict"
     INVALID = "invalid_state"
 

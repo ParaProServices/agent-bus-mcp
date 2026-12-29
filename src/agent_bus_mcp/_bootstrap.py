@@ -125,7 +125,7 @@ def _stage(root, ticket, entry):
             io.remove(stage)
         schema.stage_fresh_v0_db(stage)
         io.move(stage, db)
-    schema.migrate(db, entry["profile"]["bus_epoch"])
+    schema.migrate(db, entry["profile"]["bus_epoch"], enable_fts5=entry["kind"] == "bootstrap")
     registry = root / "auth/auth_keys.json"
     if not registry.exists():
         io.replace(registry, (json.dumps({"version": 1, "keys": []}, indent=2) + "\n").encode())

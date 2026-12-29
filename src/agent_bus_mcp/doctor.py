@@ -249,7 +249,7 @@ def run(state_root, seat=None, *, role="seat", offline=False, require_tools=(), 
         if not any(r["status"] == "unsafe" for r in results.values()):
             name = next((n for n in diag.ORDER[:10] if n not in results), "db")
             reason = getattr(exc, "code", None)
-            if reason not in ("schema_too_new", "credential_generation_incoherent"):
+            if reason not in ("schema_too_new", "fts5_unavailable", "credential_generation_incoherent"):
                 reason = "credential_generation_incoherent" if name == "generation" else "invalid_state"
             wal = name in ("schema", "db") and (root / "bus.db-wal").exists()
             if (
