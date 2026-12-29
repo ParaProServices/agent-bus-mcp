@@ -98,8 +98,8 @@ agent-bus-server admin verify-audit --profile default --resume --apply --json
 
 ## Upgrading from 0.3
 
-Version 1.0.0 uses store format 2, which file reservations and message search need. A store from 0.3.0 or 0.3.1
-has format 1, and `serve` refuses it with `schema_invalid` until you upgrade it once:
+Version 1.0.0 uses store format 2, which file reservations and message search need. A store from 0.3.0
+has format 1. `setup` and `serve` answer `schema_invalid` until `init` with `--apply` has upgraded it once:
 
 1. Stop the server and every `watch` process of the profile. After an unclean stop, first run the
    `verify-audit` command [above](#clean-stop-and-recovery); it accepts both formats.

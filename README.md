@@ -68,7 +68,7 @@ result."* Agents that run at the same time need different seats.
   also [a Stop guard and an idle wake](docs/claude-code-plugin.md).
   In Claude Code, install it with `claude plugin marketplace add ParaProServices/agent-bus-mcp`, then
   `claude plugin install agent-bus@agent-bus-mcp`.
-- **Only a shell:** `agents`, `send`, `read`, `ack` and `complete` do the same without MCP, and
+- **Only a shell:** `agents`, `send`, `read`, `search`, `ack` and `complete` do the same without MCP, and
   `exit-wake --timeout 30 --json` waits for new message numbers. For scripts, see the
   [JSON and exit code reference](docs/cli-json.md).
 - **One more agent:** run `quickstart` again with the new name. It keeps what is there.
