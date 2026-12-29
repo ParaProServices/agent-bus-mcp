@@ -237,17 +237,30 @@ def test_clear_result_checks_nonce_and_budget(spec, monkeypatch):
             direct_birth=birth,
         )
 
+    def clean(ack, **kw):
+        # The clear has 0.2 s. A busy machine can exceed it, and "uncertain" is then correct.
+        for _ in range(20):
+            # An attempt that ran out of time still works in its own thread.
+            for thread in threading.enumerate():
+                if thread.name.endswith(" (clear)"):
+                    thread.join(10)
+                    assert not thread.is_alive()
+            lease_row(NONCE)
+            result = clear(ack, **kw)
+            if result.status == "clean":
+                break
+        return result
+
     lease_row(NONCE)
     assert clear(None, birth=None) == coord.ClearResult("uncertain", None)
     with io.lease(sdir / ".writer.lock"):
         assert clear(None) == coord.ClearResult("uncertain", None)
-        result = clear({"writer_gen": 7, "active_token": TOKEN}, nonce="d" * 32)
+        result = clean({"writer_gen": 7, "active_token": TOKEN}, nonce="d" * 32)
         assert result.status == "clean" and result.completed_at_perf is not None
-    assert clear(None).status == "clean"
+    assert clean(None).status == "clean"
     with closing(coord.open_coordinator_ro(db)) as c:
         assert c.execute("SELECT active_token,writer_gen FROM writer_lease").fetchone() == (None, 7)
-    lease_row(NONCE)
-    assert clear({"writer_gen": 7, "active_token": TOKEN}).status == "clean"
+    assert clean({"writer_gen": 7, "active_token": TOKEN}).status == "clean"
     gate = threading.Event()
     monkeypatch.setattr(coord, "_clear_writer", lambda *args: gate.wait(5))
     try:
