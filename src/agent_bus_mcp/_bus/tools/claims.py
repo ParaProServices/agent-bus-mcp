@@ -324,7 +324,12 @@ def _change_held_claim(call: _Call, token: str, epoch: int, lease_seconds: int |
         now = provider.auth_server().time.time()
         row = shown_claim(c, mid, call.seat, token, epoch)
         reply = dict(_NOT_HELD)
-        if is_live(row, now):
+        message = c.execute("SELECT done FROM messages WHERE id=?", (mid,)).fetchone()
+        if is_live(row, now) and lease_seconds is not None and (message is None or message["done"]):
+            # Version 1.0.0 completes a message and leaves its claim open.
+            end_claim(c, epoch, now, "released")
+            reply["error"] = "already_done"
+        elif is_live(row, now):
             reply = {"ok": True, "message_id": mid}
             if lease_seconds is None:
                 end_claim(c, epoch, now, "released")
