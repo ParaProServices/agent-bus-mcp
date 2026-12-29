@@ -156,8 +156,9 @@ Removing the seats is not enough, because a revoked key stays in the file. To go
 
    The script changes the file in place, so its permissions stay as they are. An editor may replace the file, and
    the server refuses a key file that other users can read or that inherits its permissions. The tokens stay valid.
-4. Install 1.0.0. Before you start the server, make two new backups with `agent-bus-server admin backup --apply`.
-   Version 1.0.0 cannot restore a backup from before this change, because it contains the old key file.
+4. Install 1.0.0. Before you start the server, make two new backups with
+   `agent-bus-server admin backup --out <NEW_FOLDER> --apply`, each in its own new folder in `backups/` of the profile
+   folder. Version 1.0.0 cannot restore a backup from before this change, because it contains the old key file.
 5. Start the server. When the seats can sign in, delete the copy from step 2.
 
 Version 1.0.0 does not enforce claims. `list_leases` shows them there as reservations in the workspace
