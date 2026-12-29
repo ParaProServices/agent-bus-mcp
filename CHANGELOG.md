@@ -12,6 +12,8 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
 - Clarified installation with `pip install agent-bus-server` and how to recover from a
   package collision. The legacy direct HTTP command remains available.
 - Added public milestones, starter tasks and contribution templates.
+- Fixed managed startup so it reports an invalid authentication configuration and
+  preserves other startup errors.
 
 ## [0.3.0](https://github.com/ParaProServices/agent-bus-mcp/releases/tag/v0.3.0) — 2026-12-21
 
