@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
@@ -912,7 +913,7 @@ def test_n2_slow_second_id_page_does_not_block_verified_first_page(tmp_path: Pat
     state = poller.PollerState()
     log = tmp_path / "n2.log"
     for _ in range(3):
-        try:
+        with contextlib.suppress(Exception):  # a timed-out page is expected on cycle 1
             poller.poll_once(
                 client=client,
                 agent="agent-a",
@@ -922,8 +923,6 @@ def test_n2_slow_second_id_page_does_not_block_verified_first_page(tmp_path: Pat
                 verify_status=True,
                 timeout_s=0.4,
             )
-        except Exception:  # a timed-out page is expected on cycle 1
-            pass
     assert _logged_ids(log, "agent-a") == list(range(1, 202))
     assert state.directed_since_id == 201
 
@@ -2533,12 +2532,11 @@ def test_q2_atomic_write_retries_while_a_reader_holds_the_target(tmp_path: Path)
     The replace is now retried like exit_wake.save_cursor's."""
     target = tmp_path / "buswatch-agent-a.lock"
     target.write_text("{}", encoding="utf-8")
-    reader = open(target, encoding="utf-8")  # closed by the timer
-    closer = threading.Timer(0.15, reader.close)
-    closer.start()
-    try:
-        assert poller._atomic_write_json(target, {"seat": "agent-a"}) is True
-    finally:
-        closer.cancel()
-        reader.close()
+    with open(target, encoding="utf-8") as reader:
+        closer = threading.Timer(0.15, reader.close)
+        closer.start()
+        try:
+            assert poller._atomic_write_json(target, {"seat": "agent-a"}) is True
+        finally:
+            closer.cancel()
     assert json.loads(target.read_text(encoding="utf-8")) == {"seat": "agent-a"}
