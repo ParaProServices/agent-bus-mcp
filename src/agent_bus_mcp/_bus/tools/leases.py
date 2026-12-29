@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -231,6 +232,28 @@ def _record_and_emit(
     )
 
 
+def _refuse(
+    inst: AuthenticatedBusInstance,
+    ctx: Any,
+    refusal: dict[str, Any],
+    *,
+    tool: str,
+    agent: str,
+    already_audited: bool,
+) -> dict[str, Any]:
+    """Answer an invalid request; a managed write needs an audit row even when it changes nothing."""
+    if ctx.principal is not None and not already_audited:
+        error = refusal["error"]
+        inst.record_audit(
+            ctx=ctx,
+            tool=tool,
+            claimed_agent=agent,
+            target_message_id=None,
+            auth_result=error if error.isidentifier() else "credential_shape",
+        )
+    return refusal
+
+
 def register_acquire_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None:
     @mcp.tool()
     def acquire_lease(
@@ -249,19 +272,22 @@ def register_acquire_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None
         if err is not None:
             return err
         assert eff is not None
+        refuse = partial(
+            _refuse, inst, ctx, tool="acquire_lease", agent=eff, already_audited=already_audited
+        )
 
         try:
             ws = normalize_workspace(workspace)
             canonical, path_fold, eff_prefix = normalize_lease_path(path, is_prefix=bool(is_prefix))
         except ValueError as exc:
-            return {"ok": False, "error": "invalid_path", "detail": str(exc)}
+            return refuse({"ok": False, "error": "invalid_path", "detail": str(exc)})
 
         ttl_val, ttl_err = _validate_ttl(inst, ttl_seconds)
         if ttl_err is not None:
-            return ttl_err
+            return refuse(ttl_err)
         reason_val, reason_err = _validate_reason(reason)
         if reason_err is not None:
-            return reason_err
+            return refuse(reason_err)
 
         p = ctx.principal
         now = provider.auth_server().time.time()
@@ -311,6 +337,11 @@ def register_acquire_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None
                 ).fetchone()[0]
                 if active_count >= LEASE_MAX_ACTIVE_PER_SEAT:
                     quota_exceeded = True
+                    audit_row = _record_and_emit(
+                        inst, ctx, tool="acquire_lease", claimed_agent=eff,
+                        auth_result="lease_quota_exceeded", alarm=False, conn=c,
+                        should_record=(p is not None and not already_audited),
+                    )
                 else:
                     cur = c.execute(
                         "INSERT INTO file_leases "
@@ -368,12 +399,15 @@ def register_renew_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None:
         if err is not None:
             return err
         assert eff is not None
+        refuse = partial(
+            _refuse, inst, ctx, tool="renew_lease", agent=eff, already_audited=already_audited
+        )
 
         if not inst._strict_int(lease_id) or lease_id < 1 or lease_id > _SQLITE_INT_MAX:
-            return {"ok": False, "error": "invalid_lease_id"}
+            return refuse({"ok": False, "error": "invalid_lease_id"})
         ttl_val, ttl_err = _validate_ttl(inst, ttl_seconds)
         if ttl_err is not None:
-            return ttl_err
+            return refuse(ttl_err)
 
         p = ctx.principal
         now = provider.auth_server().time.time()
@@ -390,6 +424,11 @@ def register_renew_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None:
                 (int(lease_id),),
             ).fetchone()
             if row is None:
+                audit_row = _record_and_emit(
+                    inst, ctx, tool="renew_lease", claimed_agent=eff,
+                    auth_result="lease_not_found_or_expired", alarm=False, conn=c,
+                    should_record=(p is not None and not already_audited),
+                )
                 result = {"ok": False, "error": "lease_not_found_or_expired"}
             elif row["holder_seat"] != eff:
                 audit_alarm = True
@@ -472,6 +511,9 @@ def register_release_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None
         if err is not None:
             return err
         assert eff is not None
+        refuse = partial(
+            _refuse, inst, ctx, tool="release_lease", agent=eff, already_audited=already_audited
+        )
 
         lid: int | None = None
         ws = "default"
@@ -479,7 +521,7 @@ def register_release_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None
         eff_prefix: bool | None = None
         if lease_id is not None:
             if not inst._strict_int(lease_id) or lease_id < 1 or lease_id > _SQLITE_INT_MAX:
-                return {"ok": False, "error": "invalid_lease_id"}
+                return refuse({"ok": False, "error": "invalid_lease_id"})
             lid = int(lease_id)
         elif path:
             try:
@@ -487,13 +529,13 @@ def register_release_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None
                 _, path_fold, norm_prefix = normalize_lease_path(path, is_prefix=bool(is_prefix))
                 eff_prefix = norm_prefix if (is_prefix is not None or path.endswith(("/", "\\"))) else None
             except ValueError as exc:
-                return {"ok": False, "error": "invalid_path", "detail": str(exc)}
+                return refuse({"ok": False, "error": "invalid_path", "detail": str(exc)})
         else:
-            return {"ok": False, "error": "lease_id_or_path_required"}
+            return refuse({"ok": False, "error": "lease_id_or_path_required"})
 
         reason_val, reason_err = _validate_reason(reason)
         if reason_err is not None:
-            return reason_err
+            return refuse(reason_err)
 
         p = ctx.principal
         now = provider.auth_server().time.time()
@@ -508,6 +550,11 @@ def register_release_lease(inst: AuthenticatedBusInstance, mcp: FastMCP) -> None
                 c, lease_id=lid, workspace=ws, path_fold=path_fold, is_prefix=eff_prefix
             )
             if row is None:
+                audit_row = _record_and_emit(
+                    inst, ctx, tool="release_lease", claimed_agent=eff,
+                    auth_result="lease_not_found_or_expired", alarm=False, conn=c,
+                    should_record=(p is not None and not already_audited),
+                )
                 result = {"ok": False, "error": "lease_not_found_or_expired"}
             elif row["holder_seat"] == eff or _is_admin_or_operator(p):
                 forced = row["holder_seat"] != eff

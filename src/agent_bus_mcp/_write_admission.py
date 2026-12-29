@@ -29,7 +29,7 @@ MUTATING_TOOLS = frozenset(
     """
     send_message ack_message complete_message ping read_inbox read_inbox_ids
     read_inbox_status read_broadcast_headers read_broadcast_wake_ids get_message
-    publish send_task ack_items
+    publish send_task ack_items acquire_lease renew_lease release_lease
 """.split()
 )
 _CONSTRUCTION = contextvars.ContextVar("managed_construction", default=None)
