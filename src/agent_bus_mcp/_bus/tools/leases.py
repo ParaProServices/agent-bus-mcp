@@ -28,6 +28,11 @@ LEASE_MAX_DEPTH = 64
 LEASE_MAX_REASON_LEN = 256
 LEASE_LIST_MAX_LIMIT = 200
 
+# Task claims (ADR-0004) are rows of the same table in this workspace. normalize_workspace refuses the
+# name, so a lookup by workspace cannot reach them. Every other query here must leave them out.
+CLAIM_WORKSPACE = ":task-claims"
+_NOT_A_CLAIM = f"workspace <> '{CLAIM_WORKSPACE}'"
+
 _WORKSPACE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _GLOB_CHARS = frozenset("*?[]")
@@ -149,7 +154,7 @@ def _row_to_dict(row: Any, now: float) -> dict[str, Any]:
 def _expire_stale_leases(c: Any, now: float) -> None:
     c.execute(
         "UPDATE file_leases SET released_at = expires_at, release_reason = 'expired' "
-        "WHERE released_at IS NULL AND expires_at <= ?",
+        f"WHERE released_at IS NULL AND expires_at <= ? AND {_NOT_A_CLAIM}",
         (now,),
     )
 
@@ -332,7 +337,8 @@ def register_acquire_lease(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 )
             else:
                 active_count = c.execute(
-                    "SELECT COUNT(*) FROM file_leases WHERE holder_seat = ? AND released_at IS NULL",
+                    "SELECT COUNT(*) FROM file_leases WHERE holder_seat = ? AND released_at IS NULL "
+                    f"AND {_NOT_A_CLAIM}",
                     (eff,),
                 ).fetchone()[0]
                 if active_count >= LEASE_MAX_ACTIVE_PER_SEAT:
@@ -420,7 +426,8 @@ def register_renew_lease(inst: AuthenticatedBusInstance, mcp: FastMCP):
             c.execute("BEGIN IMMEDIATE")
             _expire_stale_leases(c, now)
             row = c.execute(
-                f"SELECT {_LEASE_COLS} FROM file_leases WHERE id = ? AND released_at IS NULL",
+                f"SELECT {_LEASE_COLS} FROM file_leases "
+                f"WHERE id = ? AND released_at IS NULL AND {_NOT_A_CLAIM}",
                 (int(lease_id),),
             ).fetchone()
             if row is None:
@@ -475,7 +482,8 @@ def _lookup_release_target(
 ) -> Any:
     if lease_id is not None:
         return c.execute(
-            f"SELECT {_LEASE_COLS} FROM file_leases WHERE id = ? AND released_at IS NULL",
+            f"SELECT {_LEASE_COLS} FROM file_leases "
+            f"WHERE id = ? AND released_at IS NULL AND {_NOT_A_CLAIM}",
             (lease_id,),
         ).fetchone()
     if is_prefix is not None:
@@ -622,7 +630,7 @@ def register_list_leases(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 "detail": f"limit must be between 1 and {LEASE_LIST_MAX_LIMIT}",
             }
 
-        clauses: list[str] = []
+        clauses = [_NOT_A_CLAIM]
         params: list[Any] = []
         now = provider.auth_server().time.time()
 
@@ -649,8 +657,10 @@ def register_list_leases(inst: AuthenticatedBusInstance, mcp: FastMCP):
             clauses.append("(path_fold = ? OR (path_fold >= ? AND path_fold < ?))")
             params.extend([pfold, f"{pfold}/", f"{pfold}0"])
 
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT {_LEASE_COLS} FROM file_leases {where_sql} ORDER BY id ASC LIMIT ?"
+        sql = (
+            f"SELECT {_LEASE_COLS} FROM file_leases WHERE {' AND '.join(clauses)} "
+            "ORDER BY id ASC LIMIT ?"
+        )
         params.append(int(limit) + 1)
 
         with inst._conn() as c:

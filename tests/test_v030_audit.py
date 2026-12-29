@@ -72,7 +72,9 @@ def test_latched_matrix(spec):
         assert before == snapshot(bus)
 
 
-@pytest.mark.parametrize("name", ["acquire_lease", "renew_lease", "release_lease"])
+@pytest.mark.parametrize("name", [
+    "acquire_lease", "renew_lease", "release_lease", "claim_message", "renew_claim", "release_claim",
+])
 def test_blocked_store_refuses_lease_writes(spec, name):
     initialized(spec)
     with serve(spec) as bus:
@@ -122,6 +124,19 @@ def test_mutating_tools_match_observed_writes(spec):
     ("release_lease", dict(lease_id=99), "lease_not_found_or_expired"),
     ("release_lease", dict(reason="ghp_" + "A" * 36), "credential-shaped"),
     ("release_lease", dict(agent="seat-b", caller="seat-b"), "forbidden_lease_release"),
+    ("claim_message", dict(message_id=2**63), "message_id must be"),
+    ("claim_message", dict(lease_seconds=1), "invalid_lease_seconds"),
+    ("claim_message", dict(reason="ghp_" + "A" * 36), "credential-shaped"),
+    ("claim_message", dict(message_id=4), "already_claimed"),
+    ("claim_message", dict(message_id=99), "forbidden_read"),
+    ("claim_message", dict(caller="seat-b"), "not_claimable"),
+    ("renew_claim", dict(lease_seconds=1), "invalid_lease_seconds"),
+    ("renew_claim", dict(claim_epoch=1), "claim_not_held"),
+    ("release_claim", dict(message_id=5), "claim_not_held"),
+    ("complete_message", dict(message_id=4), "claim_required"),
+    ("complete_message", dict(claim_token="x"), "claim_not_held"),
+    ("complete_message", dict(evidence={"X": "y"}), "invalid_evidence"),
+    ("complete_message", dict(result="ghp_" + "A" * 36), "credential-shaped"),
 ])
 def test_managed_lease_refusals_are_answered_and_audited(spec, name, overrides, error):
     initialized(spec)

@@ -42,6 +42,9 @@ REGISTRATION_ORDER = (
     "release_lease",
     "list_leases",
     "search_messages",
+    "claim_message",
+    "renew_claim",
+    "release_claim",
     "publish",
     "poll",
     "read_item_chunk",
@@ -49,7 +52,7 @@ REGISTRATION_ORDER = (
     "get_result",
     "ack_items",
 )
-FACADE_ORDER = ("whoami", "list_agents", *REGISTRATION_ORDER[18:])
+FACADE_ORDER = ("whoami", "list_agents", *REGISTRATION_ORDER[21:])
 POLLER_ORDER = (
     "whoami",
     "read_inbox_ids",
@@ -111,9 +114,9 @@ def test_registration_and_filtered_tool_order(tmp_path):
         ids = status.inputSchema["properties"]["ids"]
         assert ids["default"] == [] and ids["type"] == "array"
         assert ids["items"] == {"type": "integer"}
-        assert tuple(t.name for t in await mcp.list_tools()) == REGISTRATION_ORDER[:18]
+        assert tuple(t.name for t in await mcp.list_tools()) == REGISTRATION_ORDER[:21]
         for scope, tools, expected in (
-            ("bus", auth.ALL_SEAT_TOOLS, REGISTRATION_ORDER[:18]),
+            ("bus", auth.ALL_SEAT_TOOLS, REGISTRATION_ORDER[:21]),
             ("facade", auth.FACADE_SCOPE_TOOLS, FACADE_ORDER),
             ("service", auth.POLLER_ALLOWED_TOOLS, POLLER_ORDER),
         ):
