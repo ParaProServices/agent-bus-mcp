@@ -11,7 +11,7 @@ import shutil
 import stat
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import PureWindowsPath
 
@@ -63,7 +63,7 @@ def relative(root, key):
 
 
 def _check_mode(info, directory):
-    if os.name != "nt":
+    if sys.platform != "win32":
         check(
             info.st_uid == os.geteuid()
             and stat.S_IMODE(info.st_mode) == (0o700 if directory else 0o600),
@@ -95,7 +95,7 @@ def pinned(path, strict=True):
     host = _host.get()
     if host and path == host.parent:
         strict = False
-    if os.name == "nt":
+    if sys.platform == "win32":
         with win.pinned(path, strict) as handle:
             if host and path == host.parent:
                 _trusted_windows(path)
@@ -120,6 +120,8 @@ def pinned(path, strict=True):
 
 
 def _trusted_windows(path):
+    if sys.platform != "win32":
+        raise ManagedError("unsafe_parent")
     try:
         for parent in (*reversed(path.parents), path):
             win.verify_parent(parent)
@@ -133,7 +135,7 @@ def inspect_parent(path):
         check(not path.is_symlink() and path.parent != path)
         path = path.parent
     with pinned(path, False):
-        if os.name == "nt":
+        if sys.platform == "win32":
             _trusted_windows(path)
         return path
 
@@ -145,7 +147,7 @@ def private(path):
             private(path.parent)
         with pinned(path.parent, False) as fd:
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     win.mkdir(path)
                 else:
                     os.mkdir(path.name, 0o700, dir_fd=fd)
@@ -159,7 +161,7 @@ def private(path):
 def identity(path):
     info = path.lstat()
     check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "file type or links")
-    if path == _host.get() and os.name != "nt":
+    if path == _host.get() and sys.platform != "win32":
         check(info.st_uid == os.geteuid() and not info.st_mode & 0o7022, "unsafe_host_config")
     else:
         _check_mode(info, False)
@@ -173,7 +175,7 @@ def stream(path, mode="rb", *, deadline=None):
     with pinned(path.parent) as parent:
         if not create:
             identity(path)
-        if os.name == "nt":
+        if sys.platform == "win32":
             fd = win.descriptor(path, write, create, host=path == _host.get(), deadline=deadline)
         else:
             flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
@@ -218,7 +220,7 @@ def read(path):
 
 
 def sync_directory(path):
-    if os.name != "nt":
+    if sys.platform != "win32":
         with pinned(path) as fd:
             os.fsync(fd)
 
@@ -234,7 +236,7 @@ def create(path, data=b""):
 def remove(path):
     with pinned(path.parent) as fd:
         identity(path)
-        if os.name == "nt":
+        if sys.platform == "win32":
             path.unlink()
         else:
             os.unlink(path.name, dir_fd=fd)
@@ -250,16 +252,16 @@ def move(src, dst, *, overwrite=False):
         if os.path.lexists(dst):
             check(overwrite, "destination exists")
             prior = identity(dst)
-            if host and os.name != "nt":
+            if host and sys.platform != "win32":
                 with stream(src, "r+b") as staged:
                     os.fchown(staged.fileno(), -1, prior.st_gid)
                     os.fchmod(staged.fileno(), stat.S_IMODE(prior.st_mode))
                     os.fsync(staged.fileno())
         else:
             check(not host, "host_plan_drift")
-        if host and os.name == "nt":
+        if host and sys.platform == "win32":
             win.replace_host(src, dst)
-        elif os.name == "nt":
+        elif sys.platform == "win32":
             # Windows readers open handles without FILE_SHARE_DELETE, so os.replace can
             # hit a brief sharing violation (WinError 5/32) during concurrent reads.
             windows_retry(os.replace, src, dst)
@@ -326,20 +328,16 @@ def busy(path):
 
 
 def lease(path):
-    try:
+    with suppress(FileExistsError):
         create(path)
-    except FileExistsError:
-        pass
     return _lock(path)
 
 
 def lease_retry(path, *, deadline, create_file=True, step_min_s=0.005, step_max_s=0.020):
     """Acquire an advisory OS lock with jittered bounded retry up to perf_counter deadline."""
     if create_file and not path.exists():
-        try:
+        with suppress(FileExistsError):
             create(path)
-        except FileExistsError:
-            pass
     while True:
         try:
             return _lock(path, deadline=deadline)
@@ -355,7 +353,7 @@ def lease_retry(path, *, deadline, create_file=True, step_min_s=0.005, step_max_
 def _is_lock_contention(exc):
     if isinstance(exc, BlockingIOError):
         return True
-    if os.name == "nt":
+    if sys.platform == "win32":
         winerr = getattr(exc, "winerror", None)
         return winerr in (32, 33) or winerr is None and exc.errno in (errno.EACCES, errno.EAGAIN)
     return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
@@ -367,11 +365,11 @@ def _lock(path, *, deadline=None):
     except FileNotFoundError:
         raise
     except OSError as exc:
-        if os.name == "nt" and getattr(exc, "winerror", None) in (32, 33):
+        if sys.platform == "win32" and getattr(exc, "winerror", None) in (32, 33):
             raise ManagedError(Evidence.CONFLICT, Exit.CONFLICT) from exc
         raise ManagedError("lock_io_error", Exit.OPERATION) from exc
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             win.lock(f.fileno())
         else:
             import fcntl
@@ -391,7 +389,7 @@ def stream_shared_ro(path, *, sqlite_journal=False):
     check(not sqlite_journal or path.name == "coordinator.sqlite3-journal")
     with pinned(path.parent) as parent:
         identity(path)
-        if os.name == "nt":
+        if sys.platform == "win32":
             fd = win.descriptor_shared_ro(path, sqlite_journal=sqlite_journal)
         else:
             fd = os.open(path.name, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, dir_fd=parent)

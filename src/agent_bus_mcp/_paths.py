@@ -5,6 +5,7 @@ import base64
 import hmac
 import os
 import re
+import sys
 from pathlib import Path
 
 from . import _private_io as io
@@ -24,9 +25,11 @@ DIRECTORIES = (
     "audit",
     "health",
 )
-FIELDS = set(
-    "v bus state_root owner bus_epoch listener seats audit_checkpoint_dir machine broadcast_inboxes security_alert_recipients dark_reader_notify read_byte_budget".split()
-)
+FIELDS = {
+    "v", "bus", "state_root", "owner", "bus_epoch", "listener", "seats",
+    "audit_checkpoint_dir", "machine", "broadcast_inboxes", "security_alert_recipients",
+    "dark_reader_notify", "read_byte_budget",
+}
 ROLES = {
     "seat": "seat",
     "cli": "seat",
@@ -38,7 +41,9 @@ ROLES = {
 
 
 def owner():
-    return auth_client.current_user_sid_string() if os.name == "nt" else os.geteuid()
+    if sys.platform == "win32":
+        return auth_client.current_user_sid_string()
+    return os.geteuid()
 
 
 def resolve_root(profile=None, *, state_root=None):

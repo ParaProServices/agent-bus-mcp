@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     # ctypes reads the Win32 fields through native pointers.
     # The restore callback is exercised by the Wave 1 service handoff test.
     def _native_and_service_references() -> None:
-        (
+        _ = (
             _restore.register_service_handoff_hook,
             _identity.installed_record_witness,
             _tether._PROCESSENTRY32W.dwSize,
@@ -123,7 +123,7 @@ DISPOSITIONS: tuple[dict[str, str | int], ...] = (
         "kind": "attribute",
         "qualname": "_win_create_suspended.cb",
         "confidence": 60,
-        "source_fragment_sha256": "ec2d1c84533f12872b3fdc5f2602630fb449c54880a1773197c8c90b0ac4d3bb",
+        "source_fragment_sha256": "9db3b726510d9fdcbc4249f1766dcb37d7d0a051952c8641b16aa6a850edcec9",
         "owner": "maintainers",
         "reason": "The OS consumes this ctypes structure field through its address.",
         "dynamic_consumer": "Win32 CreateProcessW",
@@ -135,7 +135,7 @@ DISPOSITIONS: tuple[dict[str, str | int], ...] = (
         "kind": "attribute",
         "qualname": "_win_create_suspended.lpAttributeList",
         "confidence": 60,
-        "source_fragment_sha256": "ec2d1c84533f12872b3fdc5f2602630fb449c54880a1773197c8c90b0ac4d3bb",
+        "source_fragment_sha256": "9db3b726510d9fdcbc4249f1766dcb37d7d0a051952c8641b16aa6a850edcec9",
         "owner": "maintainers",
         "reason": "The OS consumes this ctypes structure field through its address.",
         "dynamic_consumer": "Win32 CreateProcessW",
@@ -243,7 +243,7 @@ DISPOSITIONS: tuple[dict[str, str | int], ...] = (
         "kind": "attribute",
         "qualname": "child_stop_monitor.monitor.should_exit",
         "confidence": 60,
-        "source_fragment_sha256": "e96450b28c138b1bf14b0e6336662f5ab5f3bd26d1ba29b5db4ed3df0ab28edc",
+        "source_fragment_sha256": "dc8e595861e3a09b4749b23a25392f8cb42a248b4b672f409e34c4049cda6763",
         "owner": "maintainers",
         "reason": "The server reads this attribute to enter its lifespan shutdown.",
         "dynamic_consumer": "Uvicorn server shutdown loop",
