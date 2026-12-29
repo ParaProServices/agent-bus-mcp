@@ -122,6 +122,11 @@ class AdmissionPolicy:
     linger_s: float = 0.25  # how long a refused socket is drained so the reply is not reset
     max_lingering: int = 32
     max_connections: int = 256  # every accepted socket of every class, idle ones included
+    max_connections_per_key: int = 32  # per authenticated key_id cap within max_connections
+
+    def __post_init__(self) -> None:
+        if self.max_connections_per_key < 1:
+            raise ValueError("max_connections_per_key must be >= 1")
 
 
 class SlotCounter:
@@ -200,6 +205,7 @@ class Admission:
         # connection by its peer address (``scope["client"]``).
         self.unauthenticated: dict[Any, None] = {}
         self.by_peer: dict[tuple[Any, ...], Any] = {}
+        self.by_key: dict[str, dict[Any, None]] = {}
 
     def note_drop(self, label: str, reason: str) -> None:
         """Count one refusal or drop under ``label`` and report its kind to ``drops``."""
@@ -207,16 +213,51 @@ class Admission:
         if self.drops is not None:
             self.drops.record(_DROP_KINDS.get(reason, "malformed"))
 
-    def mark_authenticated(self, client: Any) -> bool:
+    def mark_authenticated(self, client: Any, key_id: str | None = None) -> bool:
         """Exempt the connection whose ``scope["client"]`` is ``client`` from eviction at the
         connection ceiling. The application calls this on the server's event loop, only
-        after it has verified the request's credential."""
+        after it has verified the request's credential. When ``key_id`` is provided,
+        enforces ``policy.max_connections_per_key`` per key."""
         protocol = self._connection_of(client)
-        if protocol is None or protocol not in self.unauthenticated:
+        if protocol is None:
+            return False
+        if key_id is not None:
+            prev_key = getattr(protocol, "_adm_auth_key_id", None)
+            if prev_key == key_id:
+                return False
+            bucket = self.by_key.get(key_id)
+            per_key_cap = min(self.policy.max_connections_per_key, self.policy.max_connections)
+            if bucket is not None and len(bucket) >= per_key_cap:
+                self.counts["per_key_connection_ceiling"] += 1
+                self.note_drop("refused:per_key_connection_ceiling", "connection_ceiling")
+                return False
+            if prev_key is not None:
+                prev_bucket = self.by_key.get(prev_key)
+                if prev_bucket is not None:
+                    prev_bucket.pop(protocol, None)
+                    if not prev_bucket:
+                        del self.by_key[prev_key]
+            self.by_key.setdefault(key_id, {})[protocol] = None
+            protocol._adm_auth_key_id = key_id
+            was_unauth = self.unauthenticated.pop(protocol, ...) is not ...
+            if was_unauth:
+                self.counts["marked_authenticated"] += 1
+                return True
+            return prev_key is not None
+        if protocol not in self.unauthenticated:
             return False
         del self.unauthenticated[protocol]
         self.counts["marked_authenticated"] += 1
         return True
+
+    def admit_authenticated(self, client: Any, key_id: str) -> bool:
+        """Return False iff ``client`` is a tracked live connection exceeding ``key_id``'s cap."""
+        protocol = self._connection_of(client)
+        if protocol is None:
+            return True
+        if getattr(protocol, "_adm_auth_key_id", None) == key_id:
+            return True
+        return self.mark_authenticated(client, key_id=key_id)
 
     def proof_admitted(self, client: Any) -> bool:
         """True only while the connection whose ``scope["client"]`` is ``client`` has an
@@ -386,6 +427,7 @@ class _AdmissionMixin:
         self._adm_slot = False
         self._adm_peer: str | None = None
         self._adm_key: tuple[Any, ...] | None = None
+        self._adm_auth_key_id: str | None = None
         self._adm_aborted = False
         self._adm_tickets: deque[str] = deque()
         self._adm_deadline_handle: asyncio.TimerHandle | None = None
@@ -436,6 +478,13 @@ class _AdmissionMixin:
         del self._adm_buf[:]
         admission = self._admission
         admission.unauthenticated.pop(self, None)
+        if self._adm_auth_key_id is not None:
+            bucket = admission.by_key.get(self._adm_auth_key_id)
+            if bucket is not None:
+                bucket.pop(self, None)
+                if not bucket:
+                    del admission.by_key[self._adm_auth_key_id]
+            self._adm_auth_key_id = None
         if admission.by_peer.get(self._adm_key) is self:
             del admission.by_peer[self._adm_key]
         super().connection_lost(exc)  # type: ignore[misc]
