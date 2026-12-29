@@ -263,7 +263,7 @@ def test_continuity_and_startup_marker(spec):
         conn.execute(f"PRAGMA user_version={schema.SCHEMA_VERSION}")
         conn.execute("CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT)")
         meta = schema.metadata(profile["bus_epoch"])
-        meta["last_migrated_by"] = "agent-bus-server 0.3.1"
+        meta["created_by"] = "agent-bus-server 0.3.0"
         conn.executemany("INSERT INTO bus_meta VALUES(?,?)", meta.items())
         assert schema.epoch_of(conn) == profile["bus_epoch"]
 
