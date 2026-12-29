@@ -67,7 +67,7 @@ def test_cumulative_contract():
     assert len(rows) == len(delta["changes"])
     for row in previous["changes"]:
         assert rows[row["json_pointer"]]["before"] == row["before"]
-    assert rows["/distribution/version"]["after"]["value"] == __version__ == "1.0.0"
+    assert rows["/distribution/version"]["after"]["value"] == __version__ == "1.1.0"
     from agent_bus_mcp import __file__ as package_file
 
     for path in Path(package_file).parent.rglob("*.py"):

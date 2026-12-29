@@ -36,6 +36,12 @@ Exit-to-wake waiter (`agent-bus-exit-wake`):
 | `AGENT_BUS_MACHINE_INBOX` | `fleet-primary` | Broadcast inbox whose worklist lines get the broadcast wake filter |
 | `BUSWATCH_TETHER_BUS_URL` | `http://localhost:8765/mcp` | Default `--bus-url` for the ack and broadcast checks (`--seat` only) |
 
+Commands of `agent-bus-server`:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGENT_BUS_CLAIM_TOKEN` | *(none)* | The `claim_token` from `claim`, for `renew-claim`, `release-claim` and `complete --claim-epoch`. There is no option for it, because other programs can read a command line |
+
 Client library (`auth_client.py`, for Python clients that send a bearer token):
 
 | Variable | Default | Purpose |

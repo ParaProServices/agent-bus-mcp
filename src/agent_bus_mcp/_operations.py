@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -254,6 +255,26 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             bus.close()
 
 
+def _claim_proof(opts: dict[str, Any]) -> dict[str, Any]:
+    """The claim token comes from the environment: other users can read a command line."""
+    if opts.get("claim_epoch") is None:
+        return {}
+    token = os.environ.get("AGENT_BUS_CLAIM_TOKEN")
+    if not token:
+        raise ManagedError("claim_token_missing", 2)
+    return {"claim_token": token, "claim_epoch": opts["claim_epoch"]}
+
+
+def _evidence(raw: str) -> dict[str, str]:
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict) or not all(isinstance(item, str) for item in value.values()):
+        raise ManagedError("invalid_evidence", 2)
+    return value
+
+
 def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[str, str, dict[str, Any]]:
     for val in (
         opts.get("subject"),
@@ -264,6 +285,8 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
         opts.get("to"),
         opts.get("idempotency_key"),
         opts.get("status"),
+        opts.get("reason"),
+        opts.get("evidence"),
     ):
         if isinstance(val, str) and val and _credentials.credential_shape(val):
             raise ManagedError("credential_shape", 2)
@@ -295,7 +318,19 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     if cmd == "ack":
         return "seat", "ack_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "complete":
-        return "seat", "complete_message", {"agent": seat, "message_id": opts["id"], "result": text}
+        args = {"agent": seat, "message_id": opts["id"], "result": text, **_claim_proof(opts)}
+        if opts.get("evidence") is not None:
+            args["evidence"] = _evidence(opts["evidence"])
+        return "seat", "complete_message", args
+    if cmd == "claim":
+        args = {"agent": seat, "message_id": opts["id"]}
+        args.update({k: opts[k] for k in ("lease_seconds", "reason") if opts.get(k) is not None})
+        return "seat", "claim_message", args
+    if cmd in ("renew-claim", "release-claim"):
+        args = {"agent": seat, "message_id": opts["id"], **_claim_proof(opts)}
+        if opts.get("lease_seconds") is not None:
+            args["lease_seconds"] = opts["lease_seconds"]
+        return "seat", cmd.replace("-", "_"), args
     if cmd == "agents":
         return "seat", "list_agents", {}
     if cmd == "ping":

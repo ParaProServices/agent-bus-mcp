@@ -34,6 +34,10 @@ _CREDENTIAL_PATTERNS = (
         AGENTBUS_TOKEN_SHAPE,
     ),
     (
+        "agent_bus_claim_token",
+        re.compile(r"(?<![A-Za-z0-9])abclaim_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
+    ),
+    (
         "anthropic_api_key",
         re.compile(
             r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"

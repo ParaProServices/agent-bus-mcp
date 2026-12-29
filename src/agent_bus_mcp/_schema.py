@@ -18,7 +18,7 @@ LEGACY_MANAGED_VERSION = 1
 MANAGED_VERSIONS = (LEGACY_MANAGED_VERSION, SCHEMA_VERSION)
 _META_KEYS = frozenset({"bus_epoch", "schema_version", "created_by", "last_migrated_by"})
 ALLOWED_BUILDS_RE = re.compile(r"^agent-bus-server (\d+)\.(\d+)\.(\d+)$")
-_ALLOWED_VERSION_TUPLES = frozenset({(0, 3, 0), (0, 3, 1), (0, 4, 0), (1, 0, 0)})
+_ALLOWED_VERSION_TUPLES = frozenset({(0, 3, 0), (0, 3, 1), (0, 4, 0), (1, 0, 0), (1, 1, 0)})
 _META = "CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 _FILE_LEASES_TABLE = """
                 CREATE TABLE IF NOT EXISTS file_leases (

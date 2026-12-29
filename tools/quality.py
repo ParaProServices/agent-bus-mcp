@@ -36,7 +36,6 @@ VULTURE_SCOPES = ("src/", "plugins/")
 BASELINE_C901_CEILINGS: dict[tuple[str, str], int] = {
     ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_send_message"): 32,
     ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_send_message.send_message"): 31,
-    ("src/agent_bus_mcp/_bus/tools/delivery.py", "register_complete_message"): 31,
     ("src/agent_bus_mcp/auth_admin.py", "_validate_and_mint"): 32,
     ("src/agent_bus_mcp/poller.py", "main"): 32,
 }
@@ -409,7 +408,7 @@ def run_quality_gate(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run v1.0.0 Ruff C901 + two-pass Vulture quality gate."
+        description="Run v1.1.0 Ruff C901 + two-pass Vulture quality gate."
     )
     parser.add_argument("--root", default=".", help="Repository root directory.")
     parser.add_argument("--whitelist", default=None, help="Path to vulture_whitelist.py.")

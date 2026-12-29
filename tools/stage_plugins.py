@@ -116,7 +116,7 @@ def validate_grok(root: Path) -> None:
     }:
         raise ValueError("unexpected Grok plugin component")
     if (
-        manifest["name"] != "agent-bus" or manifest["version"] != "1.0.0"
+        manifest["name"] != "agent-bus" or manifest["version"] != "1.1.0"
         or manifest["license"] != "Apache-2.0"
         or not isinstance(manifest["description"], str) or not manifest["description"].strip()
         or manifest["skills"] != "./skills/" or manifest["mcpServers"] != "./.grok-plugin/mcp.json"

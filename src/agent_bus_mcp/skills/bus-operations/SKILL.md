@@ -41,6 +41,12 @@ lease tools (excluded from the restricted `facade` scope and wake pollers):
 Leases expire automatically via server TTL. Only the holder or a `bus`-scoped
 `admin`/`operator` role may release another seat's active lease.
 
+### Task Claims
+
+A reservation is for a path. To give one task to one session, use
+`claim_message`, `renew_claim` and `release_claim`. Nobody can end the claim of
+another session. It ends by itself, after at most four hours without a renewal.
+
 ## Required Refusals & Failure Handling
 
 Never auto-enable admin mode, mint, rotate, or revoke keys, alter grants,

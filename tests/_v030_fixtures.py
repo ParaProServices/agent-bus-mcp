@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import hashlib
 import time
 from contextlib import contextmanager
 
@@ -7,6 +8,8 @@ from agent_bus_mcp import _bootstrap as boot
 from agent_bus_mcp import _write_admission as wa
 from agent_bus_mcp import auth_server as auth
 
+# seed() leaves message 4 claimed with this token.
+CLAIM_TOKEN = "abclaim_" + "t" * 43
 ARGS = {
     "send_message": dict(to_agent="seat-b", subject="test", body="payload"),
     "ack_message": dict(message_id=1, agent="seat-a"),
@@ -24,6 +27,9 @@ ARGS = {
     "acquire_lease": dict(agent="seat-a", path="src/new.py"),
     "renew_lease": dict(agent="seat-a", lease_id=1),
     "release_lease": dict(agent="seat-a", lease_id=1),
+    "claim_message": dict(message_id=5),
+    "renew_claim": dict(message_id=4, claim_token=CLAIM_TOKEN, claim_epoch=2),
+    "release_claim": dict(message_id=4, claim_token=CLAIM_TOKEN, claim_epoch=2),
 }
 READS = {
     "whoami": {},
@@ -75,6 +81,14 @@ def seed(bus):
         )
     call(bus, "send_task")
     call(bus, "acquire_lease", path="src/held.py")
+    for _ in range(2):
+        call(bus, caller="seat-b", to_agent="seat-a")
+    assert call(bus, "claim_message", message_id=4)["claim_epoch"] == 2
+    with bus._conn() as db:
+        db.execute(
+            "UPDATE file_leases SET holder_key_id=? WHERE id=2",
+            (hashlib.sha256(CLAIM_TOKEN.encode()).hexdigest(),),
+        )
 
 
 def call(bus, name="send_message", *, caller="seat-a", **overrides):

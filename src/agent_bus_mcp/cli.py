@@ -70,7 +70,15 @@ _SPECS: dict[str, dict[str, str]] = {
         "--headers-only": "flag", "--limit": "lim",
     },
     "ack": {**_P, **_J, "--seat": "str", "--id": "id"},
-    "complete": {**_P, **_J, "--seat": "str", "--id": "id", "--result-stdin": "flag"},
+    "claim": {**_P, **_J, "--seat": "str", "--id": "id", "--lease-seconds": "claim_seconds", "--reason": "str"},
+    "renew-claim": {
+        **_P, **_J, "--seat": "str", "--id": "id", "--claim-epoch": "id", "--lease-seconds": "claim_seconds",
+    },
+    "release-claim": {**_P, **_J, "--seat": "str", "--id": "id", "--claim-epoch": "id"},
+    "complete": {
+        **_P, **_J, "--seat": "str", "--id": "id", "--result-stdin": "flag", "--claim-epoch": "id",
+        "--evidence": "str",
+    },
     "agents": {**_P, **_J, "--seat": "str"},
     "ping": {**_P, **_J, "--seat": "str", "--status": "str", "--status-seconds": "posday"},
     "poller": {**_P, **_J, "--seat": "str", "--once": "flag", "--limit": "lim", "--since-id": "nonneg64"},
@@ -102,7 +110,7 @@ _SPECS: dict[str, dict[str, str]] = {
 _PROFILE_HELP = "Managed commands use --profile default unless --profile or --state-root is given.\n"
 _HELP = (
     "usage: agent-bus-server [--version] [--help] <command> [options]\n"
-    "commands: quickstart, status, mcp-config, init, setup, serve, proxy, doctor, admin, service, send, read, search, ack, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
+    "commands: quickstart, status, mcp-config, init, setup, serve, proxy, doctor, admin, service, send, read, search, ack, claim, renew-claim, release-claim, complete, agents, ping, poller, watch, exit-wake, hook, spool, web\n"
     "Start a local bus with agent-bus-server quickstart --seats grok,reviewer --apply\n"
     + _PROFILE_HELP
 )
@@ -115,7 +123,7 @@ _BOUNDS = {
     "id": (1, 2**63 - 1), "nonneg64": (0, 2**63 - 1), "lim": (1, 200), "gen": (1, 2**31 - 1),
     "budget": (1000, 2**31 - 1), "obs": (0, 3600), "nonneg": (0, 2**31 - 1), "posday": (1, 86400),
     "watch_seconds": (1, 300), "log_bytes": (4096, 16777216), "poll_ms": (50, 5000),
-    "service_seconds": (1, 120), "port": (1, 65535), "recent": (1, 500),
+    "service_seconds": (1, 120), "claim_seconds": (30, 14400), "port": (1, 65535), "recent": (1, 500),
 }
 _ROLES = frozenset({"seat", "poller", "wake-controller", "service"})
 
@@ -161,6 +169,8 @@ def _command_help(cmd: str, sub: str | None = None) -> str:
             "Use --timeout SECONDS --json with AGENT_BUS_SEAT to wait for unread IDs.\n"
             "Use --managed with --seat for a watcher, or --status --ids with --seat for a status check.\n"
         )
+    elif cmd in ("renew-claim", "release-claim", "complete"):
+        help_text += "Set AGENT_BUS_CLAIM_TOKEN to the claim_token of the claim and pass --claim-epoch.\n"
     return help_text
 
 
@@ -339,7 +349,8 @@ def _validate_cmd(key: str, opts: dict[str, Any]) -> None:
         or (key == "send" and not (opts.get("to") and opts.get("subject") is not None and opts.get("body_stdin")))
         or (key == "read" and ((opts.get("ids_only") and (opts.get("id") is not None or opts.get("peek"))) or (opts.get("id") is not None and any(k in opts for k in ("since_id", "limit", "peek")))))
         or (key == "search" and not (opts.get("query") and opts["query"].strip()))
-        or (key == "ack" and opts.get("id") is None)
+        or (key in ("ack", "claim", "renew-claim", "release-claim") and opts.get("id") is None)
+        or (key in ("renew-claim", "release-claim") and opts.get("claim_epoch") is None)
         or (key == "complete" and (opts.get("id") is None or not opts.get("result_stdin")))
         or (key == "poller" and not (opts.get("seat") and opts.get("once")))
     ):

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from agent_bus_mcp._bus.instance import AuthenticatedBusInstance
@@ -708,6 +708,122 @@ def register_read_broadcast_wake_ids(inst: AuthenticatedBusInstance, mcp: FastMC
     return read_broadcast_wake_ids
 
 
+class MessageAccess(NamedTuple):
+    """Why a caller may read a message."""
+
+    participant: bool = False
+    broadcast: bool = False
+    reviewer: bool = False
+    channel: bool = False
+
+
+def message_access(inst: AuthenticatedBusInstance, p: Any, row: Any) -> MessageAccess:
+    """Return the grounds on which an authenticated caller may read a message row."""
+    if p is None or row is None:
+        return MessageAccess()
+    to_agent = row["to_agent"]
+    if isinstance(to_agent, str) and to_agent.startswith("channel:"):
+        return MessageAccess(
+            channel=p.scope == "bus"
+            and "get_message" in p.allowed_tools
+            and to_agent[len("channel:") :] in p.allowed_channels
+        )
+    return MessageAccess(
+        participant=p.seat in (to_agent, row["from_agent"]),
+        broadcast=to_agent == p.machine and p.machine in inst.broadcast_inboxes,
+        reviewer="reviewer" in p.roles
+        and p.allowed_threads is not None
+        and row["thread"] in p.allowed_threads,
+    )
+
+
+def message_unreadable(ctx: Any, message_id: int, agent: str | None) -> dict[str, Any]:
+    """Answer the same for a missing message and for one the caller may not read (no existence oracle)."""
+    if ctx.principal is not None:
+        return {"ok": False, "error": "forbidden_read"}
+    return {"ok": False, "error": f"message {message_id} not found for {agent}"}
+
+
+def authorize_message_read(
+    inst: AuthenticatedBusInstance,
+    ctx: Any,
+    *,
+    tool: str,
+    agent: str,
+    message_id: int,
+    row: Any,
+) -> tuple[str | None, dict[str, Any] | None, bool, MessageAccess]:
+    """Decide whether the caller may use ``tool`` on a message row that may be missing.
+
+    Returns ``(effective_agent, error_response_or_none, already_audited, access)``. A refusal is audited here.
+    """
+    p = ctx.principal
+    access = message_access(inst, p, row)
+    can_read_row = any(access)
+
+    # For authenticated callers, pass the row's to/from into _authorize_tool_and_seat
+    # so Stage-3 canary enforcement rejects forbidden_tool and seat_mismatch in a single
+    # pass (0 duplicate audit rows). When enforce_seats is active in shadow mode and an
+    # authenticated caller targets a missing or non-readable row, enforce tool/seat
+    # checks identically to a canary row so missing and unauthorized IDs return the same
+    # error shape (no existence oracle). For unauthenticated callers (p is None), omit
+    # row to/from so unmigrated non-canary recipients reading their own canary-sender
+    # messages stay compatible during Stage-3 shadow rollout (claiming a canary seat
+    # still enforces via claimed_agent).
+    target_to = row["to_agent"] if (p is not None and row is not None) else None
+    target_from = row["from_agent"] if (p is not None and row is not None) else None
+    eff, err, already_audited = inst._authorize_tool_and_seat(
+        ctx,
+        tool=tool,
+        claimed_agent=agent,
+        require_non_empty_unauth=True,
+        target_message_id=message_id,
+        target_to_agent=target_to,
+        target_from_agent=target_from,
+        force_enforced=(
+            p is not None
+            and inst.mode == "shadow"
+            and bool(inst.enforce_seats)
+            and not can_read_row
+        ),
+    )
+    if err is not None:
+        return None, err, already_audited, access
+    assert eff is not None
+
+    if p is None:
+        can_read_row = (
+            row is not None
+            and not (isinstance(row["to_agent"], str) and row["to_agent"].startswith("channel:"))
+            and eff in (row["to_agent"], row["from_agent"])
+        )
+    elif not can_read_row and not already_audited:
+        audit_res: str | None = None
+        if row is None:
+            audit_res = "not_found"
+        elif inst._is_enforced(
+            ctx,
+            claimed_agent=agent or None,
+            target_to_agent=target_to,
+            target_from_agent=target_from,
+        ):
+            audit_res = "forbidden_read"
+        elif inst.mode == "shadow":
+            audit_res = "shadow_would_reject:forbidden_read"
+        if audit_res is not None:
+            inst.record_audit(
+                ctx=ctx,
+                tool=tool,
+                claimed_agent=eff,
+                target_message_id=message_id,
+                auth_result=audit_res,
+                alarm=False,
+            )
+    if not can_read_row:
+        return None, message_unreadable(ctx, message_id, eff), already_audited, access
+    return eff, None, already_audited, access
+
+
 def register_get_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
     @mcp.tool()
     def get_message(message_id: int, agent: str = "") -> dict[str, Any]:
@@ -734,130 +850,28 @@ def register_get_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 (mid,),
             ).fetchone()
 
-        p = ctx.principal
-        if p is not None:
-            is_channel_row = (
-                row is not None
-                and isinstance(row["to_agent"], str)
-                and row["to_agent"].startswith("channel:")
-            )
-            is_participant = row is not None and p.seat in (
-                row["to_agent"],
-                row["from_agent"],
-            )
-            is_broadcast = (
-                row is not None
-                and row["to_agent"] == p.machine
-                and p.machine in inst.broadcast_inboxes
-            )
-            is_reviewer = (
-                row is not None
-                and "reviewer" in p.roles
-                and p.allowed_threads is not None
-                and row["thread"] in p.allowed_threads
-            )
-            is_allowed_channel = (
-                is_channel_row
-                and p.scope == "bus"
-                and "get_message" in p.allowed_tools
-                and row["to_agent"][len("channel:") :] in p.allowed_channels
-            )
-            can_read_row = (
-                is_allowed_channel
-                if is_channel_row
-                else (is_participant or is_broadcast or is_reviewer)
-            )
-        else:
-            is_participant = False
-            is_broadcast = False
-            is_reviewer = False
-            can_read_row = False
-
-        # For authenticated callers, pass the row's to/from into _authorize_tool_and_seat
-        # so Stage-3 canary enforcement rejects forbidden_tool and seat_mismatch in a single
-        # pass (0 duplicate audit rows). When enforce_seats is active in shadow mode and an
-        # authenticated caller targets a missing or non-readable row, enforce tool/seat
-        # checks identically to a canary row so missing and unauthorized IDs return the same
-        # error shape (no existence oracle). For unauthenticated callers (p is None), omit
-        # row to/from so unmigrated non-canary recipients reading their own canary-sender
-        # messages stay compatible during Stage-3 shadow rollout (claiming a canary seat
-        # still enforces via claimed_agent).
-        target_to = row["to_agent"] if (p is not None and row is not None) else None
-        target_from = row["from_agent"] if (p is not None and row is not None) else None
-        force_enforce_auth = (
-            p is not None
-            and inst.mode == "shadow"
-            and bool(inst.enforce_seats)
-            and not can_read_row
-        )
-
-        eff, err, already_audited = inst._authorize_tool_and_seat(
-            ctx,
-            tool="get_message",
-            claimed_agent=agent,
-            require_non_empty_unauth=True,
-            target_message_id=mid,
-            target_to_agent=target_to,
-            target_from_agent=target_from,
-            force_enforced=force_enforce_auth,
+        eff, err, already_audited, access = authorize_message_read(
+            inst, ctx, tool="get_message", agent=agent, message_id=mid, row=row
         )
         if err is not None:
             return err
-        assert eff is not None
 
-        enforced = inst._is_enforced(
-            ctx,
-            claimed_agent=agent or None,
-            target_to_agent=target_to,
-            target_from_agent=target_from,
-        )
-
-        if p is not None:
-            if not can_read_row:
-                if not already_audited:
-                    if row is None:
-                        audit_res: str | None = "not_found"
-                    elif enforced:
-                        audit_res = "forbidden_read"
-                    elif inst.mode == "shadow":
-                        audit_res = "shadow_would_reject:forbidden_read"
-                    else:
-                        audit_res = None
-                    if audit_res is not None:
-                        inst.record_audit(
-                            ctx=ctx,
-                            tool="get_message",
-                            claimed_agent=eff,
-                            target_message_id=mid,
-                            auth_result=audit_res,
-                            alarm=False,
-                        )
-                # Uniform error shape across missing and unauthorized IDs (no existence oracle).
-                return {"ok": False, "error": "forbidden_read"}
-
-            if not already_audited:
-                audit_res = (
-                    "ok_reviewer_role"
-                    if (is_reviewer and not is_participant and not is_broadcast)
-                    else "ok"
-                )
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="get_message",
-                    claimed_agent=eff,
-                    target_message_id=mid,
-                    auth_result=audit_res,
-                    alarm=False,
-                )
-            inst._touch(p.seat)
-        else:
-            if (
-                row is None
-                or (isinstance(row["to_agent"], str) and row["to_agent"].startswith("channel:"))
-                or eff not in (row["to_agent"], row["from_agent"])
-            ):
-                return {"ok": False, "error": f"message {mid} not found for {eff}"}
-            inst._touch(eff)
+        p = ctx.principal
+        if p is not None and not already_audited:
+            audit_res = (
+                "ok_reviewer_role"
+                if (access.reviewer and not access.participant and not access.broadcast)
+                else "ok"
+            )
+            inst.record_audit(
+                ctx=ctx,
+                tool="get_message",
+                claimed_agent=eff,
+                target_message_id=mid,
+                auth_result=audit_res,
+                alarm=False,
+            )
+        inst._touch(p.seat if p is not None else eff)
 
         assert row is not None
         d = dict(row)

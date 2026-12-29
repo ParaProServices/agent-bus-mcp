@@ -133,7 +133,7 @@ class Fixture:
         )
         self.env.update(UV_CACHE_DIR=str(base / "cache"), PYTHONUTF8="1", PYTHONNOUSERSITE="1")
         self.uvx = [shutil.which("uvx")] + (
-            ["--from", args.wheel, "agent-bus-server"] if args.wheel else ["agent-bus-server@1.0.0"]
+            ["--from", args.wheel, "agent-bus-server"] if args.wheel else ["agent-bus-server@1.1.0"]
         )
         python = self.exe.with_name("python.exe" if os.name == "nt" else "python")
         self.invoke(
@@ -170,12 +170,12 @@ class Fixture:
                 "-I",
                 "-c",
                 "import importlib.metadata as m,sys,pathlib; d=m.distribution('agent-bus-server');"
-                "sys.exit(0 if d.version=='1.0.0' and pathlib.Path(sys.argv[1]) in "
+                "sys.exit(0 if d.version=='1.1.0' and pathlib.Path(sys.argv[1]) in "
                 "[d.locate_file(f).resolve() for f in d.files] else 1)",
                 exe,
             ]
         )
-        require(self.invoke([exe, "--version"]).replace(b"\r\n", b"\n") == b"1.0.0\n", "version")
+        require(self.invoke([exe, "--version"]).replace(b"\r\n", b"\n") == b"1.1.0\n", "version")
         for script in [exe, *[exe.with_name("agent-bus-" + name + exe.suffix) for name in LEGACY]]:
             require(self.invoke([script, "--help"]), "missing help")
 
@@ -488,7 +488,7 @@ def main():
     origin = parser.add_mutually_exclusive_group(required=True)
     origin.add_argument("--registry", type=Path)
     origin.add_argument("--wheel", type=Path)
-    origin.add_argument("--published", choices=["1.0.0"])
+    origin.add_argument("--published", choices=["1.1.0"])
     parser.add_argument("--executable", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -509,7 +509,7 @@ def main():
     (args.out / "result.json").write_bytes(
         canonical(
             dict(
-                version="1.0.0",
+                version="1.1.0",
                 executable=digest(args.executable),
                 wheel=digest(args.wheel) if args.wheel else None,
                 clean=True,

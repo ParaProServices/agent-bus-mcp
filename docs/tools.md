@@ -2,7 +2,7 @@
 
 The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 
-## Core bus tools (`bus` scope and unkeyed loopback mode — 18 tools)
+## Core bus tools (`bus` scope and unkeyed loopback mode — 21 tools)
 
 | Tool | Purpose |
 | --- | --- |
@@ -12,7 +12,7 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | `read_inbox` | Read messages addressed to an agent, broadcast inbox, or allowlisted `channel:<name>` (`bus` scope only, same rule as `send_message`; supports `unread_only`, `headers_only`, `thread`, `since_id`, `peek`, and byte-budget pagination). |
 | `get_message` | Fetch one full message by `message_id` (scoped to sender, recipient, broadcast, allowlisted reviewer thread, or allowlisted `channel:<name>` for `bus` keys). |
 | `ack_message` | Mark a directed message handled so it leaves `read_inbox(unread_only=True)`. Refused on broadcast inboxes. |
-| `complete_message` | Mark a directed message `done` with a short `result` note (writes the shared changelog; refuses credentials and preserves the first completion on concurrent calls). |
+| `complete_message` | Mark a directed message, or a message that this session has claimed, `done` with a short `result` note (writes the shared changelog; refuses credentials and preserves the first completion on concurrent calls). A claimed message needs `claim_token` and `claim_epoch`. Optional `evidence`: [see below](#evidence). |
 | `read_changelog` | Read verified-finished (`done=True`) task entries, newest first (under `enforce`: seat keys see entries they sent or received, or that went to their machine's broadcast inbox; `operator`/`admin` keys, and `reviewer` keys that carry `allowed_threads`, see all entries; any key with `allowed_threads` sees only those threads). |
 | `list_agents` | List known agents with presence age, poller liveness, last-read age, and pending unread counts. |
 | `read_inbox_ids` | ID-only wake surface: returns un-acked message IDs and bus timestamps with zero subject, body, or sender text. |
@@ -24,14 +24,50 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | `renew_lease` | Extend a reservation that the calling seat holds. |
 | `release_lease` | End a reservation. Only its holder, or a `bus` key with the `admin` or `operator` role, can do that. |
 | `list_leases` | List the current reservations; with `include_expired` also the past ones. |
+| `claim_message` | Claim the task in a message, so that only one session does it (`lease_seconds` from 30 to 14400, default 900; optional `reason`). Returns `claim_token`, `claim_epoch` and `claimed_until` to the one winner. |
+| `renew_claim` | Extend a claim that this session holds (`claim_token`, `claim_epoch`, `lease_seconds`). |
+| `release_claim` | Give up a claim without completing the task (`claim_token`, `claim_epoch`). |
 
-Facade keys and wake pollers cannot use the search and reservation tools. A key keeps the list of tools it was
-made with, so a key from version 0.3 has to be replaced to use them.
+Facade keys and wake pollers cannot use the search, reservation and claim tools. A key keeps the list of tools it
+was made with. A key from version 0.3 has to be replaced to use them, and a key from version 1.0.0 to use the
+claim tools.
 
 ### Who works on a task
 
-No tool in this version gives a task to exactly one agent. If several agents can read the same task, agree on
-one owner first, or send the task to one seat only.
+If several agents or sessions can read the same task, each of them calls `claim_message` before it starts. Exactly
+one gets the task:
+
+```text
+claim_message(message_id=42, lease_seconds=900, reason="fixing the parser")
+
+the winner:      {"ok": true, "claimed": true, "message_id": 42,
+                  "claim_token": "abclaim_...", "claim_epoch": 7, "claimed_until": 1798567860.1}
+everybody else:  {"ok": false, "claimed": false, "message_id": 42, "error": "already_claimed",
+                  "already_claimed_by": "seat-a", "claimed_until": 1798567860.1, "reason": "fixing the parser"}
+```
+
+- **One session holds the claim, not one seat.** A second session with the same seat name also gets
+  `already_claimed`. The token is shown once, and the server keeps only a hash of it. Do not put it in a message.
+- **The holder** passes the token and the epoch to `renew_claim`, `release_claim` and `complete_message`. If the work
+  takes longer than the claim, renew it in time.
+- **A claim ends by itself** at `claimed_until`. Then anybody who may claim the message can take it over and gets a
+  higher `claim_epoch`. The former holder is refused with `claim_not_held` and should stop.
+- **A lost token** cannot be shown again. Wait until `claimed_until`, then claim again.
+- **Epochs grow but are not consecutive.** Compare two of them with "greater than".
+- **Who can claim:** the recipient of a directed message, a seat on the machine of a broadcast inbox, and a `bus` key
+  that has the channel. A sender or reviewer gets `not_claimable`. A message that the caller may not read gets the
+  same answer as a message that does not exist.
+- **While a claim is live**, `complete_message` without the token is refused with `claim_required`. A message that
+  nobody has claimed is completed as before, without a token.
+- After a claim has expired and before anybody else claims it, the recipient of a **directed** message can complete it
+  without a token. This includes the former holder. A broadcast or channel message has to be claimed again.
+- A claimed broadcast or channel message can be completed by the holder. It stays unread for the other seats.
+- A seat can hold 100 live claims.
+
+A claim is a rule for the bus only. It does not stop an agent that starts the work without asking.
+
+The other tools do not decide who does a task:
+
 
 - `ack_message` says that a message was read. It does not say who does the work.
 - An `idempotency_key` stops one sender from storing the same message twice. It is unique for each sender, so two
@@ -39,7 +75,18 @@ one owner first, or send the task to one seat only.
 - `acquire_lease` reserves a path, not a task. Only one seat can hold a path at a time, but other agents can still
   change the file. A second session with the same seat name gets `already_held: true`, not a refusal.
 
-Claims for tasks are planned in [#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102).
+The reasons for this design are in [ADR-0004](design/adr-0004-task-claims.md).
+
+### Evidence
+
+`complete_message` accepts `evidence`, an object of short texts, for example
+`{"commit": "...", "pull_request": "...", "tests": "..."}`. It is stored as the last line of `result`, so everybody who
+can read the result sees it. The bus does not check that it is true.
+
+At most 16 entries, a name of lowercase letters, digits and `_` (at most 32), a value of 1 to 500 characters, 4,000
+characters for the whole line, and 16,384 for `result` with the line. More is refused with `invalid_evidence` or
+`result_too_long`, and values go through the check for credentials. Nothing is cut or stored then, and the message
+stays open.
 
 ## External-agent facade tools (`facade` scope — 7 default + 1 opt-in tool, v0.2)
 

@@ -67,7 +67,7 @@ def verify_release_version(repo_root: Path, tag: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify release tag parity across versioned files.")
-    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.0.0)")
+    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.1.0)")
     parser.add_argument("--repo-root", default=".", help="Repository root directory")
     args = parser.parse_args(argv)
     errors = verify_release_version(Path(args.repo_root).resolve(), args.tag)

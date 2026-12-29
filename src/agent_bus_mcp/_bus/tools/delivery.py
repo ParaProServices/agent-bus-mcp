@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agent_bus_mcp._bus.instance import AuthenticatedBusInstance
+import json
 import re
 import sqlite3
 
@@ -18,6 +19,12 @@ from agent_bus_mcp._bus import provider
 from agent_bus_mcp._bus.identity import CHANNEL_NAME_RE, FACADE_SEAT_RE
 from agent_bus_mcp._bus.presence import DARK_READER_SENDER
 from agent_bus_mcp._bus.storage import _SQLITE_INT_MAX
+from agent_bus_mcp._bus.tools.claims import (
+    complete_shared_message,
+    completion_claim,
+    end_claim,
+    held_by,
+)
 from agent_bus_mcp._bus.tools.inbox import _BROADCAST_REFUSAL_DETAIL
 from agent_bus_mcp._credentials import credential_shape
 
@@ -25,6 +32,58 @@ _IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,128}")
 
 
 _IDEMPOTENCY_KEY_ERROR = "idempotency_key must be 1-128 visible ASCII characters"
+
+
+_EVIDENCE_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+EVIDENCE_MAX_ENTRIES = 16
+EVIDENCE_MAX_VALUE_LEN = 500
+EVIDENCE_MAX_LINE_LEN = 4_000
+EVIDENCE_MAX_RESULT_LEN = 16_384
+
+
+def _evidence_fault(evidence: Any) -> str | None:
+    if not isinstance(evidence, dict):
+        return "evidence must be an object of text values"
+    if len(evidence) > EVIDENCE_MAX_ENTRIES:
+        return f"evidence has more than {EVIDENCE_MAX_ENTRIES} entries"
+    for name, value in evidence.items():
+        if not isinstance(name, str) or not _EVIDENCE_NAME.fullmatch(name):
+            return "an evidence name must match ^[a-z][a-z0-9_]{0,31}$"
+        if not isinstance(value, str) or not 1 <= len(value) <= EVIDENCE_MAX_VALUE_LEN:
+            return f"an evidence value must be text of 1-{EVIDENCE_MAX_VALUE_LEN} characters"
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return "an evidence value must be valid UTF-8"
+    return None
+
+
+def _result_with_evidence(result: str, evidence: Any) -> tuple[str, dict[str, Any] | None]:
+    """Return the text to store, or a refusal. Nothing is ever cut."""
+    values: list[str] = []
+    if evidence is not None and evidence != {}:
+        fault = _evidence_fault(evidence)
+        line = "" if fault else (
+            f"evidence: {json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))}"
+        )
+        if len(line) > EVIDENCE_MAX_LINE_LEN:
+            fault = f"evidence is longer than {EVIDENCE_MAX_LINE_LEN} characters"
+        if fault is not None:
+            return "", {"ok": False, "error": "invalid_evidence", "detail": fault}
+        values = list(evidence.values())
+        result = f"{result}\n{line}" if result else line
+        if len(result) > EVIDENCE_MAX_RESULT_LEN:
+            return "", {
+                "ok": False,
+                "error": "result_too_long",
+                "detail": f"result with evidence is longer than {EVIDENCE_MAX_RESULT_LEN} characters",
+            }
+    # BS-10: credential-shape check on what `complete_message` stores.
+    for value in (*values, result):
+        kind = credential_shape(value)
+        if kind is not None:
+            return "", {"ok": False, "error": f"credential-shaped value refused ({kind})"}
+    return result, None
 
 
 def _is_facade_reply_target(to_agent: str, thread: str | None) -> bool:
@@ -108,7 +167,8 @@ def _verify_facade_reply_in_tx(
         authenticated=(principal is not None),
     ):
         return None
-    c.execute("ROLLBACK")
+    # Nothing is written yet. A managed transaction must stay open for the audit row, so no ROLLBACK here.
+    c.execute("COMMIT")
     return _refuse_facade_reply(inst, ctx, eff_from)
 
 
@@ -614,9 +674,206 @@ def register_ack_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
     return ack_message
 
 
+def _claim_refusal(error: str, message_id: int, claim: Any) -> dict[str, Any]:
+    refusal: dict[str, Any] = {"ok": False, "error": error}
+    if claim is not None:
+        refusal.update({"message_id": message_id, **held_by(claim)})
+    return refusal
+
+
+def _insert_completion_notice(
+    conn: sqlite3.Connection,
+    ctx: Any,
+    mid: int,
+    row_data: sqlite3.Row,
+    completed_by: str | None,
+    completed_ts: float,
+    text: str,
+) -> int | None:
+    if not int(row_data["notify_on_complete"] or 0):
+        return None
+    if row_data["completion_notice_id"] is not None:
+        return int(row_data["completion_notice_id"])
+    sender = (row_data["from_agent"] or "").strip()
+    if not sender or sender in (
+        row_data["to_agent"],
+        DARK_READER_SENDER,
+        "unknown",
+    ):
+        return None
+    notice_body = (
+        f"Completed message #{mid} by {completed_by or row_data['to_agent']}.\n"
+        f"Result: {text or '(no result)'}"
+    )
+    ncur = conn.execute(
+        """
+            INSERT INTO messages(
+                ts, from_agent, to_agent, subject, body, thread,
+                authenticated_from_principal, auth_key_id,
+                client_instance_id, correlation_id, auth_mode
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            """,
+        (
+            completed_ts,
+            DARK_READER_SENDER,
+            sender,
+            f"completion-notice #{mid}: {row_data['subject'] or ''}".strip(),
+            notice_body,
+            row_data["thread"],
+            "system:agent-bus",
+            "system",
+            "agent-bus:server",
+            ctx.correlation_id,
+            ctx.auth_mode,
+        ),
+    )
+    notice_id = int(ncur.lastrowid) if ncur.lastrowid is not None else None
+    if notice_id is not None:
+        conn.execute(
+            "UPDATE messages SET completion_notice_id=? WHERE id=?",
+            (notice_id, mid),
+        )
+    return notice_id
+
+
+def _complete_enforced(
+    inst: AuthenticatedBusInstance,
+    ctx: Any,
+    mid: int,
+    text: str,
+    *,
+    claim_token: str,
+    claim_epoch: int,
+) -> dict[str, Any]:
+    p = ctx.principal
+    outcome = "ok"
+    notice_id: int | None = None
+    claim: Any = None
+    with inst._conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        now = provider.auth_server().time.time()
+        row = c.execute(
+            "SELECT from_agent, to_agent, subject, thread, done, "
+            "notify_on_complete, completion_notice_id "
+            "FROM messages WHERE id=?",
+            (mid,),
+        ).fetchone()
+        if row is None:
+            outcome = "not_found"
+        else:
+            own = row["to_agent"] == p.seat and row["to_agent"] not in inst.broadcast_inboxes
+            # M-3 / T8: write-once `done=0` preserves historical rows byte-unchanged.
+            refused_by, claim = completion_claim(
+                c, inst, p, p.seat, row, mid, now,
+                token=claim_token, epoch=claim_epoch, allowed=own,
+            )
+            outcome = refused_by or "ok"
+        if outcome == "ok" and not own:
+            complete_shared_message(c, ctx, mid, now=now, seat=p.seat, result=text)
+            notice_id = _insert_completion_notice(c, ctx, mid, row, p.seat, now, text)
+        elif outcome == "ok":
+            cur = c.execute(
+                "UPDATE messages SET done=1, done_ts=?, done_by=?, result=?, "
+                "acked_ts=CASE WHEN acked=0 THEN ? ELSE acked_ts END, "
+                "acked_by_principal=CASE WHEN acked=0 THEN ? ELSE acked_by_principal END, "
+                "acked_correlation_id=CASE WHEN acked=0 THEN ? ELSE acked_correlation_id END, "
+                "acked_client_instance_id=CASE WHEN acked=0 THEN ? ELSE acked_client_instance_id END, "
+                "acked=1, "
+                "done_auth_principal=?, done_auth_key_id=?, "
+                "done_correlation_id=?, done_client_instance_id=? "
+                "WHERE id=? AND to_agent=? AND done=0",
+                (
+                    now,
+                    p.seat,
+                    text,
+                    now,
+                    p.principal_id,
+                    ctx.correlation_id,
+                    ctx.effective_client_instance_id,
+                    p.principal_id,
+                    p.key_id,
+                    ctx.correlation_id,
+                    ctx.effective_client_instance_id,
+                    mid,
+                    p.seat,
+                ),
+            )
+            if cur.rowcount == 0:
+                c.execute("SELECT done FROM messages WHERE id=?", (mid,)).fetchone()
+                outcome = "already_done"
+            else:
+                notice_id = _insert_completion_notice(c, ctx, mid, row, p.seat, now, text)
+        if outcome == "ok" and claim is not None:
+            end_claim(c, claim["id"], now, "completed")
+        complete_audit_row: dict[str, Any] | None = None
+        if outcome not in ("not_found", "forbidden_mutation"):
+            complete_audit_row = inst.record_audit(
+                ctx=ctx,
+                tool="complete_message",
+                claimed_agent=p.seat,
+                target_message_id=mid,
+                auth_result="ok" if outcome == "already_done" else outcome,
+                alarm=False,
+                conn=c,
+                emit_log=False,
+            )
+        c.execute("COMMIT")
+
+    if outcome == "not_found":
+        inst.record_audit(
+            ctx=ctx,
+            tool="complete_message",
+            claimed_agent=p.seat,
+            target_message_id=mid,
+            auth_result="not_found",
+            alarm=False,
+        )
+        return {"ok": False, "error": "message not found"}
+    if outcome == "forbidden_mutation":
+        inst.record_audit(
+            ctx=ctx,
+            tool="complete_message",
+            claimed_agent=p.seat,
+            target_message_id=mid,
+            auth_result="forbidden_mutation",
+            alarm=True,
+        )
+        return {"ok": False, "error": "forbidden_mutation"}
+    if complete_audit_row is not None:
+        inst.emit_audit_log(complete_audit_row, ctx=ctx, alarm=False, swallow_errors=True)
+    if outcome in ("claim_required", "claim_not_held"):
+        return _claim_refusal(outcome, mid, claim)
+    inst._touch(p.seat, swallow_errors=True)
+    if outcome == "already_done":
+        return {
+            "ok": True,
+            "message_id": mid,
+            "completed": False,
+            "already_done": True,
+        }
+    out: dict[str, Any] = {"ok": True, "message_id": mid, "completed": True}
+    if notice_id is not None:
+        out["notified"] = True
+        out["completion_notice_id"] = notice_id
+    return out
+
+
 def register_complete_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
     @mcp.tool()
-    def complete_message(message_id: int, result: str = "", agent: str = "") -> dict[str, Any]:
+    def complete_message(
+        message_id: int,
+        result: str = "",
+        agent: str = "",
+        claim_token: str = "",
+        claim_epoch: StrictInt = 0,
+        evidence: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Mark the task in a message as done, once, with its result.
+
+        If you claimed the message, pass ``claim_token`` and ``claim_epoch``. ``claim_required`` means that
+        another session is doing the task. ``claim_not_held`` means that your claim has ended. ``evidence`` is
+        an optional object of short texts, for example commit, pull_request and tests.
+        """
         ctx = inst._current_ctx()
         mid = inst._valid_message_id(message_id)
         if mid is None:
@@ -648,212 +905,73 @@ def register_complete_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
             if eff_reserved is not None:
                 return eff_reserved
 
-        # BS-10: credential-shape check on `complete_message.result` (after auth).
-        kind = credential_shape(result or "")
-        if kind is not None:
-            return {
-                "ok": False,
-                "error": f"credential-shaped value refused ({kind})",
-            }
-
-        def _maybe_insert_completion_notice(
-            conn: sqlite3.Connection,
-            row_data: sqlite3.Row,
-            completed_by: str | None,
-            completed_ts: float,
-        ) -> int | None:
-            if not int(row_data["notify_on_complete"] or 0):
-                return None
-            if row_data["completion_notice_id"] is not None:
-                return int(row_data["completion_notice_id"])
-            sender = (row_data["from_agent"] or "").strip()
-            if not sender or sender in (
-                row_data["to_agent"],
-                DARK_READER_SENDER,
-                "unknown",
-            ):
-                return None
-            notice_body = (
-                f"Completed message #{mid} by {completed_by or row_data['to_agent']}.\n"
-                f"Result: {result or '(no result)'}"
-            )
-            ncur = conn.execute(
-                """
-                    INSERT INTO messages(
-                        ts, from_agent, to_agent, subject, body, thread,
-                        authenticated_from_principal, auth_key_id,
-                        client_instance_id, correlation_id, auth_mode
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                    """,
-                (
-                    completed_ts,
-                    DARK_READER_SENDER,
-                    sender,
-                    f"completion-notice #{mid}: {row_data['subject'] or ''}".strip(),
-                    notice_body,
-                    row_data["thread"],
-                    "system:agent-bus",
-                    "system",
-                    "agent-bus:server",
-                    ctx.correlation_id,
-                    ctx.auth_mode,
-                ),
-            )
-            notice_id = int(ncur.lastrowid) if ncur.lastrowid is not None else None
-            if notice_id is not None:
-                conn.execute(
-                    "UPDATE messages SET completion_notice_id=? WHERE id=?",
-                    (notice_id, mid),
+        text, refusal = _result_with_evidence(result or "", evidence)
+        if refusal is not None:
+            if p is not None and not already_audited:
+                refused_as = refusal["error"]
+                inst.record_audit(
+                    ctx=ctx,
+                    tool="complete_message",
+                    claimed_agent=p.seat,
+                    target_message_id=mid,
+                    auth_result=refused_as if refused_as.isidentifier() else "credential_shape",
                 )
-            return notice_id
+            return refusal
 
         if enforced and p is not None:
-            now = provider.auth_server().time.time()
-            outcome = "ok"
-            notice_id: int | None = None
-            with inst._conn() as c:
-                c.execute("BEGIN IMMEDIATE")
-                row = c.execute(
-                    "SELECT from_agent, to_agent, subject, thread, done, "
-                    "notify_on_complete, completion_notice_id "
-                    "FROM messages WHERE id=?",
-                    (mid,),
-                ).fetchone()
-                if row is None:
-                    outcome = "not_found"
-                elif row["to_agent"] != p.seat or row["to_agent"] in inst.broadcast_inboxes:
-                    outcome = "forbidden_mutation"
-                elif row["done"] == 1:
-                    # M-3 / T8: write-once `done=0` preserves historical rows byte-unchanged.
-                    outcome = "already_done"
-                else:
-                    cur = c.execute(
-                        "UPDATE messages SET done=1, done_ts=?, done_by=?, result=?, "
-                        "acked_ts=CASE WHEN acked=0 THEN ? ELSE acked_ts END, "
-                        "acked_by_principal=CASE WHEN acked=0 THEN ? ELSE acked_by_principal END, "
-                        "acked_correlation_id=CASE WHEN acked=0 THEN ? ELSE acked_correlation_id END, "
-                        "acked_client_instance_id=CASE WHEN acked=0 THEN ? ELSE acked_client_instance_id END, "
-                        "acked=1, "
-                        "done_auth_principal=?, done_auth_key_id=?, "
-                        "done_correlation_id=?, done_client_instance_id=? "
-                        "WHERE id=? AND to_agent=? AND done=0",
-                        (
-                            now,
-                            p.seat,
-                            result or "",
-                            now,
-                            p.principal_id,
-                            ctx.correlation_id,
-                            ctx.effective_client_instance_id,
-                            p.principal_id,
-                            p.key_id,
-                            ctx.correlation_id,
-                            ctx.effective_client_instance_id,
-                            mid,
-                            p.seat,
-                        ),
-                    )
-                    if cur.rowcount == 0:
-                        c.execute("SELECT done FROM messages WHERE id=?", (mid,)).fetchone()
-                        outcome = "already_done"
-                    else:
-                        notice_id = _maybe_insert_completion_notice(c, row, p.seat, now)
-                complete_audit_row: dict[str, Any] | None = None
-                if outcome in ("ok", "already_done"):
-                    complete_audit_row = inst.record_audit(
-                        ctx=ctx,
-                        tool="complete_message",
-                        claimed_agent=p.seat,
-                        target_message_id=mid,
-                        auth_result="ok",
-                        alarm=False,
-                        conn=c,
-                        emit_log=False,
-                    )
-                c.execute("COMMIT")
-
-            if outcome == "not_found":
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="complete_message",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="not_found",
-                    alarm=False,
-                )
-                return {"ok": False, "error": "message not found"}
-            if outcome == "forbidden_mutation":
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="complete_message",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="forbidden_mutation",
-                    alarm=True,
-                )
-                return {"ok": False, "error": "forbidden_mutation"}
-            if complete_audit_row is not None:
-                inst.emit_audit_log(complete_audit_row, ctx=ctx, alarm=False, swallow_errors=True)
-            inst._touch(p.seat, swallow_errors=True)
-            if outcome == "already_done":
-                return {
-                    "ok": True,
-                    "message_id": mid,
-                    "completed": False,
-                    "already_done": True,
-                }
-            out: dict[str, Any] = {"ok": True, "message_id": mid, "completed": True}
-            if notice_id is not None:
-                out["notified"] = True
-                out["completion_notice_id"] = notice_id
-            return out
+            return _complete_enforced(
+                inst, ctx, mid, text, claim_token=claim_token, claim_epoch=claim_epoch
+            )
 
         # Non-enforced path still preserves write-once `done=0` so historical
         # probe rows are never overwritten.
-        if p is not None and not already_audited and inst.mode == "shadow" and peek is not None:
-            if peek["to_agent"] != p.seat or peek["to_agent"] in inst.broadcast_inboxes:
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="complete_message",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="shadow_would_reject:forbidden_mutation",
-                    alarm=False,
-                )
-            else:
-                inst.record_audit(
-                    ctx=ctx,
-                    tool="complete_message",
-                    claimed_agent=p.seat,
-                    target_message_id=mid,
-                    auth_result="ok",
-                    alarm=False,
-                )
         inst._touch(eff or None)
-        now = provider.auth_server().time.time()
-        refused_broadcast = None
+        done_by = (p.seat if p is not None else eff) or None
+        refused_by = None
+        claim = None
+        changed = 0
         notice_id = None
+        shadow_audit_row = None
         with inst._conn() as c:
             c.execute("BEGIN IMMEDIATE")
+            now = provider.auth_server().time.time()
             row = c.execute(
                 "SELECT from_agent, to_agent, subject, thread, done, "
                 "notify_on_complete, completion_notice_id "
                 "FROM messages WHERE id=?",
                 (mid,),
             ).fetchone()
-            if row is not None and row["to_agent"] in inst.broadcast_inboxes:
-                refused_broadcast = row["to_agent"]
-                c.execute("COMMIT")
-            elif row is not None and row["done"] == 1:
-                c.execute("COMMIT")
-                return {
-                    "ok": True,
-                    "message_id": mid,
-                    "completed": False,
-                    "already_done": True,
-                }
-            else:
-                done_by = (p.seat if p is not None else eff) or None
+            if row is not None:
+                broadcast = row["to_agent"] in inst.broadcast_inboxes
+                refused_by, claim = completion_claim(
+                    c, inst, p, done_by, row, mid, now,
+                    token=claim_token, epoch=claim_epoch, allowed=not broadcast,
+                )
+                claim_refused = refused_by in ("claim_required", "claim_not_held")
+                if p is not None and not already_audited and (inst.mode == "shadow" or claim_refused):
+                    audit_result = "ok"
+                    if claim_refused:
+                        audit_result = str(refused_by)
+                    elif claim is None and (broadcast or row["to_agent"] != p.seat):
+                        audit_result = "shadow_would_reject:forbidden_mutation"
+                    shadow_audit_row = inst.record_audit(
+                        ctx=ctx,
+                        tool="complete_message",
+                        claimed_agent=p.seat,
+                        target_message_id=mid,
+                        auth_result=audit_result,
+                        alarm=False,
+                        conn=c,
+                        emit_log=False,
+                    )
+            if (
+                row is not None
+                and refused_by is None
+                and claim is not None
+                and (broadcast or row["to_agent"] != done_by)
+            ):
+                changed = complete_shared_message(c, ctx, mid, now=now, seat=done_by, result=text)
+            elif refused_by is None:
                 cur = c.execute(
                     "UPDATE messages SET done=1, done_ts=?, done_by=?, result=?, "
                     "acked_ts=CASE WHEN acked=0 THEN ? ELSE acked_ts END, "
@@ -869,7 +987,7 @@ def register_complete_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
                     (
                         now,
                         done_by,
-                        result or "",
+                        text,
                         now,
                         p.principal_id if p is not None else None,
                         ctx.correlation_id if p is not None else None,
@@ -882,15 +1000,28 @@ def register_complete_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
                     ),
                 )
                 changed = cur.rowcount
-                if changed > 0 and row is not None:
-                    notice_id = _maybe_insert_completion_notice(c, row, done_by, now)
-                c.execute("COMMIT")
-        if refused_broadcast is not None:
+            if changed > 0 and row is not None:
+                notice_id = _insert_completion_notice(c, ctx, mid, row, done_by, now, text)
+                if claim is not None:
+                    end_claim(c, claim["id"], now, "completed")
+            c.execute("COMMIT")
+        if shadow_audit_row is not None:
+            inst.emit_audit_log(shadow_audit_row, ctx=ctx, alarm=False, swallow_errors=True)
+        if refused_by in ("claim_required", "claim_not_held"):
+            return _claim_refusal(refused_by, mid, claim)
+        if refused_by == "already_done":
+            return {
+                "ok": True,
+                "message_id": mid,
+                "completed": False,
+                "already_done": True,
+            }
+        if refused_by is not None and row is not None:
             return {
                 "ok": False,
                 "error": "broadcast_row_not_ackable",
                 "message_id": mid,
-                "to_agent": refused_broadcast,
+                "to_agent": row["to_agent"],
                 "detail": _BROADCAST_REFUSAL_DETAIL,
             }
         reply: dict[str, Any] = {

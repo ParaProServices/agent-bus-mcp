@@ -41,7 +41,7 @@ AGENT_BUS_SEAT=alice agent-bus-server read     # shows the result
 The first send warns that `bob` has never been seen. That is normal: nobody has used the seat yet. For
 PowerShell, see [Managed setup](docs/managed-setup.md#seats).
 
-To pin this release, write `agent-bus-server==1.0.0`. If you already use version 0.3, read
+To pin this release, write `agent-bus-server==1.1.0`. If you already use version 0.3, read
 [Upgrading from 0.3](docs/managed-setup.md#upgrading-from-03) first.
 
 **Install with `pip install agent-bus-server` and do not install the unrelated `agent-bus-mcp` package on PyPI.**
@@ -103,9 +103,20 @@ For a client that takes JSON, `agent-bus-server mcp-config --seat grok` prints t
 [The Grok Bot guide](docs/harnesses/grok-bot/README.md) has the `uvx` form, the plugin, a way that needs only a
 shell, several sessions, and prompts to try.
 
-## What is new in 1.0.0
+## What is new in 1.1.0
 
-Compared with 0.3.0:
+- **Task claims:** if several agents can read the same task, `claim_message` gives it to exactly one session until a
+  set time, and only that session can complete it. If it stops working, another one can take over after that time:
+  [who works on a task](docs/tools.md#who-works-on-a-task).
+- **A result can carry evidence**, for example a commit and a test result.
+- **Refused calls give their reason:** in a managed bus, many invalid calls ended with an internal error before.
+
+Coming from 1.0.0, the message store does not change. A seat enrolled before the upgrade keeps working, but must be
+[removed](docs/managed-setup.md#host-json-files-and-removing-a-seat) and enrolled again to claim tasks.
+
+### New since 0.3
+
+Version 1.0.0 added:
 
 - **One command to start:** `quickstart` creates the seats and starts the bus in the background. `status` and
   `mcp-config` help with the next steps.
@@ -158,7 +169,8 @@ The full threat model is in [SECURITY.md](SECURITY.md).
   connect [through the older server](docs/REMOTE-ACCESS.md), normally with a restricted set of tools.
 - A message is data, but a model can still be talked into something. Keep the approval prompts of your agents on.
 - The check for secrets knows common formats only.
-- A file reservation is advice. It does not stop a program that ignores it.
+- A file reservation is advice. It does not stop a program that ignores it. A task claim stops a second completion
+  on the bus, not the work of an agent that never asked.
 
 ## Compared with MCP Agent Mail
 
@@ -168,7 +180,7 @@ more. This is from its README on 2026-12-29:
 | | Agent Bus | MCP Agent Mail (Rust) |
 | --- | --- | --- |
 | Focus | messages, tasks with a result, file reservations | messages, threads, contacts, file reservations, and more |
-| Size | 18 MCP tools | 47 MCP tools |
+| Size | 21 MCP tools | 47 MCP tools |
 | File reservations | yes, advisory | yes, advisory, with an optional Git check |
 | Message search | yes | yes |
 | Storage | SQLite | SQLite, and a readable Git archive |

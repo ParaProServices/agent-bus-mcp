@@ -7,7 +7,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
+from types import SimpleNamespace
 
 import pytest
 from _v030_fixtures import initialized
@@ -154,6 +155,58 @@ def test_checked_open_tolerates_rollback_journal_deletion(spec, monkeypatch):
     with closing(coord.open_coordinator_ro(db)) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert not rollback.exists()
+
+
+@pytest.mark.parametrize("look", [1, 2])
+@pytest.mark.parametrize("name,links,gone", [
+    ("coordinator.sqlite3-journal", 0, True),
+    ("coordinator.sqlite3-journal", 2, False),
+    ("coordinator.sqlite3", 0, False),
+])
+def test_only_a_rollback_journal_may_have_no_links_left(tmp_path, monkeypatch, name, links, gone, look):
+    """Linux can still show a file with 0 links for a moment while SQLite deletes it."""
+    path = io.private(tmp_path / "private") / name
+    io.create(path)
+    real, looks = type(path).lstat, []
+
+    def lstat(self):
+        info = real(self)
+        if self != path:
+            return info
+        looks.append(self)
+        if len(looks) < look:
+            return info
+        fields = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+        return SimpleNamespace(**fields | {"st_nlink": links})
+
+    pinned = io.pinned
+
+    @contextmanager
+    def from_here(parent):
+        with pinned(parent) as fd:
+            monkeypatch.setattr(type(path), "lstat", lstat)
+            yield fd
+
+    monkeypatch.setattr(io, "safe", lambda path: None)
+    monkeypatch.setattr(io, "pinned", from_here)
+    with pytest.raises(FileNotFoundError if gone else ManagedError):
+        io.stream_shared_ro(path, sqlite_journal=name.endswith("-journal"))
+    assert len(looks) == look
+
+
+def test_a_new_rollback_journal_during_the_check_is_no_fault(spec, monkeypatch):
+    initialized(spec)
+    _, _, db = open_seat(spec)
+    rollback = db.with_name(db.name + "-journal")
+    io.create(rollback)
+    same = os.path.samestat
+    monkeypatch.setattr(
+        os.path, "samestat", lambda a, b: same(a, b) and not same(b, rollback.lstat())
+    )
+    with pytest.raises(FileNotFoundError):
+        io.stream_shared_ro(rollback, sqlite_journal=True)
+    with closing(coord.open_coordinator_ro(db)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 @pytest.mark.parametrize("revision", [None, -1, "-1", "1.0", " 1", "١", "9" * 5000])

@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -36,6 +38,7 @@ MUTATING_TOOLS = frozenset((
     "send_message", "ack_message", "complete_message", "ping", "read_inbox", "read_inbox_ids",
     "read_inbox_status", "read_broadcast_headers", "read_broadcast_wake_ids", "get_message",
     "publish", "send_task", "ack_items", "acquire_lease", "renew_lease", "release_lease",
+    "claim_message", "renew_claim", "release_claim",
 ))
 _CONSTRUCTION: contextvars.ContextVar[WriteAdmission | None] = contextvars.ContextVar(
     "managed_construction", default=None
@@ -122,10 +125,47 @@ def managed_dispatch(call):
     async def dispatch(self, name, arguments):
         bus = self._bus_instance
         if bus is not None and bus.write_admission is not None:
-            return await invoke(bus, name, lambda: call(self, name, arguments))
+
+            async def audited():
+                result = await call(self, name, arguments)
+                audit_refusal(bus, name, result)
+                return result
+
+            return await invoke(bus, name, audited)
         return await call(self, name, arguments)
 
     return dispatch
+
+
+def audit_refusal(bus, name, result):
+    """Record a refusal that the tool itself did not record. Only a reply with ``ok: false`` counts.
+
+    The row has no message number: a tool that has accepted one records its own row.
+    """
+    current = transaction(bus)
+    if name not in MUTATING_TOOLS or current is None or current.pending:
+        return
+    reply = result[1] if isinstance(result, tuple) else result
+    if not isinstance(reply, dict) or reply.get("ok") is not False:
+        return
+    ctx = bus._current_ctx()
+    bus.record_audit(
+        ctx=ctx,
+        tool=name,
+        claimed_agent=ctx.principal.seat if ctx.principal is not None else None,
+        target_message_id=None,
+        auth_result=refusal_code(str(reply.get("error")), inspect.signature(bus.tools[name]).parameters),
+    )
+
+
+def refusal_code(error, parameters):
+    """Name the reason without copying a sentence, which could one day quote the caller's text."""
+    if re.fullmatch(r"[a-z][a-z_]{0,63}", error):
+        return error
+    if error.startswith("credential-shaped value refused"):
+        return "credential_shape"
+    named = next((word for word in re.findall(r"[a-z_]+", error) if word in parameters), None)
+    return f"invalid_{named}" if named else "invalid_request"
 
 
 def handler_type(base):

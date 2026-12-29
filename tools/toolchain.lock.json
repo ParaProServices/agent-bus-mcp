@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "release_target": "1.0.0",
+  "release_target": "1.1.0",
   "base_commit": "3fb3a254ed5a14bbb72cd33c2120bb17e35cdfbd",
   "python_requires": ">=3.11",
   "github_actions": {
