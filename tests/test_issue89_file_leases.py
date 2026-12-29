@@ -15,6 +15,7 @@ from test_v030_restore import export
 from agent_bus_mcp import _bootstrap, _restore, _schema
 from agent_bus_mcp import _private_io as io
 from agent_bus_mcp._bus import provider
+from agent_bus_mcp._bus.framing import _mcp_json_bytes
 from agent_bus_mcp._bus.identity import _AUTH_CTX, AuthContext
 from agent_bus_mcp._bus.keys import mint_token, write_auth_keys_file
 from agent_bus_mcp._bus.registry import ALL_SEAT_TOOLS, FACADE_SCOPE_TOOLS, POLLER_ALLOWED_TOOLS
@@ -288,6 +289,40 @@ def test_facade_and_poller_refused_and_credential_and_quota(tmp_path: Path):
         # list_leases filters & respects limit/byte budget
         listed = _call_as(bus, ka, "list_leases", holder_seat="seat-a", path_prefix="src", limit=10)
         assert listed["ok"] and listed["count"] <= 10 and listed["truncated"] is True
+    finally:
+        bus.close()
+
+
+def test_list_leases_stays_inside_the_byte_budget(tmp_path: Path):
+    bus, _ = _make_bus(tmp_path, mode="off")
+    try:
+        for idx in range(6):
+            made = _call_as(
+                bus, None, "acquire_lease", agent="seat-a", path=f"src/f{idx}.py", reason="r" * 200
+            )
+            assert made["ok"], made
+        sizes = {}
+        for budget in (1_000, 1_500, 2_500, 24_000):
+            bus.read_byte_budget = budget
+            page = _call_as(bus, None, "list_leases")
+            assert page["ok"] and len(_mcp_json_bytes(page)) <= budget, budget
+            assert page["truncated"] is (page["count"] < 6)
+            sizes[budget] = page["count"]
+        assert 1 <= sizes[1_000] < sizes[2_500] < sizes[24_000] == 6
+
+        long_path = "/".join(["d" * 60] * 8)
+        assert _call_as(
+            bus, None, "acquire_lease", agent="seat-b", path=long_path, reason="r" * 256
+        )["ok"]
+        bus.read_byte_budget = 1_000
+        reply = _call_as(bus, None, "list_leases", holder_seat="seat-b")
+        assert reply == {
+            "ok": False,
+            "error": "read_byte_budget_exceeded",
+            "truncated": True,
+            "count": 0,
+            "leases": [],
+        }
     finally:
         bus.close()
 

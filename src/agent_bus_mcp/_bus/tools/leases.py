@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 from functools import partial
@@ -17,6 +16,7 @@ from pydantic import StrictBool, StrictInt
 
 from agent_bus_mcp._bus import provider
 from agent_bus_mcp._bus.storage import _SQLITE_INT_MAX
+from agent_bus_mcp._bus.tools.inbox import _indented_item_len, _mcp_json_len
 from agent_bus_mcp._credentials import credential_shape
 
 LEASE_DEFAULT_TTL_SECONDS = 900
@@ -662,12 +662,12 @@ def register_list_leases(inst: AuthenticatedBusInstance, mcp: FastMCP):
 
         budget = inst.read_byte_budget
         leases: list[dict[str, Any]] = []
-        used = 0
+        used = _mcp_json_len({"ok": True, "count": len(rows), "truncated": False, "leases": []})
         truncated = False
         for row in rows:
             item = _row_to_dict(row, now)
-            size = len(json.dumps(item, separators=(",", ":")).encode("utf-8"))
-            if leases and used + size > budget:
+            size = (2 if leases else 4) + _indented_item_len(item)
+            if used + size > budget:
                 truncated = True
                 break
             leases.append(item)
@@ -683,6 +683,14 @@ def register_list_leases(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 auth_result="ok",
                 alarm=False,
             )
+        if truncated and not leases:
+            return {
+                "ok": False,
+                "error": "read_byte_budget_exceeded",
+                "truncated": True,
+                "count": 0,
+                "leases": [],
+            }
         return {
             "ok": True,
             "count": len(leases),

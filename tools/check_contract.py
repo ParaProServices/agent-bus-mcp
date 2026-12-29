@@ -256,7 +256,9 @@ def verify_schema(out):
     before = read(out / "schema-before.json")
     after, index_ok = receipts.split_index_rows(read(out / "schema-after.json"))
     require(index_ok, "search index rows")
-    require(after[:-2] == before and after[-2][1] == "bus_meta", "migration rows")
+    leases, meta = after[len(before) : -2], after[-2:]
+    require(after[: len(before)] == before and meta[0][1] == "bus_meta", "migration rows")
+    require(len(leases) == 4 and all(row[2] == "file_leases" for row in leases), "lease rows")
     require(hashlib.sha256(canonical(after)).hexdigest() == SCHEMA, "schema mismatch")
     return True
 

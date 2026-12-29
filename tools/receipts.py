@@ -216,7 +216,8 @@ def split_index_rows(rows: list[list[object]]) -> tuple[list[list[object]], bool
         return rows, not any("messages_fts" in str(row) for row in rows)
     index = rows[-size:]
     own = [[*row[:3], row[4]] for row in (index[0], *index[5:])]
-    return rows[:-size], schema_rows_digest(own) == _INDEX_SHA256
+    tables = all(row[0] == "table" and row[2] == row[1] for row in index[:5])
+    return rows[:-size], tables and schema_rows_digest(own) == _INDEX_SHA256
 
 
 def verify_schema_rows(doc: object, expected_sha256: str) -> list[str]:

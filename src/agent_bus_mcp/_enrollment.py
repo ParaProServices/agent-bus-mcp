@@ -83,6 +83,8 @@ def _profile(spec):
     match(not (root / "journal/generation.json").exists())
     if not (root / "profile.json").exists() or (root / "journal/maintenance.json").exists():
         return bootstrap._plan(spec)[0]
+    if schema.preflight(root / "bus.db") != schema.SCHEMA_VERSION:
+        raise ManagedError("schema_invalid", 2)
     with schema.inspect(root / "bus.db") as conn:
         return bootstrap._settings(spec, paths.profile(root, schema.epoch_of(conn)))
 

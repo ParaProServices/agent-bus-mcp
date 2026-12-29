@@ -30,6 +30,7 @@ READS = {
     "list_agents": {},
     "read_changelog": {},
     "list_leases": {},
+    "search_messages": {"query": "task"},
     "poll": {},
     "read_item_chunk": {"message_id": 2},
     "get_result": {"task_id": 3},

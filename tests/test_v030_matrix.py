@@ -565,7 +565,8 @@ def test_schema_verdict_is_recomputed_not_read_from_names(tmp_path):
         gate.tests(raw, "paired")
     rows = receipts.export_schema_rows(tmp_path / "store")
     assert receipts.verify_schema_rows(rows, gate.contract.SCHEMA) == []
-    assert receipts.schema_rows_digest(rows["initialized"]) == gate.contract.SCHEMA
+    core_rows, index_ok = receipts.split_index_rows(rows["initialized"])
+    assert index_ok and receipts.schema_rows_digest(core_rows) == gate.contract.SCHEMA
     (raw / gate.SCHEMA_ROWS).write_bytes(matrix.canonical(rows))
     gate.tests(raw, "paired")
 

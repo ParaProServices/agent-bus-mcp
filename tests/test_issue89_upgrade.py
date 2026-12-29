@@ -14,7 +14,7 @@ from test_v031_coordinator import SEAT, create_hot_journal
 from test_v031_watch import cli, live_bus
 
 from agent_bus_mcp import _audit_health as health
-from agent_bus_mcp import _bootstrap, _operations, _restore, _schema
+from agent_bus_mcp import _bootstrap, _enrollment, _operations, _restore, _schema
 from agent_bus_mcp import _coordinator as coord
 from agent_bus_mcp import _private_io as io
 from agent_bus_mcp._errors import Exit, ManagedError
@@ -88,6 +88,19 @@ def verify_seat(spec):
         seat=SEAT, bus_db_id=coord.bus_db_identity(spec.root),
     )
     return meta
+
+
+def test_seats_cannot_be_added_or_removed_before_the_upgrade(spec, tmp_path):
+    write_v1(spec, tmp_path)
+    keys = spec.root / "auth/auth_keys.json"
+    before = io.load(keys) if keys.exists() else None
+    for remove in (False, True):
+        with pytest.raises(ManagedError, match="schema_invalid"):
+            _enrollment.setup(spec, seat=SEAT, offline=True, apply=True, remove=remove)
+        assert (io.load(keys) if keys.exists() else None) == before
+        assert _schema.preflight(spec.root / "bus.db") == 1
+    upgrade(spec)
+    assert _enrollment.setup(spec, seat=SEAT, offline=True, apply=True)["ok"]
 
 
 def test_unclean_v1_store_recovers_upgrades_and_serves(spec, tmp_path):
