@@ -8,11 +8,12 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import _journal as journal
 from . import _private_io as io
 from . import _segments as seg
-from ._errors import Evidence, check
+from ._errors import Evidence, check, require_present
 
 MUTEX = threading.RLock()
 
@@ -35,7 +36,7 @@ def rotate(handler, policy):
     rows, head = seg.history(root, directory)
     anchor = io.read(root / "audit-anchor.json")
     files, latest = seg.retained(path, rows, anchor)
-    check(0 < handler.backupCount and len(files) <= handler.backupCount, "retention")
+    check(handler.backupCount > 0 and len(files) <= handler.backupCount, "retention")
     expire = len(files) == handler.backupCount
     after = seg.advance(anchor, files[0], latest[0]) if expire else anchor
     row = dict(
@@ -43,7 +44,7 @@ def rotate(handler, policy):
         rotated_file=path.name + ".1",
         rotated_sha256=io.digest(path),
         seq=head["seq"] + 1,
-        ts_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        ts_utc=datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         v=1,
     )
     seg.check_row(row, len(rows) + 1, head["sha256"])
@@ -151,7 +152,13 @@ def resume(root, directory):
 
 
 def handler_class(base, policy):
-    class ManagedHandler(base):
+    # The bus injects its private-file subclass to avoid an import cycle.
+    if TYPE_CHECKING:
+        from ._bus.audit import _Mode0600RotatingFileHandler as FileHandler
+    else:
+        FileHandler = base
+
+    class ManagedHandler(FileHandler):
         def __init__(self, *args, **kwargs):
             kwargs["backupCount"] = policy.backup_count
             if policy.rotate_bytes:
@@ -165,7 +172,11 @@ def handler_class(base, policy):
             return streams.TextIOWrapper(f, encoding="utf8", newline="\n")
 
         def shouldRollover(self, record):
-            return self.maxBytes > 0 and self.stream.tell() > 0 and super().shouldRollover(record)
+            return (
+                self.maxBytes > 0
+                and require_present(self.stream).tell() > 0
+                and super().shouldRollover(record)
+            )
 
         def doRollover(self):
             try:
@@ -233,21 +244,22 @@ class ProofDrops:
                 return
             self.last = now
             self.generation += 1
+            totals = self.totals.copy()
             report = dict(
                 v=1,
                 instance_id=self.instance_id,
                 active_connections=self.active_connections(),
                 generation=self.generation,
                 ts=time.time(),
-                totals=self.totals.copy(),
+                totals=totals,
                 saturated=self.saturated,
                 report_loss=self.report_loss,
             )
         try:
             io.persist(root / "proof.json", report)
-            if any(report["totals"].values()) and report["totals"] != self.reported:
+            if any(totals.values()) and totals != self.reported:
                 alarm(report)
-                self.reported = report["totals"]
+                self.reported = totals
         except Exception:
             self.report_loss = True
             raise

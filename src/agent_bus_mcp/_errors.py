@@ -2,8 +2,12 @@
 """Redacted failures shared by managed commands."""
 
 from enum import IntEnum, StrEnum
+from typing import TypeVar
 
-Exit = IntEnum("Exit", dict(OK=0, OPERATION=1, REFUSED=2, OWNER_LOST=3, UNKNOWN=4, CONFLICT=5))
+Exit = IntEnum(
+    "Exit",
+    {"OK": 0, "OPERATION": 1, "REFUSED": 2, "OWNER_LOST": 3, "UNKNOWN": 4, "CONFLICT": 5},
+)
 
 
 class Evidence(StrEnum):
@@ -25,6 +29,16 @@ class ManagedError(ValueError):
 def check(value, reason=Evidence.INVALID):
     if not value:
         raise ManagedError(reason)
+
+
+_T = TypeVar("_T")
+
+
+def require_present(value: _T | None, reason: str = Evidence.INVALID) -> _T:
+    """Reject a missing value while keeping valid zero and empty values."""
+    if value is None:
+        raise ManagedError(reason)
+    return value
 
 
 def match(value):

@@ -7,7 +7,7 @@ import socket
 import time
 
 from . import _private_io as io
-from ._errors import ManagedError, check
+from ._errors import ManagedError, check, require_present
 
 REQUEST_LIMIT = 4 * 1024**2
 RESPONSE_LIMIT = 16 * 1024**2
@@ -50,8 +50,10 @@ class PerfDeadline(Deadline):
 
 
 def authority(value):
-    match = re.fullmatch(r"(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})", value)
-    check(match and int(match[2]) <= 65535, "invalid_authority")
+    match = require_present(
+        re.fullmatch(r"(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})", value), "invalid_authority"
+    )
+    check(int(match[2]) <= 65535, "invalid_authority")
     return (
         socket.AF_INET if match[1] == "127.0.0.1" else socket.AF_INET6,
         (match[1].strip("[]"), int(match[2])),
@@ -91,8 +93,7 @@ def request_bytes(bound, body, *, token=None, version=None):
 def _fields(head, *, allow_refusal_close=False):
     lines = head.split(b"\r\n")
     check(len(lines) <= 64)
-    status = _STATUS_LINE.fullmatch(lines[0])
-    check(status)
+    status = require_present(_STATUS_LINE.fullmatch(lines[0]))
     headers = {}
     for line in lines[1:]:
         key, sep, value = line.partition(b":")
@@ -182,7 +183,7 @@ class _Reader:
 def _events(body):
     text = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     check(text.endswith("\n\n"))
-    lines = []
+    lines: list[str] = []
     for line in text.split("\n"):
         if not line:
             if lines:

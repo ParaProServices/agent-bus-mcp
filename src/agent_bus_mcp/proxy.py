@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stateless MCP forwarding over proven sockets. Only the scheduler commits replies."""
 
+import contextlib
 import os
 import queue
 import socket
@@ -105,10 +106,8 @@ class _Job:
         self.cancelled = True
         conn = client.connection
         if conn:
-            try:
+            with contextlib.suppress(OSError):
                 conn.original.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
 
 
 class _Client(http.ManagedClient):
@@ -166,12 +165,12 @@ class _Pool:
         self.version = None
         self.notify = False
         self.active = {}
-        self.ids = {}
-        self.pending = stdio.Admission()
-        self.done = queue.Queue(maxsize=stdio.WORKERS)
+        self.ids: dict[str | int, _Job] = {}
+        self.pending: stdio.Admission[_Job] = stdio.Admission()
+        self.done: queue.Queue[tuple[_Job, dict | None, bool]] = queue.Queue(maxsize=stdio.WORKERS)
         self.failed = False
 
-    def _reply(self, job, result):
+    def _reply(self, job: _Job, result: dict | None) -> None:
         if job.key is not None:
             if self.ids.get(job.key) is job:
                 del self.ids[job.key]

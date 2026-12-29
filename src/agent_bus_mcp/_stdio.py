@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 from collections import deque
+from typing import Generic, TypeVar
 
 from . import _private_io as io
 from ._errors import ManagedError, check
@@ -64,24 +65,27 @@ def frames(stream, progress=None):
         raise EOFError
 
 
-class Admission:
-    def __init__(self):
-        self.waiting = deque()
+_Item = TypeVar("_Item")
+
+
+class Admission(Generic[_Item]):
+    def __init__(self) -> None:
+        self.waiting: deque[tuple[_Item, int, float]] = deque()
         self.size = 0
 
-    def add(self, item, size, now):
+    def add(self, item: _Item, size: int, now: float) -> bool:
         if len(self.waiting) >= 16 or self.size + size > MAX_PENDING:
             return False
         self.waiting.append((item, size, now + WAIT))
         self.size += size
         return True
 
-    def take(self, now):
+    def take(self, now: float) -> tuple[_Item, bool]:
         item, size, end = self.waiting.popleft()
         self.size -= size
         return item, now >= end
 
-    def cancel(self, item):
+    def cancel(self, item: _Item) -> bool:
         for row in self.waiting:
             if row[0] is item:
                 self.waiting.remove(row)
@@ -92,7 +96,7 @@ class Admission:
 
 class Reader:
     def __init__(self, stream):
-        self.events = queue.Queue(maxsize=1)
+        self.events: queue.Queue[tuple[object, int, Deadline] | None] = queue.Queue(maxsize=1)
         self.failed = False
         self.partial = None
         self.permit = threading.Event()
@@ -130,7 +134,7 @@ class Writer:
 
     def __init__(self, stream):
         self.stream = stream
-        self.requests = queue.Queue(maxsize=1)
+        self.requests: queue.Queue[bytes | None] = queue.Queue(maxsize=1)
         self.done = threading.Event()
         self.failed = False
         self.thread = threading.Thread(target=self._write, daemon=True)

@@ -2,14 +2,16 @@
 """Pure classifications for operator-visible evidence."""
 
 import math
+from itertools import pairwise
 from statistics import median
 
-ORDER = (
-    "paths schema package collisions sqlite anchor token sidecar pin generation "
-    "service route proof identity grants db reserve checkpoint storage alerts proof_drops "
-    "lock process cadence drift server_served_read poller_seen watcher_observed "
-    "host_notified acknowledged completed"
-).split()
+ORDER = [
+    "paths", "schema", "package", "collisions", "sqlite", "anchor", "token", "sidecar", "pin",
+    "generation", "service", "route", "proof", "identity", "grants", "db", "reserve",
+    "checkpoint", "storage", "alerts", "proof_drops", "lock", "process", "cadence", "drift",
+    "server_served_read", "poller_seen", "watcher_observed", "host_notified", "acknowledged",
+    "completed",
+]
 
 
 def exit_code(entries):
@@ -27,7 +29,7 @@ def cadence(samples, interval, duration):
         or any(type(t) not in (float, int) or not math.isfinite(t) for t in samples)
     ):
         return "unknown", "insufficient_samples"
-    gaps = [b - a for a, b in zip(samples, samples[1:]) if a != b]
+    gaps = [b - a for a, b in pairwise(samples) if a != b]
     if any(g < 0 for g in gaps):
         return "unknown", "clock_regression"
     if not gaps and duration >= 3 * interval:
@@ -87,7 +89,7 @@ def proof(data, now):
         return "unknown", "proof_stale"
     active = data.get("active_connections")
     known = type(active) is int and active >= 0
-    if data.get("report_loss") or data.get("saturated") or (known and active > 256):
+    if data.get("report_loss") or data.get("saturated") or (type(active) is int and active > 256):
         return "fail", "proof_health"
     if (known and active == 256) or any(data.get("totals", {}).values()):
         return "warn", "proof_pressure"

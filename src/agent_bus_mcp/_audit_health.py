@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -293,7 +294,7 @@ def _sidecars(db, create):
                 io.create(path)
             continue
         io.identity(path)
-        if os.name == "nt":
+        if sys.platform == "win32":
             from . import auth_client
 
             with io.pinned(path.parent):
@@ -343,7 +344,7 @@ def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
             pinned = profile(root, schema.epoch_of(conn))
             check(logs == root / "audit" and str(directory) == pinned["audit_checkpoint_dir"])
             _audit.resume(root / "health", directory)
-            tails = {}
+            tails: dict[str, dict[str, str | int | bool]] = {}
             verify(conn, logs, directory, tails=tails)
             _repair(root, logs, tails)
             report = verify(conn, logs, directory, repair=True)
