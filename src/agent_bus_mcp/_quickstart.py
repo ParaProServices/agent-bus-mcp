@@ -47,7 +47,12 @@ def run(root, opts):
                 started, receipt = _background.start(root, time.perf_counter() + 15)
                 changed |= started
     except ManagedError as exc:
+        notes = getattr(exc, "__notes__", ())
+        if "background_still_running" in notes or "background_state_changed" in notes:
+            changed = True
         failure = dict(v=1, ok=False, changed=changed, error=exc.code)
+        if "background_still_running" in notes:
+            failure["state"] = "starting"
         if exc.code == "service_installed":
             failure["hint"] = "Use agent-bus-server service start for this installed service."
         elif exc.code == "initialization_required":

@@ -192,10 +192,22 @@ def _pipx_owns(launcher):
         if len(raw) > 65536:
             return False
         main = json.loads(raw)["main_package"]
+        apps, app_paths = main["apps"], main["app_paths"]
+        if not (isinstance(apps, list) and isinstance(app_paths, list)):
+            return False
+        names = {os.path.normcase(launcher.name)}
+        if launcher.suffix and launcher.suffix.lower() in _pathext_suffixes():
+            names.add(os.path.normcase(launcher.stem))
+        target = _norm_path(launcher)
         return (
             main["package"] == DIST_NAME and main["include_apps"] is True
-            and launcher.name in main["apps"]
-            and any(Path(row["__Path__"]) == launcher for row in main["app_paths"])
+            and any(isinstance(app, str) and os.path.normcase(app) in names for app in apps)
+            and any(
+                isinstance(row, dict) and isinstance(row.get("__Path__"), str)
+                and Path(row["__Path__"]).is_absolute()
+                and _norm_path(Path(row["__Path__"])) == target
+                for row in app_paths
+            )
         )
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return False

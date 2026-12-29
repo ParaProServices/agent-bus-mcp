@@ -17,6 +17,7 @@ from agent_bus_mcp import (
     _enrollment,
     _identity,
     _listener,
+    _quickstart,
     _service,
     _service_process,
 )
@@ -178,9 +179,168 @@ def test_pipx_requires_receipt_and_exact_launcher_bytes(tmp_path, monkeypatch):
     _identity._verify_launcher(launcher, record)
     if os.name == "nt":
         assert _identity._pipx_launcher_alias(launcher, record)
+        # Windows pipx records unsuffixed app names and may use unnormalized path casing.
+        unsuffixed = dict(
+            main, apps=["agent-bus-server"],
+            app_paths=[{"__Path__": str(launcher).lower()}],
+        )
+        receipt.write_text(json.dumps(dict(main_package=unsuffixed)), encoding="utf-8")
+        assert _identity._pipx_owns(launcher)
+        assert _identity._pipx_launcher_alias(launcher, record)
     io_path.write_bytes(io_path.read_bytes() + b"pass\n")
     if os.name == "nt":
         assert not _identity._pipx_launcher_alias(launcher, record)
     else:
         with pytest.raises(ManagedError, match="record_mismatch"):
             _identity._verify_launcher(launcher, record)
+
+
+def test_pipx_owns_matches_unsuffixed_windows_apps_and_normalized_path(tmp_path, monkeypatch):
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    launcher = (scripts / "agent-bus-server.exe").resolve()
+    launcher.write_bytes(b"exe")
+    receipt = tmp_path / "pipx_metadata.json"
+    non_canonical = str(tmp_path / "Scripts" / "." / ("AGENT-BUS-SERVER.EXE" if os.name == "nt" else "agent-bus-server.exe"))
+    receipt.write_text(
+        json.dumps(dict(main_package=dict(
+            package="agent-bus-server", include_apps=True, apps=["agent-bus-server"],
+            app_paths=[{"__Path__": non_canonical}],
+        ))),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(_identity, "_pathext_suffixes", lambda: (".exe", ""))
+    assert _identity._pipx_owns(launcher)
+
+
+def test_background_child_exit_reports_start_failed_not_port_in_use(spec, monkeypatch):
+    _enrollment.setup(spec, seat="grok", apply=True, offline=True)
+    calls = []
+
+    def fail_preflight(root, bus):
+        calls.append(bus)
+        if len(calls) > 1:
+            raise ManagedError("port_in_use", 1)
+
+    child = SimpleNamespace(pid=4242, poll=lambda: 1)
+    monkeypatch.setattr(_background, "preflight", fail_preflight)
+    monkeypatch.setattr(_background._service_manager, "launch_background", lambda *_: child)
+    failure = run(spec.root, "service", "start", "--background", expected=1)
+    assert failure["error"] == "start_failed" and len(calls) == 1 and not failure["changed"]
+
+
+def _expire_on_launch(monkeypatch, factory):
+    now = [0.0]
+
+    def launch(root, launch_id):
+        child = factory(root, launch_id)
+        now[0] = 2.0
+        return child
+
+    monkeypatch.setattr(_background.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(_background._service_manager, "launch_background", launch)
+
+
+def test_background_start_timeout_stops_launched_child(spec, monkeypatch):
+    _enrollment.setup(spec, seat="grok", apply=True, offline=True)
+    events = []
+
+    class SlowChild:
+        pid = 4343
+
+        def __init__(self):
+            self.code = None
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            events.append("terminate")
+            self.code = -15
+
+        def wait(self, timeout=None):
+            events.append("wait")
+            return self.code
+
+        def kill(self):
+            events.append("kill")
+            self.code = -9
+
+    child = SlowChild()
+    monkeypatch.setattr(_background, "preflight", lambda *_: None)
+    _expire_on_launch(monkeypatch, lambda *_: child)
+    rc, payload = _background.run(spec.root, "start", 1.0)
+    assert rc == 1 and payload["error"] == "start_timeout" and payload["state"] == "stopped"
+    assert payload["changed"] is False and "terminate" in events
+
+
+def test_background_start_timeout_preserves_starting_state_if_child_survives(spec, monkeypatch):
+    _enrollment.setup(spec, seat="grok", apply=True, offline=True)
+    events = []
+
+    class StuckChild:
+        pid = 4444
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            events.append("terminate")
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            raise _background.subprocess.TimeoutExpired(["agent-bus-server"], timeout or 0)
+
+    monkeypatch.setattr(_background, "preflight", lambda *_: None)
+    _expire_on_launch(monkeypatch, lambda *_: StuckChild())
+    rc, payload = _background.run(spec.root, "start", 1.0)
+    assert rc == 1 and payload["error"] == "start_timeout"
+    assert payload["state"] == "starting" and payload["changed"] is True
+    assert events == ["terminate", "kill"]
+    monkeypatch.setattr(_background, "start", lambda *_: (_ for _ in ()).throw(_make_running_timeout()))
+    qs_rc, qs_payload = _quickstart.run(spec.root, {"seats": ["grok"], "apply": True})
+    assert qs_rc == 1 and qs_payload["error"] == "start_timeout"
+    assert qs_payload["changed"] is True and qs_payload["state"] == "starting"
+
+
+def test_background_start_timeout_prefers_graceful_stop_when_receipt_exists(spec, monkeypatch):
+    _enrollment.setup(spec, seat="grok", apply=True, offline=True)
+    root = spec.root
+    request = root / "health/serve.stop.request"
+    events = []
+
+    class ReceiptChild:
+        pid = 4545
+
+        def __init__(self, launch_id):
+            self.code = None
+            self.receipt = {"background_id": launch_id, "pid": self.pid, "instance_id": "c" * 32}
+            io.persist(root / "health/serve.json", self.receipt)
+
+        def poll(self):
+            return self.code
+
+        def wait(self, timeout=None):
+            events.append(("wait", request.exists() and _service._read(request) == self.receipt))
+            io.remove(root / "health/serve.json")
+            self.code = 0
+            return 0
+
+        def terminate(self):
+            events.append(("terminate", True))
+            self.code = -15
+
+    monkeypatch.setattr(_background, "preflight", lambda *_: None)
+    monkeypatch.setattr(_service, "listener_ready", lambda *_: False)
+    _expire_on_launch(monkeypatch, lambda r, lid: ReceiptChild(lid))
+    rc, payload = _background.run(root, "start", 1.0)
+    assert rc == 1 and payload["error"] == "start_timeout" and payload["state"] == "stopped"
+    assert payload["changed"] is False and events == [("wait", True)] and not request.exists()
+
+
+def _make_running_timeout():
+    exc = ManagedError("start_timeout", 1)
+    exc.add_note("background_still_running")
+    return exc

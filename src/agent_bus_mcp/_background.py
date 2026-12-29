@@ -4,7 +4,9 @@
 import errno
 import os
 import secrets
+import subprocess
 import time
+from contextlib import suppress
 
 from . import _listener, _paths, _restore, _service_manager
 from . import _private_io as io
@@ -62,17 +64,69 @@ def bind(bus):
         raise ManagedError("listener_unavailable", Exit.OPERATION) from None
 
 
+def _clean_stopped(root):
+    return (
+        (root / "health/clean_shutdown.json").exists()
+        and not (root / "health/serve.json").exists()
+        and not (root / "health/blocked.json").exists()
+    )
+
+
+def _stop_launched(root, child, launch_id, grace=2.0):
+    """Stop a child launched by this call; prefer graceful stop when it published a receipt."""
+    if child.poll() is not None:
+        return True
+    request = root / "health/serve.stop.request"
+    receipt = None
+    with suppress(OSError, ManagedError):
+        candidate = service._read(root / "health/serve.json")
+        if (candidate and candidate.get("background_id") == launch_id
+                and candidate.get("pid") == getattr(child, "pid", None)):
+            receipt = candidate
+    if receipt is not None:
+        try:
+            io.persist(request, receipt)
+        except (OSError, ManagedError):
+            receipt = None
+        if receipt is not None:
+            with suppress(subprocess.TimeoutExpired, OSError):
+                child.wait(timeout=grace)
+    if child.poll() is None:
+        with suppress(OSError):
+            child.terminate()
+        try:
+            child.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                child.kill()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                child.wait(timeout=1.0)
+    if child.poll() is not None and receipt is not None:
+        with suppress(OSError, ManagedError):
+            if service._read(request) == receipt:
+                io.remove(request)
+    return child.poll() is not None
+
+
 def _await_start(root, profile, child, launch_id, deadline):
-    while time.perf_counter() < deadline:
-        if child.poll() is not None:
-            preflight(root, profile["bus"])
-            raise ManagedError("start_failed", Exit.OPERATION)
-        receipt = service._read(root / "health/serve.json")
-        if receipt and receipt.get("background_id") == launch_id and service.listener_ready(root, profile, receipt):
-            if service._signed_probe(root, profile, receipt, deadline) == "running":
-                return receipt
-        time.sleep(0.05)
-    raise ManagedError("start_timeout", Exit.OPERATION)
+    try:
+        while time.perf_counter() < deadline:
+            if child.poll() is not None:
+                raise ManagedError("start_failed", Exit.OPERATION)
+            receipt = service._read(root / "health/serve.json")
+            if receipt and receipt.get("background_id") == launch_id and service.listener_ready(root, profile, receipt):
+                if service._signed_probe(root, profile, receipt, deadline) == "running":
+                    return receipt
+            time.sleep(0.05)
+        raise ManagedError("start_timeout", Exit.OPERATION)
+    except BaseException as exc:
+        stopped = _stop_launched(root, child, launch_id)
+        if isinstance(exc, ManagedError):
+            if not stopped:
+                exc.add_note("background_still_running")
+            elif not _clean_stopped(root):
+                exc.add_note("background_state_changed")
+        raise
 
 
 def start(root, deadline):
@@ -126,7 +180,23 @@ def run(root, action, deadline):
     profile = profile_at(root)
     changed = False
     if action == "start":
-        changed, receipt = start(root, deadline)
+        try:
+            changed, receipt = start(root, deadline)
+        except ManagedError as exc:
+            notes = getattr(exc, "__notes__", ())
+            if "background_still_running" in notes:
+                return int(exc.exit_code), service.envelope(
+                    action, "starting", epoch=profile["bus_epoch"], error=exc.code, changed=True,
+                )
+            if "background_state_changed" in notes:
+                return int(exc.exit_code), service.envelope(
+                    action, "unavailable", epoch=profile["bus_epoch"], error=exc.code, changed=True,
+                )
+            if exc.code == "start_timeout" and _clean_stopped(root):
+                return int(exc.exit_code), service.envelope(
+                    action, "stopped", epoch=profile["bus_epoch"], error=exc.code, changed=False,
+                )
+            raise
     else:
         receipt = observe(root, profile, deadline)
         if receipt:
