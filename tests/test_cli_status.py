@@ -3,6 +3,8 @@
 
 import json
 import re
+import socket
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,29 @@ from agent_bus_mcp import _background, _enrollment, _service, cli, proxy
 from agent_bus_mcp import _private_io as io
 from agent_bus_mcp._bootstrap import Spec
 from agent_bus_mcp._errors import Exit, ManagedError
+
+
+@contextmanager
+def cli_listener(spec, monkeypatch, *, fault=None):
+    """Match every client connect to a protocol exchange, even on a shared loopback."""
+    with listener(spec, monkeypatch, fault=fault) as (_, peer), monkeypatch.context() as context:
+        target = peer.sock.getsockname()
+        attempts = []
+        connect = socket.socket.connect
+
+        def record(sock, address):
+            attempts.append(address)
+            return connect(sock, address)
+
+        def exchanges():
+            # Unrelated TCP opens can leave empty logs. A CLI open without a request
+            # must still fail, as must any unexpected request or destination.
+            requests = [events for events in peer.connections if events]
+            assert attempts == [target] * len(requests)
+            return requests
+
+        context.setattr(socket.socket, "connect", record)
+        yield peer, exchanges
 
 
 @pytest.fixture
@@ -123,18 +148,18 @@ def test_offline_config_has_explicit_seat_and_only_public_fields(home, monkeypat
 
 
 def test_proxy_json_preserves_proof_and_required_grants(spec, monkeypatch):
-    with listener(spec, monkeypatch) as (_, peer):
+    with cli_listener(spec, monkeypatch) as (peer, exchanges):
         peer.tools = list(proxy.MANDATORY)
         for anchor in ("", "reviewer"):
             monkeypatch.setenv("AGENT_BUS_SEAT", anchor)
             failure = run(spec.root, "proxy", "--check", "--seat", SEAT, expected=2)
             assert failure == dict(v=1, ok=False, changed=False, error="anchor_mismatch")
-        assert not peer.connections
+        assert not exchanges()
         monkeypatch.setenv("AGENT_BUS_SEAT", SEAT)
         assert run(spec.root, "proxy", "--check") == dict(v=1, ok=True, ready=True, seat=SEAT, changed=False)
         peer.tools = ["whoami"]
         assert run(spec.root, "proxy", "--check", expected=2)["error"] == "grant_insufficient"
-    assert peer.connections == [["proof", "whoami", "tools/list"]] * 2
+    assert exchanges() == [["proof", "whoami", "tools/list"]] * 2
     assert _run_cli(["proxy", "--json"]) == (2, "", "usage_error\n")
 
 
