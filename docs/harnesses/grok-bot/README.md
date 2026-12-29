@@ -164,7 +164,7 @@ session before use. Seat names distinguish senders within a shared account.
 Use separate trust boundaries for mutually untrusted users.
 
 For a bus on a different computer, use only an operator-provisioned, authenticated
-HTTPS endpoint for the [restricted facade](../../../README.md#external-agent-facade-tools-facade-scope--7-default--1-opt-in-tool-v02)
+HTTPS endpoint for the [restricted facade](../../tools.md#external-agent-facade-tools-facade-scope--7-default--1-opt-in-tool-v02)
 with a dedicated external identity and narrowly allowed recipients and channels.
 Choose **Remote HTTPS** and have the operator configure authentication through
 the connector's protected credential settings. Verify `whoami` reports `scope`

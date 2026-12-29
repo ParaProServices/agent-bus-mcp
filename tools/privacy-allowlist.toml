@@ -31,7 +31,7 @@ reviewer = "public-baseline-v030"
 [[allow]]
 rule = "nonpublic_dns"
 token_sha256 = "e52226005623e20d686114932869f6d46eb426a89257e6036f319cedc8fba58c"
-scope = "README.md"
+scope = "docs/environment.md"
 reason = "Documentation reference to local env credential file name"
 reviewer = "public-baseline-v030"
 

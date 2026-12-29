@@ -60,7 +60,7 @@ since 0.3.0.
   Windows Task Scheduler ([#78](https://github.com/ParaProServices/agent-bus-mcp/pull/78)).
 - `doctor` also checks the service and the new watcher. `admin restore` accepts a `--disposition` file
   ([#78](https://github.com/ParaProServices/agent-bus-mcp/pull/78)).
-- One plugin for Claude Code and Codex, with six skills
+- One plugin for Claude Code, Codex and Grok, with six skills
   ([#76](https://github.com/ParaProServices/agent-bus-mcp/pull/76)).
 - `hook` and `spool` give the hooks of several agent programs message IDs and counts, never message text
   ([#76](https://github.com/ParaProServices/agent-bus-mcp/pull/76)).
