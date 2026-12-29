@@ -62,6 +62,7 @@ RELAY_FILES = (
     "tools/protected_gate.py",
     "tools/run_matrix.py",
     "tools/quality.py",
+    "tools/verify_hygiene.py",
     "tools/_archive.py",
     "tools/requirements-uv0580.lock",
     "tests/conftest.py",
@@ -346,7 +347,8 @@ def scan(folder, custody, relay):
         shutil.copyfile(ROOT / name, relay / name)
     (relay / "tests/contracts").mkdir(parents=True, exist_ok=True)
     (relay / DELTA).write_bytes(files[DELTA])
-    Path(os.environ["GITHUB_OUTPUT"]).open("a").write("identity=" + seal(relay) + "\n")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        output.write("identity=" + seal(relay) + "\n")
 
 
 def junit(path):

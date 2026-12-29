@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,8 @@ from . import (
     _schema,
     _write_admission,
 )
-from ._errors import ManagedError
+from ._errors import Exit, ManagedError
+from ._wire import PerfDeadline
 from ._wire import unwrap_tool_response as _unwrap
 
 __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scrub_serve_env"]
@@ -33,8 +35,9 @@ __all__ = ["run_admin", "run_client", "run_init", "run_serve", "run_setup", "scr
 _PROXY_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
 _REFUSALS = frozenset({
     "unauthorized", "forbidden", "forbidden_read", "forbidden_sender", "forbidden_tool",
-    "from_agent_mismatch", "invalid_seat", "invalid_agent", "credential_shape",
-    "malformed_identity", "reserved_sender", "invalid_params",
+    "forbidden_channel", "from_agent_mismatch", "agent_mismatch", "seat_mismatch", "invalid_seat",
+    "invalid_agent", "credential_shape", "malformed_identity", "reserved_sender",
+    "reserved_principal", "invalid_params",
 })
 
 
@@ -155,20 +158,21 @@ def run_admin(root: Path, sub: str, opts: dict[str, Any]) -> tuple[int, dict[str
     raise ManagedError("unknown_admin_command", 2)
 
 
-def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None) -> int:
-    from . import _tether
+def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor_pid=None, supervisor_birth=None, launch_id=None) -> int:
+    from . import _background, _tether
 
     scrub_serve_env()
     _configure_serve_logging()
     with _private_io.pinned(root):
         profile = _private_io.read(root / "profile.json")
-        if _schema.preflight(root / "bus.db") != 1:
+        if _schema.preflight(root / "bus.db") != _schema.SCHEMA_VERSION:
             raise ManagedError("schema_invalid", 2)
         with _schema.inspect(root / "bus.db") as conn:
+            _schema.validate(conn, True)
             _paths.validate(profile, root, _schema.epoch_of(conn))
         if not profile.get("seats"):
             raise ManagedError("no_live_keys", 2)
-    sock = _listener.bind_listener(profile["bus"], backlog=32)
+    sock = _background.bind(profile["bus"])
     bound = _listener.bound_authority(sock)
     host, port = _listener.parse_authority(bound)
     admission = _h11_admission.Admission(_h11_admission.AdmissionPolicy(expected_host=bound.encode("ascii")))
@@ -176,6 +180,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
     receipt_path = root / "health/serve.json"
     bus = None
     receipt_cleared = False
+    start_lock = None
 
     def clear_receipt():
         nonlocal receipt_cleared
@@ -184,9 +189,11 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
         receipt_cleared = True
 
     try:
+        start_lock = _private_io.lease(root / ".serve_starting.lock")
         with _write_admission._managed_context(policy):
-            from . import auth_server as auth
             from . import server as srv
+            from .auth_client import BusAuthConfigError
+
             try:
                 cfg = srv.resolve_server_config(
                     host=host, port=port, db_path=root / "bus.db", auth_keys_path=root / "auth/auth_keys.json",
@@ -194,7 +201,7 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
                     broadcast_inboxes=profile["broadcast_inboxes"], read_byte_budget=profile["read_byte_budget"],
                 )
                 bus = srv._build_instance_from_config(cfg)
-            except auth.BusAuthConfigError as exc:
+            except BusAuthConfigError as exc:
                 raise ManagedError("auth_config_invalid", 2) from exc
         _configure_serve_logging()
         if policy.stopped.is_set():
@@ -217,7 +224,13 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
             instance_id=policy.proof_drops.instance_id, supervisor_pid=supervisor_pid,
             supervisor_birth=supervisor_birth,
         )
+        if launch_id is not None:
+            receipt["background_id"] = launch_id
         _private_io.persist(receipt_path, receipt)
+        if launch_id is not None:
+            _background._cleanup_launched(root, launch_id)
+        start_lock.close()
+        start_lock = None
 
         def shutdown():
             clear_receipt()
@@ -225,9 +238,12 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 
         return _listener.serve_managed(
             app, admission, sock, timeout_keep_alive=30, backlog=32, on_lifespan_shutdown=shutdown,
-            stop_binding=(root, receipt) if os.name == "nt" and supervisor_pid is not None else None,
+            stop_binding=(root, receipt) if launch_id or (os.name == "nt" and supervisor_pid is not None) else None,
         )
     finally:
+        if start_lock is not None:
+            with suppress(OSError):
+                start_lock.close()
         if not receipt_cleared:
             if bus is not None:
                 clear_receipt()
@@ -241,8 +257,11 @@ def run_serve(root: Path, audit_checkpoint_dir: str | None = None, *, supervisor
 def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[str, str, dict[str, Any]]:
     for val in (
         opts.get("subject"),
+        opts.get("query"),
         text if cmd in ("send", "complete") else None,
         opts.get("thread"),
+        opts.get("from"),
+        opts.get("to"),
         opts.get("idempotency_key"),
         opts.get("status"),
     ):
@@ -258,6 +277,21 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
         return "seat", "get_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "read":
         return "seat", "read_inbox", {"agent": seat, "since_id": opts.get("since_id", 0), "limit": opts.get("limit", 50), "peek": bool(opts.get("peek"))}
+    if cmd == "search":
+        args = {"query": opts["query"], "agent": seat}
+        if opts.get("thread") is not None:
+            args["thread"] = opts["thread"]
+        if opts.get("from") is not None:
+            args["from_agent"] = opts["from"]
+        if opts.get("to") is not None:
+            args["to_agent"] = opts["to"]
+        if opts.get("unread_only"):
+            args["unread_only"] = True
+        if opts.get("headers_only"):
+            args["headers_only"] = True
+        if opts.get("limit") is not None:
+            args["limit"] = opts["limit"]
+        return "seat", "search_messages", args
     if cmd == "ack":
         return "seat", "ack_message", {"agent": seat, "message_id": opts["id"]}
     if cmd == "complete":
@@ -275,18 +309,75 @@ def _tool_spec(cmd: str, seat: str, opts: dict[str, Any], text: str) -> tuple[st
     raise ManagedError("unknown_command", 2)
 
 
-def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str) -> tuple[int, dict[str, Any]]:
+def _redact_search_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact credential-shaped text in returned CLI search results."""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return payload
+    sanitized: list[Any] = []
+    for item in msgs:
+        if not isinstance(item, dict):
+            sanitized.append(item)
+            continue
+        copy = dict(item)
+        redacted: list[str] = []
+        for field in ("subject", "body", "result", "thread"):
+            val = copy.get(field)
+            if isinstance(val, str) and val:
+                kind = _credentials.credential_shape(val)
+                if kind is not None:
+                    copy[field] = f"[redacted:{kind}]"
+                    redacted.append(field)
+        if redacted:
+            copy["redacted_fields"] = redacted
+        sanitized.append(copy)
+    return {**payload, "messages": sanitized}
+
+
+def _wait_for_ids(root, seat, opts, launch):
+    """Bounded interactive wait, without a watcher log, extra role or acknowledgement."""
+    from . import _watch_worker
+
+    deadline = PerfDeadline((launch if launch is not None else time.perf_counter()) + opts["timeout"])
+    args = dict(agent=seat, since_id=-1, limit=200)
+    interval = opts.get("poll_ms", 1000) / 1000
+    try:
+        with _managed_http.ManagedClient(
+            root, seat, required={"read_inbox_ids"}, verify_registry_snapshot=True,
+        ) as client:
+            while True:
+                deadline.remaining()
+                reply = _watch_worker.rpc(client, "read_inbox_ids", args, deadline, None)
+                ids, _, _, _ = _watch_worker._page(reply, seat, -1, False)
+                if ids:
+                    return 0, dict(v=1, ok=True, changed=False, ids=ids, seat=seat)
+                time.sleep(min(interval, deadline.remaining()))
+    except TimeoutError:
+        raise ManagedError("wait_timeout", Exit.OPERATION) from None
+    except ManagedError as exc:
+        if exc.code == "request_timeout" and time.perf_counter() >= deadline.end:
+            raise ManagedError("wait_timeout", Exit.OPERATION) from None
+        raise
+
+
+def run_client(root: Path, cmd: str, opts: dict[str, Any], stdin_text: str, *, launch=None) -> tuple[int, dict[str, Any]]:
     env_seat = os.environ.get("AGENT_BUS_SEAT")
     seat = str(opts.get("seat") or env_seat or "")
     if not env_seat or seat != env_seat:
         raise ManagedError("anchor_mismatch", 2)
     _paths.seat_name(seat)
+    if cmd == "exit-wake" and "timeout" in opts:
+        if _credentials.credential_shape(seat):
+            raise ManagedError("credential_shape", Exit.REFUSED)
+        return _wait_for_ids(root, seat, opts, launch)
     role, tool, args = _tool_spec(cmd, seat, opts, stdin_text)
     with _managed_http.ManagedClient(root, seat, role=role) as client:
         raw = client.request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
     payload = _unwrap(raw)
     payload["v"] = 1
     if payload.get("ok") is True:
+        if cmd == "search":
+            payload = _redact_search_payload(payload)
         return 0, payload
     err = str(payload.get("error", ""))
     return (2 if err in _REFUSALS or "invalid" in err or "unauthorized" in err else 1), payload

@@ -26,7 +26,37 @@ _SHOW = (
     "ConditionResult,ActiveEnterTimestampMonotonic,NeedDaemonReload,FragmentPath,DropInPaths,"
     "ExecStart,WorkingDirectory,KillMode,TimeoutStopUSec,Restart"
 )
+if sys.platform == "win32":
+    _RUN_FLAGS = subprocess.CREATE_NO_WINDOW
+else:
+    _RUN_FLAGS = 0
+
 _MANAGER = {"win32": "schtasks.exe", "linux": "systemctl", "darwin": "launchctl"}
+
+
+def _posix_uid() -> int:
+    if sys.platform == "win32":
+        raise ManagedError("service_backend_unavailable")
+    return os.getuid()
+
+
+def launch_background(root, launch_id):
+    """Run this installation once, detached from the caller and its stdio."""
+    keep = {
+        "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT",
+        "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+    }
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NO_WINDOW
+    return subprocess.Popen(
+        [sys.executable, "-I", "-m", "agent_bus_mcp.cli", "service", "_background",
+         "--state-root", str(root), "--launch-id", launch_id],
+        cwd=root, env=env, close_fds=True, start_new_session=os.name != "nt",
+        creationflags=flags,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
 
 
 def _unit_quote(value):
@@ -80,11 +110,15 @@ def _task_digest(data):
             "AllowStartOnDemand": "true", "RunOnlyIfIdle": "false", "WakeToRun": "false",
         }
         for element in list(settings):
-            if element.tag == "Enabled" or defaults.get(element.tag, object()) == element.text:
-                settings.remove(element)
-            elif element.tag == "IdleSettings" and {
-                child.tag: child.text for child in element
-            } == {"StopOnIdleEnd": "true", "RestartOnIdle": "false"}:
+            if (
+                element.tag == "Enabled"
+                or defaults.get(element.tag, object()) == element.text
+                or (
+                    element.tag == "IdleSettings"
+                    and {child.tag: child.text for child in element}
+                    == {"StopOnIdleEnd": "true", "RestartOnIdle": "false"}
+                )
+            ):
                 settings.remove(element)
     principal = root.find("Principals/Principal")
     if principal is not None and principal.find("RunLevel") is None:
@@ -126,10 +160,10 @@ class Manager:
         self.directory = root / "services"
         self.platform = platform or sys.platform
         self.deadline = deadline
-        program = _MANAGER.get(self.platform)
+        self.executable: str | None
         if self.platform == "win32":
-            system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-            self.executable = str(system / program)
+            system = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+            self.executable = str(system / _MANAGER["win32"])
             self.shell = str(system / "WindowsPowerShell/v1.0/powershell.exe")
             base = rf"\AgentBusServer\serve-{slug}-{suffix}"
             self.objects = [Object(base, "main", None), Object(
@@ -137,14 +171,14 @@ class Manager:
             )]
         elif self.platform == "darwin":
             self.executable = "/bin/launchctl"
-            self.domain = f"gui/{os.getuid()}"
+            self.domain = f"gui/{_posix_uid()}"
             base = f"io.paraproservices.agent-bus-server.{slug}.{suffix}"
             directory = Path.home() / "Library/LaunchAgents"
             self.objects = [Object(name, kind, directory / f"{name}.plist") for name, kind in (
                 (base, "main"), (f"{base}.health", "companion_timer"),
             )]
         elif self.platform == "linux":
-            self.executable = shutil.which(program, path="/usr/bin:/bin")
+            self.executable = shutil.which(_MANAGER["linux"], path="/usr/bin:/bin")
             self.busctl = shutil.which("busctl", path="/usr/bin:/bin")
             base = f"agent-bus-server-{slug}-{suffix}"
             directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
@@ -164,7 +198,7 @@ class Manager:
             return subprocess.run(
                 args, capture_output=True, text=True, errors="replace", encoding="utf-8",
                 timeout=remaining, check=False, env=env,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                creationflags=_RUN_FLAGS,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ManagedError("service_backend_unavailable") from exc
@@ -245,7 +279,7 @@ class Manager:
         if obj.path.is_symlink():
             raise ManagedError("service_foreign_conflict", 5)
         info = obj.path.stat()
-        if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+        if info.st_uid not in (0, _posix_uid()) or info.st_mode & 0o022:
             raise ManagedError("service_foreign_conflict", 5)
         return obj.path.read_bytes()
 

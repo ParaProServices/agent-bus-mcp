@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -154,7 +155,9 @@ def verify(conn, logs, directory, *, repair=False, tails=None, health_root=None)
     root = health_root or Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent / "health"
     from ._schema import validate
 
-    validate(conn, True)
+    uv = conn.execute("PRAGMA user_version").fetchone()[0]
+    check(uv in schema.MANAGED_VERSIONS, "unsupported schema")
+    validate(conn, uv)
     io.reserve(root, logs, directory)
     anchor = io.read(root / "audit-anchor.json")
     seg.validate_anchor(anchor, schema.epoch_of(conn))
@@ -293,7 +296,7 @@ def _sidecars(db, create):
                 io.create(path)
             continue
         io.identity(path)
-        if os.name == "nt":
+        if sys.platform == "win32":
             from . import auth_client
 
             with io.pinned(path.parent):
@@ -306,13 +309,20 @@ def _sidecars(db, create):
 
 def _recover_wal(db):
     _sidecars(db, False)
-    check(schema.preflight(db) == 1)
+    check(schema.preflight(db) in schema.MANAGED_VERSIONS)
     _sidecars(db, True)
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
         check(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0, "bus_busy")
         _sidecars(db, False)
     _sidecars(db, True)
-    check(schema.preflight(db) == 1)
+    check(schema.preflight(db) in schema.MANAGED_VERSIONS)
+
+
+def settle_wal(db):
+    """Fold a stopped store's leftover WAL into bus.db; the last close drops the sidecars."""
+    _recover_wal(db)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
+        conn.execute("SELECT count(*) FROM sqlite_schema").fetchone()
 
 
 def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
@@ -323,7 +333,7 @@ def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
         from .auth_client import BusAuthConfigError
 
         try:
-            check(schema.preflight(db) == 1)
+            check(schema.preflight(db) in schema.MANAGED_VERSIONS)
         except BusAuthConfigError:
             if os.name != "nt":
                 raise
@@ -343,7 +353,7 @@ def reconcile(db, logs, *, checkpoint_dir=None, apply=False):
             pinned = profile(root, schema.epoch_of(conn))
             check(logs == root / "audit" and str(directory) == pinned["audit_checkpoint_dir"])
             _audit.resume(root / "health", directory)
-            tails = {}
+            tails: dict[str, dict[str, str | int | bool]] = {}
             verify(conn, logs, directory, tails=tails)
             _repair(root, logs, tails)
             report = verify(conn, logs, directory, repair=True)

@@ -1,7 +1,7 @@
 # Agent Bus
 
 Agent Bus provides six skills for working with a directed message inbox on a
-local bus. Claude Code also gets Stop and idle-wake hooks. Codex starts a
+local bus. Claude Code also gets Stop and idle-wake hooks. Codex and Grok start a
 managed MCP proxy over stdio.
 
 ## Set up a seat
@@ -73,6 +73,19 @@ Launch Codex with the assigned `AGENT_BUS_SEAT` and the installed
 `agent-bus-server proxy --profile default` over stdio. Use `bus-inbox` to list
 message IDs and fetch a selected message. If you want lifecycle hooks in Codex,
 configure and review them manually for that host.
+
+## Use with Grok Bot
+
+On the Bot's computer, start or join the approved `default` profile. For a new
+local pair use `agent-bus-server quickstart --seats grok,reviewer --apply`.
+The staged `grok-plugin/` loads the six skills and a Command server for the
+explicit seat `grok`. It includes no hook scripts. Use `bus-setup` for a full
+session and `whoami` to confirm the seat before sending or reading.
+
+For a custom connector, use `agent-bus-server mcp-config --seat grok`. Give
+each concurrent session its own enrolled seat and server environment. The
+[Grok Bot guide](https://github.com/ParaProServices/agent-bus-mcp/blob/main/docs/harnesses/grok-bot/README.md)
+includes the shell-only workflow and restricted remote access.
 
 ## Network and security
 

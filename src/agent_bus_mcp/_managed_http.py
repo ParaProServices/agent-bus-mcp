@@ -19,7 +19,7 @@ from . import _paths as paths
 from . import _private_io as io
 from . import _proof, auth_client
 from . import _wire as wire
-from ._errors import Exit, ManagedError, check
+from ._errors import Exit, ManagedError, check, require_present
 from ._wire import Deadline, PerfDeadline
 
 __all__ = ["ManagedClient", "Deadline", "PROXY_TOOLS"]
@@ -446,7 +446,9 @@ class ManagedClient:
         self.role = "seat" if role in ("interactive", "cli") else role
         self.required = frozenset(required)
         self.lock = threading.RLock()
-        self.connection = None
+        self.connection: _Connection | None = None
+        self.credentials: _Credentials | None
+        self.grants: frozenset[str]
         self.last_proof_instance = None
         self.verify_registry_snapshot = verify_registry_snapshot
         self.abort = abort_controller
@@ -484,18 +486,17 @@ class ManagedClient:
         return creds
 
     def _bound(self):
-        conn = self.connection
-        check(
-            self.state in ("proven", "ready") and conn.identity() == self.proof[0], "socket_changed"
-        )
-        creds = self.credentials
-        check((creds.kid, creds.generation, creds.epoch) == (*self.proof[1:3], self.proof[4]))
+        conn = require_present(self.connection, "socket_changed")
+        proof = require_present(self.proof, "socket_changed")
+        check(self.state in ("proven", "ready") and conn.identity() == proof[0], "socket_changed")
+        creds = require_present(self.credentials, _INCOHERENT)
+        check((creds.kid, creds.generation, creds.epoch) == (*proof[1:3], proof[4]))
         return conn.original
 
     def _send(self, body, request_id, deadline, *, readiness=False, version=None):
         check_abort(self.abort)
         check(self.state == ("proven" if readiness else "ready"))
-        creds = self.credentials
+        creds = require_present(self.credentials, _INCOHERENT)
         if self._snapshot(deadline) != creds:
             raise _Failure(_INCOHERENT)
         sock = self._bound()
@@ -631,7 +632,7 @@ class ManagedClient:
             raise _Failure("grant_insufficient")
         self.state = "ready"
         if frame is None:
-            return dict(self.identity)
+            return dict(require_present(self.identity, "whoami_mismatch"))
         return self._send(body, frame.get("id"), deadline, version=version)
 
     def request(

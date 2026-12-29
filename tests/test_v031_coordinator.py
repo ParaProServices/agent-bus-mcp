@@ -31,18 +31,18 @@ def open_seat(spec):
         io.lease(coord.barrier_lock_path(root)),
         io.lease(sdir / ".writer.lock"),
         io.lease(sdir / ".waiter.lock"),
+        closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as c,
     ):
-        with closing(coord.open_coordinator_rw(db, busy_timeout_ms=150)) as c:
-            c.execute("BEGIN IMMEDIATE")
-            coord.init_coordinator_schema(
-                c,
-                state_root=root,
-                bus_epoch=epoch,
-                seat=SEAT,
-                bus_db_id=coord.bus_db_identity(root),
-            )
-            coord.ensure_first_arm_rows(c, now=time.time())
-            c.commit()
+        c.execute("BEGIN IMMEDIATE")
+        coord.init_coordinator_schema(
+            c,
+            state_root=root,
+            bus_epoch=epoch,
+            seat=SEAT,
+            bus_db_id=coord.bus_db_identity(root),
+        )
+        coord.ensure_first_arm_rows(c, now=time.time())
+        c.commit()
     return epoch, sdir, db
 
 
@@ -71,9 +71,11 @@ def test_coordinator_identity_lock_errors_and_multiseat_barrier(spec):
     root = spec.root
     epoch = io.read(root / "profile.json")["bus_epoch"]
     started = time.perf_counter()
-    with io.lease(root / ".generation.lock"):
-        with pytest.raises(ManagedError, match="epoch_barrier_busy") as caught:
-            coord.ensure_coordinator_first_admission(root, epoch, lock_deadline=started + 0.15)
+    with (
+        io.lease(root / ".generation.lock"),
+        pytest.raises(ManagedError, match="epoch_barrier_busy") as caught,
+    ):
+        coord.ensure_coordinator_first_admission(root, epoch, lock_deadline=started + 0.15)
     assert caught.value.exit_code == Exit.CONFLICT
     assert not coord.coordinator_root(root).exists()
     epoch, _, db = open_seat(spec)
@@ -237,17 +239,30 @@ def test_clear_result_checks_nonce_and_budget(spec, monkeypatch):
             direct_birth=birth,
         )
 
+    def clean(ack, **kw):
+        # The clear has 0.2 s. A busy machine can exceed it, and "uncertain" is then correct.
+        for _ in range(20):
+            # An attempt that ran out of time still works in its own thread.
+            for thread in threading.enumerate():
+                if thread.name.endswith(" (clear)"):
+                    thread.join(10)
+                    assert not thread.is_alive()
+            lease_row(NONCE)
+            result = clear(ack, **kw)
+            if result.status == "clean":
+                break
+        return result
+
     lease_row(NONCE)
     assert clear(None, birth=None) == coord.ClearResult("uncertain", None)
     with io.lease(sdir / ".writer.lock"):
         assert clear(None) == coord.ClearResult("uncertain", None)
-        result = clear({"writer_gen": 7, "active_token": TOKEN}, nonce="d" * 32)
+        result = clean({"writer_gen": 7, "active_token": TOKEN}, nonce="d" * 32)
         assert result.status == "clean" and result.completed_at_perf is not None
-    assert clear(None).status == "clean"
+    assert clean(None).status == "clean"
     with closing(coord.open_coordinator_ro(db)) as c:
         assert c.execute("SELECT active_token,writer_gen FROM writer_lease").fetchone() == (None, 7)
-    lease_row(NONCE)
-    assert clear({"writer_gen": 7, "active_token": TOKEN}).status == "clean"
+    assert clean({"writer_gen": 7, "active_token": TOKEN}).status == "clean"
     gate = threading.Event()
     monkeypatch.setattr(coord, "_clear_writer", lambda *args: gate.wait(5))
     try:

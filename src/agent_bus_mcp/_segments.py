@@ -44,7 +44,7 @@ def check_row(row, number, previous):
 
 def history(root, directory, *, detached=False):
     ledger = directory / "checkpoints.jsonl"
-    rows = []
+    rows: list[dict[str, str | int]] = []
     digest = ZERO
     with io.stream(ledger) as f:
         for line in f:

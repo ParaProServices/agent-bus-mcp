@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from typing import Any
 
 from agent_bus_mcp import _write_admission
 from agent_bus_mcp._bus import provider
 from agent_bus_mcp._bus.identity import SEAT_NAME_RE
+from agent_bus_mcp._bus.storage import BusStorage
 
 
 def _unread_warn_seconds_from_env() -> int:
@@ -37,7 +39,9 @@ PRESENCE_STATUS_MAX_SECONDS = 43_200
 DARK_READER_SENDER = "agent-bus"
 
 
-class BusPresence:
+class BusPresence(BusStorage):
+    broadcast_inboxes: frozenset[str]
+
     def _touch(
         self,
         agent: str | None,
@@ -84,14 +88,13 @@ class BusPresence:
                 raise
             err_name = type(exc).__name__
         if err_name is not None:
-            try:
+            # never fail a committed write on logging error
+            with contextlib.suppress(Exception):
                 provider.auth_server()._LOGGER.warning(
                     "post-commit presence touch for %r failed (%s)",
                     agent,
                     err_name,
                 )
-            except Exception:  # never fail a committed write on logging error
-                pass
 
     @staticmethod
     def _live_status(

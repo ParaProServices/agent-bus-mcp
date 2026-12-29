@@ -16,6 +16,7 @@ from agent_bus_mcp import _audit_health as health
 from agent_bus_mcp import _private_io as private
 from agent_bus_mcp import _segments as seg
 from agent_bus_mcp import _write_admission as wa
+from agent_bus_mcp._errors import ManagedError
 
 
 def recover(spec):
@@ -63,11 +64,87 @@ def test_latched_matrix(spec):
         assert set(ARGS) == wa.MUTATING_TOOLS
         for name in ARGS:
             assert call(bus, name) == BLOCKED
+        assert before == snapshot(bus)
         for name in READS:
-            before = snapshot(bus)
-        assert call(bus, name).get("ok", True)
+            assert call(bus, name).get("ok", True), name
+            assert before == snapshot(bus), name
         assert call(bus, "tools/list")
         assert before == snapshot(bus)
+
+
+@pytest.mark.parametrize("name", ["acquire_lease", "renew_lease", "release_lease"])
+def test_blocked_store_refuses_lease_writes(spec, name):
+    initialized(spec)
+    with serve(spec) as bus:
+        seed(bus)
+        bus.write_admission.fail("test", OSError())
+        before = snapshot(bus)
+        reply = call(bus, name)
+        assert snapshot(bus) == before
+        assert reply == BLOCKED
+
+
+def test_mutating_tools_match_observed_writes(spec):
+    """Classify every registered tool by what it writes, not by a hand-kept list."""
+
+    def state(bus):
+        return [line for line in snapshot(bus) if "auth_audit" not in line]
+
+    initialized(spec)
+    observed = set()
+    with serve(spec) as bus:
+        assert set(ARGS) | set(READS) == set(bus.tools), "a new tool needs fixture arguments"
+        seed(bus)
+        # An expired lease makes a read tool that sweeps as a side effect visible here.
+        call(bus, "acquire_lease", path="src/expired.py")
+        with bus._conn() as conn:
+            conn.execute("UPDATE file_leases SET expires_at=1 WHERE path_fold='src/expired.py'")
+        for name in [*READS, *ARGS]:
+            before = state(bus)
+            assert call(bus, name).get("ok", True), name
+            if state(bus) != before:
+                observed.add(name)
+    assert observed <= wa.MUTATING_TOOLS
+
+
+@pytest.mark.parametrize("name, overrides, error", [
+    ("acquire_lease", dict(path="../up"), "invalid_path"),
+    ("acquire_lease", dict(ttl_seconds=1), "invalid_ttl"),
+    ("acquire_lease", dict(reason="ghp_" + "A" * 36), "credential-shaped"),
+    ("acquire_lease", dict(path="src/", agent="seat-b", caller="seat-b"), "lease_conflict"),
+    ("renew_lease", dict(lease_id=0), "invalid_lease_id"),
+    ("renew_lease", dict(ttl_seconds=1), "invalid_ttl"),
+    ("renew_lease", dict(lease_id=99), "lease_not_found_or_expired"),
+    ("renew_lease", dict(agent="seat-b", caller="seat-b"), "forbidden_lease_renew"),
+    ("release_lease", dict(lease_id=None), "lease_id_or_path_required"),
+    ("release_lease", dict(lease_id=0), "invalid_lease_id"),
+    ("release_lease", dict(lease_id=None, path="/abs"), "invalid_path"),
+    ("release_lease", dict(lease_id=99), "lease_not_found_or_expired"),
+    ("release_lease", dict(reason="ghp_" + "A" * 36), "credential-shaped"),
+    ("release_lease", dict(agent="seat-b", caller="seat-b"), "forbidden_lease_release"),
+])
+def test_managed_lease_refusals_are_answered_and_audited(spec, name, overrides, error):
+    initialized(spec)
+    with serve(spec) as bus:
+        seed(bus)
+        with bus._conn() as conn:
+            floor = health.max_id(conn)
+        reply = call(bus, name, **overrides)
+        assert reply["ok"] is False and error in reply["error"]
+        with bus._conn() as conn:
+            rows = conn.execute("SELECT tool,auth_result FROM auth_audit WHERE id>?", (floor,)).fetchall()
+        assert [row[0] for row in rows] == [name] and rows[0][1] != "ok"
+        assert not bus.write_admission.stopped.is_set()
+
+
+def test_managed_lease_quota_refusal_is_answered_and_audited(spec, monkeypatch):
+    from agent_bus_mcp._bus.tools import leases
+
+    initialized(spec)
+    monkeypatch.setattr(leases, "LEASE_MAX_ACTIVE_PER_SEAT", 1)
+    with serve(spec) as bus:
+        seed(bus)
+        assert call(bus, "acquire_lease")["error"] == "lease_quota_exceeded"
 
 
 @pytest.mark.parametrize("name", ["read_inbox_ids", "read_inbox_status"])
@@ -114,7 +191,7 @@ def test_bootstrap_and_upgrade_first_serve(spec):
 
 def test_reserve_edges(monkeypatch, capsys):
     for free in (0, 2**28 - 1, 2**28, 2**28 + 1, 2**30 - 1, 2**30, 2**30 + 1, None):
-        monkeypatch.setattr(private.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+        monkeypatch.setattr(private.shutil, "disk_usage", lambda _, free=free: SimpleNamespace(free=free))
         if free is None or free <= 2**28:
             with pytest.raises(ValueError):
                 private.reserve(Path.cwd())
@@ -164,7 +241,7 @@ if __name__ == "__main__":
         fault = sys.argv[3]
         if fault == "wrap":
             with live._conn() as anchor:
-                for i in range(4):
+                for _ in range(4):
                     assert call(live, body="x" * 60000)["ok"]
                 assert anchor.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0] == 0
                 assert call(live, "ping")["ok"]
@@ -381,6 +458,18 @@ def test_recover_wrapped_crash(spec):
             assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5
 
 
+def read_while_replaced(path):
+    """Read a file that the server replaces; retry only when a replacement got in between."""
+    for _ in range(20):
+        try:
+            return private.read(path)
+        except ManagedError as exc:
+            if exc.code not in ("unstable read", "unstable handle"):
+                raise
+        time.sleep(0.005)
+    return private.read(path)
+
+
 def test_health_refresh_and_alarm_loss(spec, monkeypatch, capsys):
     initialized(spec)
     assert _audit.PROOF_INTERVAL == 60
@@ -388,16 +477,16 @@ def test_health_refresh_and_alarm_loss(spec, monkeypatch, capsys):
     with serve(spec, admission=SimpleNamespace(by_peer={1: 1})) as bus:
         policy = bus.write_admission
         path = spec.root / "health/proof.json"
-        start = private.read(path)
+        start = read_while_replaced(path)
         assert start["generation"] >= 1 and start["active_connections"] == 1
         policy.proof_drops.record("rate")
         policy.proof_drops("internal")
         policy.admission.by_peer.clear()
-        base = private.read(path)["generation"]
+        base = read_while_replaced(path)["generation"]
         end = time.monotonic() + 3
         while time.monotonic() < end:
             time.sleep(0.02)
-            data = private.read(path)
+            data = read_while_replaced(path)
             if data["generation"] >= base + 2:
                 break
         assert (

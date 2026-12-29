@@ -2,7 +2,7 @@
 
 The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 
-## Core bus tools (`bus` scope and unkeyed loopback mode — 13 tools)
+## Core bus tools (`bus` scope and unkeyed loopback mode — 18 tools)
 
 | Tool | Purpose |
 | --- | --- |
@@ -19,6 +19,14 @@ The server exposes a scope-filtered tool registry over Streamable HTTP (`/mcp`).
 | `read_inbox_status` | ID-only status check: returns `acked`/`done` flags for up to 200 message IDs with zero text. |
 | `read_broadcast_wake_ids` | ID-only urgent broadcast surface: returns IDs and timestamps of wake-eligible broadcast rows with zero text. |
 | `read_broadcast_headers` | Read header metadata (`id`, `to_agent`, `ts`, `thread`, `subject` — no body) of a broadcast inbox without modifying presence. |
+| `search_messages` | Search the subjects and bodies of the messages that the caller may read (`query`, up to 16 words, all of which must occur), with the filters `thread`, `from_agent`, `to_agent` and `unread_only`, and `headers_only` and `limit`. `search_backend` in the answer is `fts5` (index) or `like` (slower scan, when the index is missing). |
+| `acquire_lease` | Reserve a repository path, or with `is_prefix` a folder, for the calling seat (`ttl_seconds` from 30 to 86400, default 900; optional `workspace` and `reason`). Advisory: it tells other agents, it does not lock the file. |
+| `renew_lease` | Extend a reservation that the calling seat holds. |
+| `release_lease` | End a reservation. Only its holder, or a `bus` key with the `admin` or `operator` role, can do that. |
+| `list_leases` | List the current reservations; with `include_expired` also the past ones. |
+
+Facade keys and wake pollers cannot use the search and reservation tools. A key keeps the list of tools it was
+made with, so a key from version 0.3 has to be replaced to use them.
 
 ## External-agent facade tools (`facade` scope — 7 default + 1 opt-in tool, v0.2)
 

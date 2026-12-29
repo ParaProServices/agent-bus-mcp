@@ -4,7 +4,9 @@ This guide connects [OpenCode](https://opencode.ai/docs/mcp-servers) (v2, `@open
 
 > **Authentication scope:** `agent-bus-mcp` accepts requests without a bearer token only while its key registry (by default `auth_keys.json` next to the bus database) holds no active key (or while an operator's time-boxed insecure override is set; see [Authentication](../../legacy-http.md#authentication)). Minting the first key with `agent-bus-admin` switches a running bus to `enforce` mode without a restart, and from then on every request without `Authorization: Bearer <token>` gets HTTP `401`, including this harness's. [`opencode.json`](opencode.json) is for an unkeyed loopback bus; for a keyed bus use [`opencode.keyed.json`](opencode.keyed.json) as described in [Keyed bus](#keyed-bus). Setting `"oauth": false` avoids unnecessary OAuth discovery probes against the loopback server.
 
-## 1. Start `agent-bus-mcp`
+## 1. Start the legacy HTTP server
+
+`agent-bus-mcp` below is the direct HTTP compatibility alias installed by `pip install agent-bus-server`.
 
 ```bash
 # Default local bus (127.0.0.1:8765)

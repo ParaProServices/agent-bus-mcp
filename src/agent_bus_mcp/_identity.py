@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import importlib.metadata as importlib_metadata
 import io
+import json
 import os
 import re
 import sys
@@ -181,6 +182,90 @@ def _find_owned_launcher(script_dir: Path, record: dict[str, tuple[str, str, int
     raise ManagedError("launcher_unverified", _REFUSED)
 
 
+def _pipx_owns(launcher):
+    receipt = launcher.parent.parent / "pipx_metadata.json"
+    try:
+        if receipt.is_symlink() or not receipt.is_file():
+            return False
+        with receipt.open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return False
+        main = json.loads(raw)["main_package"]
+        apps, app_paths = main["apps"], main["app_paths"]
+        if not (isinstance(apps, list) and isinstance(app_paths, list)):
+            return False
+        names = {os.path.normcase(launcher.name)}
+        if launcher.suffix and launcher.suffix.lower() in _pathext_suffixes():
+            names.add(os.path.normcase(launcher.stem))
+        target = _norm_path(launcher)
+        return (
+            main["package"] == DIST_NAME and main["include_apps"] is True
+            and any(isinstance(app, str) and os.path.normcase(app) in names for app in apps)
+            and any(
+                isinstance(row, dict) and isinstance(row.get("__Path__"), str)
+                and Path(row["__Path__"]).is_absolute()
+                and _norm_path(Path(row["__Path__"])) == target
+                for row in app_paths
+            )
+        )
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def _verify_launcher(launcher, record):
+    """pipx can append -E to the recorded shebang after installing a wheel."""
+    try:
+        _verify_sources(record, [launcher])
+    except ManagedError as exc:
+        if exc.code != "record_mismatch" or os.name == "nt" or not _pipx_owns(launcher):
+            raise
+        first, _, body = launcher.read_bytes().partition(b"\n")
+        if not first.startswith(b"#!") or not first.endswith(b" -E"):
+            raise
+        original = first[:-3] + b"\n" + body
+        digest = base64.urlsafe_b64encode(hashlib.sha256(original).digest()).decode().rstrip("=")
+        if record[_norm_path(launcher)] != ("sha256", digest, len(original)):
+            raise
+
+
+def _expand_dir(raw):
+    try:
+        return Path(raw).expanduser()
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
+def _pipx_launcher_alias(launcher, record, extra_dirs=()):
+    """Windows pipx copies executables when it cannot expose a symlink."""
+    if ".exe" not in _pathext_suffixes() or not _pipx_owns(launcher):
+        return {}
+    configured = os.environ.get("PIPX_BIN_DIR")
+    raw_dirs = [
+        configured or "~/.local/bin",
+        launcher.parent,
+        *(d for d in extra_dirs if d is not None),
+    ]
+    launcher_norm = _norm_path(launcher)
+    expected = record[launcher_norm]
+    aliases = {}
+    seen = set()
+    for raw in raw_dirs:
+        directory = _expand_dir(raw)
+        if directory is None or not directory.is_absolute():
+            continue
+        alias = directory / launcher.name
+        norm = _norm_path(alias)
+        if norm in seen or norm == launcher_norm:
+            continue
+        seen.add(norm)
+        if alias.is_file() and not alias.is_symlink():
+            digest, _, size = _file_digests(alias)
+            if expected == ("sha256", digest, size):
+                aliases[norm] = launcher_norm
+    return aliases
+
+
 def _resolve_argv0(argv0: str, path_dirs: list[Path]) -> Path | None:
     raw = (argv0 or "").strip()
     if not raw:
@@ -284,13 +369,16 @@ def guard(
     cli_path = Path(cli_file) if cli_file is not None else (pkg_path.parent / "cli.py")
     _verify_sources(record, _collect_sources(pkg_path, cli_path, include_loaded=package_file is None))
     launcher = _find_owned_launcher(Path(script_dir) if script_dir is not None else Path(sysconfig.get_path("scripts") or ""), record)
+    _verify_launcher(launcher, record)
     launcher_norm = _norm_path(launcher)
-    aliases = _uv_launcher_aliases(dist, launcher, record) if allow_uv_launcher else {}
     path_dirs = [Path(p) for p in (os.environ.get("PATH", "") if path_env is None else path_env).split(os.pathsep) if p]
-    collisions, shadowed = _scan_path_collisions(path_dirs, record, launcher_norm, aliases)
     invoked = sys.argv[0] if argv0 is None else argv0
-    if invoked and _norm_path(Path(invoked)) != _norm_path(cli_path):
-        resolved = _resolve_argv0(invoked, path_dirs)
+    invoked_check = bool(invoked and _norm_path(Path(invoked)) != _norm_path(cli_path))
+    resolved = _resolve_argv0(invoked, path_dirs) if invoked_check else None
+    aliases = _uv_launcher_aliases(dist, launcher, record) if allow_uv_launcher else {}
+    aliases.update(_pipx_launcher_alias(launcher, record, extra_dirs=(resolved.parent,) if resolved is not None else ()))
+    collisions, shadowed = _scan_path_collisions(path_dirs, record, launcher_norm, aliases)
+    if invoked_check:
         resolved_norm = _norm_path(resolved) if resolved is not None else ""
         if aliases.get(resolved_norm, resolved_norm) != launcher_norm:
             raise ManagedError("launcher_unverified", _REFUSED)

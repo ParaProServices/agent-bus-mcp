@@ -227,9 +227,11 @@ def test_listener_proof_rejects_previously_accepted_response(spec, monkeypatch):
         monkeypatch.setattr(peer, "proof", replay)
         with managed(spec.root) as client:
             client.request(deadline=limit())
-        with managed(spec.root) as client:
-            with pytest.raises(ManagedError, match="listener_unverified") as caught:
-                client.request(deadline=limit())
+        with (
+            managed(spec.root) as client,
+            pytest.raises(ManagedError, match="listener_unverified") as caught,
+        ):
+            client.request(deadline=limit())
         assert caught.value.exit_code == 2
         assert peer.connections == [["proof", "whoami", "tools/list"], ["proof"]]
 
@@ -278,8 +280,9 @@ def test_legacy_reads_during_unrelated_registry_churn(spec, monkeypatch):
 def test_sigterm_interrupts_proof_recv_in_cli(spec, monkeypatch):
     from agent_bus_mcp import _tether as tether
 
-    with listener(spec, monkeypatch, role="poller", fault="silent") as (_, peer):
-        with subprocess.Popen(
+    with (
+        listener(spec, monkeypatch, role="poller", fault="silent") as (_, peer),
+        subprocess.Popen(
             cli_args(
                 spec.root,
                 "exit-wake",
@@ -291,16 +294,17 @@ def test_sigterm_interrupts_proof_recv_in_cli(spec, monkeypatch):
             ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-        ) as proc:
-            try:
-                until(lambda: peer.connections == [["proof"]])
-                started = time.perf_counter()
-                proc.send_signal(signal.SIGTERM)
-                out, err = proc.communicate(timeout=1.5)
-                assert time.perf_counter() - started < 1.5
-                assert proc.returncode == 3, (out, err)
-                assert json.loads(out)["error"] == "owner_lost"
-                assert peer.connections == [["proof"]]
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+        ) as proc,
+    ):
+        try:
+            until(lambda: peer.connections == [["proof"]])
+            started = time.perf_counter()
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=1.5)
+            assert time.perf_counter() - started < 1.5
+            assert proc.returncode == 3, (out, err)
+            assert json.loads(out)["error"] == "owner_lost"
+            assert peer.connections == [["proof"]]
+        finally:
+            if proc.poll() is None:
+                proc.kill()

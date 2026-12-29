@@ -142,13 +142,15 @@ def test_protected_scan_populates_empty_relay(tmp_path, monkeypatch):
     assert output.read_text(encoding="utf-8").strip() == "identity=" + gate.seal(relay)
 
 
-def test_publish_rc_filter_targets_v031():
+def test_publish_tag_filter_requires_semver_v_tag():
     workflow = gate.ROOT / ".github/workflows/publish.yml"
     if not workflow.is_file():
         pytest.skip("workflows are checked from the source tree")
-    pattern = re.search(r'\[\[ "\$TAG" =~ (\S+) \]\]', workflow.read_text(encoding="utf-8")).group(1)
-    assert re.fullmatch(pattern, "v0.3.1rc12")
-    assert not re.fullmatch(pattern, "v0.3.0rc12")
+    pattern = re.search(r'\[\[ "\$RELEASE_TAG" =~ (\S+) \]\]', workflow.read_text(encoding="utf-8")).group(1)
+    assert re.fullmatch(pattern, "v1.0.0")
+    assert re.fullmatch(pattern, "v0.3.1")
+    assert not re.fullmatch(pattern, "1.0.0")
+    assert not re.fullmatch(pattern, "v1.0.0rc1")
 
 
 def test_endurance_uses_readonly_polling_and_measured_writer_contention(spec, monkeypatch):

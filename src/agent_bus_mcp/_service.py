@@ -61,9 +61,10 @@ def envelope(action, state="unavailable", *, error=None, epoch=None, **fields):
 
 
 def _backend_failure(action, profile, opts):
-    name = opts.get("profile") or "local"
+    from . import _local
+
     return 1, envelope(action, error="service_backend_unavailable", epoch=profile.get("bus_epoch"),
-                       foreground_command=f"agent-bus-server serve --profile {name}")
+                       foreground_command=_local.command(["agent-bus-server", "serve", *_local.selector(opts)]))
 
 
 def _read(path):
@@ -112,7 +113,7 @@ def _trusted_executable_path(path):
             raise ManagedError("ephemeral_launcher_refused", 2)
         if not candidate.is_file():
             raise ManagedError("interpreter_unverified", 2)
-        if os.name != "nt":
+        if sys.platform != "win32":
             for entry in (candidate, *candidate.parents):
                 info = entry.stat()
                 if info.st_uid not in (0, os.getuid()) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -122,14 +123,14 @@ def _trusted_executable_path(path):
 def _pins(root, profile, manager, meta):
     invoked = interpreter = Path(sys.executable)
     launcher = Path(meta["executable"])
-    if os.name != "nt" and sys.prefix != sys.base_prefix:
+    if sys.platform != "win32" and sys.prefix != sys.base_prefix:
         canonical = Path(sys.prefix) / "bin/python"
         if canonical.is_file():
             interpreter = canonical
     if any(_is_ephemeral(path) or _is_ephemeral(path.resolve()) for path in {invoked, interpreter, launcher}):
         raise ManagedError("ephemeral_launcher_refused", 2)
-    shim = {}
-    if os.name == "nt":
+    shim: dict[str, str] = {}
+    if sys.platform == "win32":
         interpreter = Path(sys.prefix) / "Scripts/pythonw.exe"
         cfg = interpreter.parent.parent / "pyvenv.cfg"
         if Path(sys.prefix) == Path(sys.base_prefix) or not cfg.is_file():
@@ -236,9 +237,13 @@ def _owned(serve, sup, profile):
 
 
 def _local_ready(root, profile, serve, sup):
+    return _owned(serve, sup, profile) and listener_ready(root, profile, serve)
+
+
+def listener_ready(root, profile, serve):
     proof = _best_read(root / "health/proof.json")
     return bool(
-        _owned(serve, sup, profile) and _process(serve) == "live"
+        serve and serve.get("bus_epoch") == profile["bus_epoch"] and _process(serve) == "live"
         and serve.get("bound") == profile["bus"] and type(serve.get("instance_id")) is str
         and _HEX32.fullmatch(serve["instance_id"]) and proof and proof.get("instance_id") == serve["instance_id"]
         and not any((root / "health" / name).exists() for name in ("blocked.json", "clean_shutdown.json"))
@@ -246,8 +251,9 @@ def _local_ready(root, profile, serve, sup):
 
 
 def _live_key(root, profile):
-    registry = io.read(root / "auth/auth_keys.json")
-    rows = {row["key_id"]: row for row in registry["keys"]}
+    from . import _enrollment
+
+    rows = {row["key_id"]: row for row in _enrollment._records(root / "auth/auth_keys.json")}
     now = time.time()
     for row in profile["seats"]:
         key = rows.get(row["key_id"])
@@ -595,6 +601,10 @@ def _active_companions(view):
 
 
 def _stop_locked(root, profile, budget, *, opts=None):
+    if opts and opts.get("background"):
+        from . import _background
+
+        return _background.stop(root, profile, budget, opts=opts)
     from . import _service_process as process
 
     epoch = profile["bus_epoch"]
@@ -614,7 +624,16 @@ def _stop_locked(root, profile, budget, *, opts=None):
     if not active_main and not companions:
         if _stop_alive(root, profile, view):
             return budget.uncertain(profile)
-        return 0, envelope("stop", view.state, epoch=epoch, committed=True)
+        extra = {}
+        if view.state == "not_installed" and serve and serve.get("background_id") and _process(serve) == "live":
+            from . import _local
+
+            extra["hint"] = (
+                "A background bus is running. Stop it with "
+                + _local.command(["agent-bus-server", "service", "stop", "--background", *_local.selector(opts or {})])
+                + "."
+            )
+        return 0, envelope("stop", view.state, epoch=epoch, committed=True, **extra)
     try:
         if active_main:
             operation = secrets.token_hex(16)
@@ -629,7 +648,7 @@ def _stop_locked(root, profile, budget, *, opts=None):
                 serve_birth=serve.get("birth") if view.owned_serve_live else None,
                 instance_id=serve.get("instance_id") if view.owned_serve_live else None,
             ))
-            if view.manager.platform == "win32" and view.supervisor_live:
+            if sys.platform == "win32" and view.manager.platform == "win32" and view.supervisor_live:
                 budget.mutate(process.signal_event, process.event_name(epoch, sup["supervisor_pid"], supervisor=True))
             else:
                 budget.mutate(view.manager.stop, main)
@@ -650,7 +669,7 @@ def _stop_locked(root, profile, budget, *, opts=None):
 
 
 def _escalate_stop(view, budget):
-    if view.manager.platform == "win32":
+    if sys.platform == "win32":
         from . import _service_process as process
 
         with suppress(ManagedError, OSError):
@@ -663,7 +682,7 @@ def _escalate_stop(view, budget):
         (view.serve if view.owned_serve_live else None, "pid", "birth"),
         (view.supervisor, "supervisor_pid", "supervisor_birth"),
     ):
-        if _process(document, pid_key, birth_key) == "live":
+        if document is not None and _process(document, pid_key, birth_key) == "live":
             with suppress(ManagedError, OSError):
                 budget.mutate(os.kill, document[pid_key], signal.SIGKILL)
     if not view.supervisor_live:
@@ -719,7 +738,7 @@ def stop_cli(root, opts, launch, output, *, raw, prepare=None, error_output=None
     budget = StopBudget(launch + timeout, timeout)
     watchdog = _tether.HardDeadlineWatchdog()
     result, generation = watchdog.arm_phase(budget.deadline)
-    if result != "ACCEPTED":
+    if result != "ACCEPTED" or generation is None:
         watchdog.stop_threads()
         return 1
     answers = []
@@ -753,7 +772,7 @@ def stop_cli(root, opts, launch, output, *, raw, prepare=None, error_output=None
         from .cli import _emit
 
         error_output = sys.stderr if error_output is None else error_output
-        _emit(body, bool(opts.get("json")), output, error_output)
+        _emit(body, bool(opts.get("json")), output, error_output, opts=opts)
         output.flush()
         error_output.flush()
         task.join(min(0.02, max(0, budget.effective - time.perf_counter())))
@@ -1157,12 +1176,20 @@ def _public_operation(root, profile, action, opts, meta, deadline):
 
 
 def run(root, action, opts, meta, launch):
+    if action == "_background":
+        from . import _operations
+
+        return _operations.run_serve(root, launch_id=opts["launch_id"])
     if action in {"_supervise", "_health-tick"}:
         from . import _service_process as process
 
         return process.supervise(root, meta) if action == "_supervise" else process.health_tick(root, meta)
-    profile = io.read(root / "profile.json")
     deadline = launch + opts.get("timeout", 15)
+    if opts.get("background"):
+        from . import _background
+
+        return _background.run(root, action, deadline, opts=opts)
+    profile = io.read(root / "profile.json")
     try:
         if action == "status" or action in {"install", "uninstall"} and not opts.get("apply"):
             return _public_operation(root, profile, action, opts, meta, deadline)

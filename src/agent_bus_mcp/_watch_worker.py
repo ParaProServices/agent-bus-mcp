@@ -92,6 +92,8 @@ def transient(error):
 
 
 def _signal_pipe(stack):
+    if sys.platform == "win32":
+        raise ManagedError("tether_unsupported")
     reader, writer = os.pipe()
     for fd in (reader, writer):
         stack.callback(os.close, fd)
@@ -108,6 +110,8 @@ def _signal_handler(stack, signum, fd, byte):
 
 
 def _win_stop_event(pid, *, create):
+    if sys.platform != "win32":
+        raise ManagedError("tether_unsupported")
     from . import _windows_io
 
     kernel = tether._k32
@@ -137,7 +141,7 @@ def _win_stop_event(pid, *, create):
 
 
 def request_graceful_stop(pid):
-    if os.name == "nt":
+    if sys.platform == "win32":
         handle = _win_stop_event(pid, create=False)
         if handle:
             try:
@@ -157,7 +161,7 @@ def owner_monitor(pid, birth, abort, *, daemon=False):
     stop = threading.Event()
     graceful = threading.Event()
     with ExitStack() as stack:
-        if os.name == "nt":
+        if sys.platform == "win32":
             kernel = tether._k32
             owner = kernel.OpenProcess(
                 tether._SYNCHRONIZE | tether._PROCESS_QUERY_LIMITED_INFORMATION, False, pid
@@ -387,6 +391,9 @@ def _arm(db, root, sdir, epoch, opts, owner, deadline, abort, nonce, client, met
     writer = log.WakeWriter(
         db, root, sdir, seat, gen, token, abort, opts.get("max_log_bytes", 262144)
     )
+    pgid = None
+    if sys.platform == "linux":
+        pgid = os.getpgrp()
     ack = dict(
         v=1,
         armed=True,
@@ -396,7 +403,7 @@ def _arm(db, root, sdir, epoch, opts, owner, deadline, abort, nonce, client, met
         active_token=token,
         worker_pid=os.getpid(),
         worker_birth=str(birth),
-        worker_pgid=os.getpgrp() if sys.platform == "linux" else None,
+        worker_pgid=pgid,
     )
     return writer, ack
 
@@ -564,7 +571,7 @@ def main():
     args = parser.parse_args()
     if sys.platform == "linux":
         tether.linux_worker_harden(args.supervisor)
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         fd = msvcrt.open_osfhandle(args.ack_handle, os.O_WRONLY | os.O_BINARY)

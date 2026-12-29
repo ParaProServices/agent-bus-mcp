@@ -30,6 +30,7 @@ Security and prompt-injection properties:
 from __future__ import annotations
 
 import argparse
+import contextlib as _contextlib
 import datetime
 import json
 import math
@@ -137,7 +138,7 @@ def _poll_failing_due(streak: int, threshold: int) -> bool:
 
 def _utc_stamp(now: float | None = None) -> str:
     ts = time.time() if now is None else float(now)
-    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime(
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.UTC).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
 
@@ -173,10 +174,8 @@ def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> bool:
         return False  # unreachable: the last try returns or raises
     except OSError as exc:
         print(f"[buspoller] failed to write {target}: {exc}", file=sys.stderr)
-        try:
+        with _contextlib.suppress(OSError):
             os.remove(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -542,11 +541,9 @@ def append_log_lines(
         except FileNotFoundError:
             size = 0
         if size >= max_bytes:
-            try:
+            # Another reader briefly held the file; keep appending rather than drop a wake.
+            with _contextlib.suppress(OSError):
                 os.replace(target, target + ".1")
-            except OSError:
-                # Another reader briefly held the file; keep appending rather than drop a wake.
-                pass
     payload = "".join(line.rstrip("\r\n") + "\n" for line in lines).encode("utf-8")
     try:
         with open(target, "rb") as f:
@@ -640,17 +637,25 @@ def _read_directed_page(
     reply = client.read_inbox_ids(
         agent, since_id=since_id, limit=_PAGE_LIMIT, deadline=deadline
     )
-    if not isinstance(reply, dict) or reply.get("ok") is not True:
-        raise ValueError(f"read_inbox_ids failed: {reply.get('error')!r}")
+    return _page_ids(reply, agent, broadcast=False)
+
+
+def _page_ids(reply: object, agent: str, *, broadcast: bool) -> list[int]:
+    method = "read_broadcast_wake_ids" if broadcast else "read_inbox_ids"
+    if not isinstance(reply, dict):
+        raise ValueError(f"{method} returned a non-object page")
+    if reply.get("ok") is not True:
+        target = f" for {agent!r}" if broadcast else ""
+        raise ValueError(f"{method} failed{target}: {reply.get('error')!r}")
     if reply.get("agent") != agent:
-        raise ValueError("read_inbox_ids answered for a different inbox")
+        raise ValueError(f"{method} answered for a different inbox")
     page_ids = reply.get("ids")
     if (
         not isinstance(page_ids, list)
-        or len(page_ids) > _PAGE_LIMIT
+        or (not broadcast and len(page_ids) > _PAGE_LIMIT)
         or not all(type(i) is int and i > 0 for i in page_ids)
     ):
-        raise ValueError("read_inbox_ids returned malformed ids")
+        raise ValueError(f"{method} returned malformed ids")
     return page_ids
 
 
@@ -744,20 +749,7 @@ def poll_once(
                     limit=_PAGE_LIMIT,
                     deadline=b_deadline,
                 )
-                if not isinstance(reply, dict) or reply.get("ok") is not True:
-                    raise ValueError(
-                        f"read_broadcast_wake_ids failed for {b_inbox!r}: "
-                        f"{reply.get('error')!r}"
-                    )
-                if reply.get("agent") != b_inbox:
-                    raise ValueError(
-                        "read_broadcast_wake_ids answered for a different inbox"
-                    )
-                page_ids = reply.get("ids")
-                if not isinstance(page_ids, list) or not all(
-                    type(i) is int and i > 0 for i in page_ids
-                ):
-                    raise ValueError("read_broadcast_wake_ids returned malformed ids")
+                page_ids = _page_ids(reply, b_inbox, broadcast=True)
                 b_ids.extend(page_ids)
                 prev_b_cursor = b_cursor
                 nxt = reply.get("next_since_id")
@@ -765,14 +757,10 @@ def poll_once(
                     b_cursor = nxt
                 scanned = reply.get("scanned")
                 head_id = reply.get("head_id")
-                if type(scanned) is int:
-                    if (
-                        scanned < _PAGE_LIMIT
-                        or (type(head_id) is int and b_cursor >= head_id)
-                        or b_cursor == prev_b_cursor
-                    ):
-                        break
-                elif len(page_ids) < _PAGE_LIMIT or b_cursor == prev_b_cursor:
+                # A full scan may return no wake IDs. Older replies omit the scan count.
+                page_size = scanned if type(scanned) is int else len(page_ids)
+                at_head = type(scanned) is int and type(head_id) is int and b_cursor >= head_id
+                if page_size < _PAGE_LIMIT or at_head or b_cursor == prev_b_cursor:
                     break
         except Exception as exc:  # isolate per-inbox broadcast error
             errors.append((b_inbox, exc))
@@ -1065,6 +1053,9 @@ def main(argv: list[str] | None = None) -> int:
 
     stop_requested = False
 
+    def _should_stop() -> bool:
+        return stop_requested
+
     def _handle_signal(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
         stop_requested = True
@@ -1112,14 +1103,13 @@ def main(argv: list[str] | None = None) -> int:
             return rc
         # Only daemon runs advertise a watcher liveness lock; --once must not leave behind
         # a dead buswatch-<agent>.lock or clobber a separate daemon's lock.
-        if not args.once:
-            if not write_watcher_lock(lock_path, args.agent):
-                print(
-                    f"[buspoller] failed to write watcher liveness lock {lock_path}",
-                    file=sys.stderr,
-                )
-                rc = EXIT_POLL_ERROR
-                return rc
+        if not args.once and not write_watcher_lock(lock_path, args.agent):
+            print(
+                f"[buspoller] failed to write watcher liveness lock {lock_path}",
+                file=sys.stderr,
+            )
+            rc = EXIT_POLL_ERROR
+            return rc
 
         while not stop_requested:
             if args.owner_pid is not None and not _owner_alive(args.owner_pid):
@@ -1138,7 +1128,7 @@ def main(argv: list[str] | None = None) -> int:
                     verify_status=args.verify_status,
                     max_log_bytes=args.max_log_bytes,
                     timeout_s=args.timeout,
-                    stop_check=lambda: stop_requested,
+                    stop_check=_should_stop,
                     written=written,
                 )
                 consecutive_failures = 0
@@ -1190,14 +1180,12 @@ def main(argv: list[str] | None = None) -> int:
         return rc
     finally:
         if not args.once and args.max_polls is None:
-            try:
+            with _contextlib.suppress(OSError):
                 append_log_line(
                     log_path,
                     format_status_line("EXIT", f"seat={args.agent} rc={rc}"),
                     max_bytes=0,
                 )
-            except OSError:
-                pass
         signal.signal(signal.SIGINT, prev_sigint)
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)

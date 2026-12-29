@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Managed-only construction, dispatch and durable stop policy."""
 
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import json
@@ -11,10 +13,11 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial, wraps
 from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO
 
 import anyio
 
@@ -23,17 +26,23 @@ from . import _audit_health as health
 from . import _private_io as io
 from ._errors import ManagedError, check, match
 
+if TYPE_CHECKING:
+    from ._bus.instance import AuthenticatedBusInstance
+    from ._h11_admission import Admission
+
 __all__ = ["WriteAdmission", "_managed_context", "non_db", "invoke"]
 
-MUTATING_TOOLS = frozenset(
-    """
-    send_message ack_message complete_message ping read_inbox read_inbox_ids
-    read_inbox_status read_broadcast_headers read_broadcast_wake_ids get_message
-    publish send_task ack_items
-""".split()
+MUTATING_TOOLS = frozenset((
+    "send_message", "ack_message", "complete_message", "ping", "read_inbox", "read_inbox_ids",
+    "read_inbox_status", "read_broadcast_headers", "read_broadcast_wake_ids", "get_message",
+    "publish", "send_task", "ack_items", "acquire_lease", "renew_lease", "release_lease",
+))
+_CONSTRUCTION: contextvars.ContextVar[WriteAdmission | None] = contextvars.ContextVar(
+    "managed_construction", default=None
 )
-_CONSTRUCTION = contextvars.ContextVar("managed_construction", default=None)
-_CURRENT = contextvars.ContextVar("managed_transaction", default=None)
+_CURRENT: contextvars.ContextVar[Transaction | None] = contextvars.ContextVar(
+    "managed_transaction", default=None
+)
 
 
 @contextmanager
@@ -62,7 +71,7 @@ def bind(bus, logs, facade_seat):
         policy.root = bus.db_path.parent / "health"
 
         root = policy.root.parent
-        check(_schema.preflight(bus.db_path) == 1)
+        check(_schema.preflight(bus.db_path) == _schema.SCHEMA_VERSION)
         policy.bus = bus
         policy.locations = {p: p.stat() for p in (root, policy.root, logs)}
         policy.pins.enter_context(io.pinned(root))
@@ -181,7 +190,7 @@ def defer(bus, row, ctx, alarm):
 @dataclass
 class WriteAdmission:
     preflight: Callable = _schema.preflight
-    admission: object = None
+    admission: Admission | None = None
     checkpoint_dir: Path | None = None
     backup_count: int = 10
     rotate_bytes: int | None = None
@@ -189,7 +198,13 @@ class WriteAdmission:
     dark_reader_notify: str | None = None
     read_byte_budget: int | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        # bind() sets these once. An existing root means this policy was already used.
+        self.bus: AuthenticatedBusInstance
+        self.root: Path
+        self.logs: Path
+        self.locations: dict[Path, os.stat_result]
+        self.bus_epoch: str
         self.stopped = threading.Event()
         self.serial = threading.RLock()
         self.requested_dir = self.checkpoint_dir
@@ -197,12 +212,12 @@ class WriteAdmission:
         self.io_limiter = anyio.CapacityLimiter(8)
         self.latch = threading.Lock()
         self.worker_limiter = anyio.CapacityLimiter(1)
-        self.errors = []
+        self.errors: list[tuple[str, str, int | None]] = []
         self.proof_drops = _audit.ProofDrops(lambda: len(getattr(self.admission, "by_peer", {})))
         self.dropped_alarms = 0
         self.timer_stop = threading.Event()
-        self.timer = None
-        self.owner = None
+        self.timer: threading.Thread | None = None
+        self.owner: BinaryIO | None = None
         self.pins = ExitStack()
 
     def _refresh(self):
@@ -221,10 +236,8 @@ class WriteAdmission:
     def lost_alarm(self):
         with self.latch:
             self.dropped_alarms += 1
-            try:
+            with suppress(OSError):
                 sys.stderr.write("storage_blocked: security alarm dropped\n")
-            except OSError:
-                pass
             try:
                 marker = self.root / "blocked.json"
                 doc = io.read(marker) if marker.exists() else {}
@@ -251,10 +264,8 @@ class WriteAdmission:
             marker = self.root / "blocked.json"
             try:
                 if stage == "startup":
-                    try:
+                    with suppress(FileExistsError):
                         io.create(marker, io.canonical({"fault": self.errors[-1]}))
-                    except FileExistsError:
-                        pass
                 else:
                     io.persist(marker, {"fault": self.errors[-1]})
             except Exception as exc:
@@ -285,11 +296,13 @@ class WriteAdmission:
                 self.fail("startup", error)
 
     def shutdown(self, bus=None):
-        bus = self.bus
         self._stop_refresh()
         with self.serial, _audit.MUTEX:
+            if self.owner is None:
+                raise RuntimeError("unbound bus")
             if self.owner.closed:
                 return not self.stopped.is_set()
+            bus = self.bus
             try:
                 for _, handler in bus.audit_logger._logger_handlers:
                     handler.flush()
@@ -322,7 +335,7 @@ class WriteAdmission:
 
     def run(self, name, operation):
         with self.serial:
-            if self.owner.closed:
+            if self.owner is None or self.owner.closed:
                 raise RuntimeError("closed bus")
             try:
                 io.reserve(self.root, self.logs, self.checkpoint_dir)
@@ -384,12 +397,10 @@ def diagnostic(bus, tool, ctx, alarm=False):
         return False
     if alarm:
         bus.write_admission.lost_alarm()
-    try:
+    with suppress(Exception):
         sys.stderr.write(
             json.dumps(dict(diagnostic_only=True, tool=tool[:64], auth_mode=ctx.auth_mode)) + "\n"
         )
-    except Exception:
-        pass
     return True
 
 
@@ -406,6 +417,8 @@ class RegistryUnavailable(RuntimeError):
 
 def managed_lookup(store):
     policy = _CONSTRUCTION.get()
+    if policy is None:
+        raise RegistryUnavailable("registry_unavailable")
 
     def lookup(kid, now=None):
         path = store._path

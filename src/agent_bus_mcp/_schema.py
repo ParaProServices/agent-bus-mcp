@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read-only SQLite preflight and the sole schema-1 migration."""
+"""Read-only SQLite preflight and the schema 1 to 2 migration (leases and search index)."""
 
 import os
 import re
@@ -13,8 +13,98 @@ from . import _private_io as io
 from ._errors import Evidence, Exit, ManagedError, check
 
 BUILD = f"agent-bus-server {__version__}"
-ALLOWED_BUILDS_RE = re.compile(r"^agent-bus-server 0\.3\.([01])$")
+SCHEMA_VERSION = 2
+LEGACY_MANAGED_VERSION = 1
+MANAGED_VERSIONS = (LEGACY_MANAGED_VERSION, SCHEMA_VERSION)
+_META_KEYS = frozenset({"bus_epoch", "schema_version", "created_by", "last_migrated_by"})
+ALLOWED_BUILDS_RE = re.compile(r"^agent-bus-server (\d+)\.(\d+)\.(\d+)$")
+_ALLOWED_VERSION_TUPLES = frozenset({(0, 3, 0), (0, 3, 1), (0, 4, 0), (1, 0, 0)})
 _META = "CREATE TABLE bus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+_FILE_LEASES_TABLE = """
+                CREATE TABLE IF NOT EXISTS file_leases (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace          TEXT    NOT NULL DEFAULT 'default',
+                    path_canonical     TEXT    NOT NULL,
+                    path_fold          TEXT    NOT NULL,
+                    is_prefix          INTEGER NOT NULL DEFAULT 0 CHECK (is_prefix IN (0, 1)),
+                    holder_seat        TEXT    NOT NULL,
+                    holder_principal   TEXT,
+                    holder_key_id      TEXT,
+                    reason             TEXT    NOT NULL DEFAULT '',
+                    acquired_at        REAL    NOT NULL,
+                    updated_at         REAL    NOT NULL,
+                    expires_at         REAL    NOT NULL,
+                    renew_count        INTEGER NOT NULL DEFAULT 0,
+                    released_at        REAL,
+                    release_reason     TEXT
+                )
+                """
+_FILE_LEASES_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_file_leases_active_path "
+    "ON file_leases(workspace, path_fold, is_prefix) WHERE released_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_file_leases_active_exp "
+    "ON file_leases(expires_at) WHERE released_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_file_leases_holder "
+    "ON file_leases(holder_seat, workspace) WHERE released_at IS NULL",
+)
+_FTS5_TABLE = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5("
+    "subject, body, content='messages', content_rowid='id', tokenize='unicode61')"
+)
+_FTS5_TRIGGERS = (
+    (
+        "CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN "
+        "INSERT INTO messages_fts(rowid, subject, body) "
+        "VALUES (new.id, new.subject, new.body); END"
+    ),
+    (
+        "CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN "
+        "INSERT INTO messages_fts(messages_fts, rowid, subject, body) "
+        "VALUES('delete', old.id, old.subject, old.body); END"
+    ),
+    (
+        "CREATE TRIGGER IF NOT EXISTS messages_fts_au "
+        "AFTER UPDATE OF subject, body ON messages BEGIN "
+        "INSERT INTO messages_fts(messages_fts, rowid, subject, body) "
+        "VALUES('delete', old.id, old.subject, old.body); "
+        "INSERT INTO messages_fts(rowid, subject, body) "
+        "VALUES (new.id, new.subject, new.body); END"
+    ),
+)
+_FTS5_REBUILD = "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')"
+
+
+def fts5_available():
+    """Return True when this SQLite build supports the FTS5 virtual table module."""
+    try:
+        with closing(sqlite3.connect(":memory:")) as probe:
+            probe.execute("CREATE VIRTUAL TABLE _fts5_probe USING fts5(x)")
+            return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def has_fts5_schema(conn):
+    """Return True when ``messages_fts`` table or sync triggers exist in *conn*."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE "
+        "(type='table' AND name='messages_fts') OR "
+        "(type='trigger' AND name IN ('messages_fts_ai', 'messages_fts_ad', 'messages_fts_au')) "
+        "LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
+def apply_fts5_schema(conn, *, rebuild=True):
+    """Create ``messages_fts`` external-content table and sync triggers on *conn*."""
+    if not fts5_available():
+        return False
+    conn.execute(_FTS5_TABLE)
+    for trigger_sql in _FTS5_TRIGGERS:
+        conn.execute(trigger_sql)
+    if rebuild:
+        conn.execute(_FTS5_REBUILD)
+    return True
 
 
 def _page(data):
@@ -102,12 +192,12 @@ def _preflight(db_path):
 def _version(db_path, db, wal, w, j):
     with io.stream(db_path) as f:
         size, version = _page(f.read(100))
-        check(version <= 1, Evidence.SCHEMA_TOO_NEW)
+        check(version <= SCHEMA_VERSION, Evidence.SCHEMA_TOO_NEW)
         check(db[2] % size == 0 and not j, "invalid size or journal")
         if w and w[2]:
             with io.stream(wal) as frames:
                 version = _wal(frames, size, version)
-            check(version <= 1, Evidence.SCHEMA_TOO_NEW)
+            check(version <= SCHEMA_VERSION, Evidence.SCHEMA_TOO_NEW)
         else:
             with closing(
                 sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)
@@ -163,27 +253,47 @@ def inspect(db):
         yield conn
 
 
-def build_patch(value):
+def build_version(value):
     m = ALLOWED_BUILDS_RE.fullmatch(value) if isinstance(value, str) else None
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return ver if ver in _ALLOWED_VERSION_TUPLES else None
+
+
+def build_patch(value):
+    ver = build_version(value)
+    if ver is None:
+        return None
+    return ver[0] * 1_000_000 + ver[1] * 1_000 + ver[2]
 
 
 assert build_patch(BUILD) is not None
 
 
-def metadata(epoch):
-    return dict(bus_epoch=epoch, schema_version="1", created_by=BUILD, last_migrated_by=BUILD)
+def metadata(epoch, *, version=SCHEMA_VERSION, fts5=False):
+    meta = dict(
+        bus_epoch=epoch,
+        schema_version=str(version),
+        created_by=BUILD,
+        last_migrated_by=BUILD,
+    )
+    if version == SCHEMA_VERSION:
+        meta["fts5_enabled"] = "1" if fts5 else "0"
+    return meta
 
 
 def epoch_of(conn):
-    check(conn.execute("PRAGMA user_version").fetchone()[0] == 1)
+    uv = conn.execute("PRAGMA user_version").fetchone()[0]
+    check(uv in MANAGED_VERSIONS)
     meta = dict(conn.execute("SELECT key,value FROM bus_meta"))
     epoch = meta.get("bus_epoch", "")
-    created = build_patch(meta.get("created_by"))
-    migrated = build_patch(meta.get("last_migrated_by"))
+    created = build_version(meta.get("created_by"))
+    migrated = build_version(meta.get("last_migrated_by"))
     check(
-        set(meta) == {"bus_epoch", "schema_version", "created_by", "last_migrated_by"}
-        and meta.get("schema_version") == "1"
+        set(meta) == (_META_KEYS | {"fts5_enabled"} if uv == SCHEMA_VERSION else _META_KEYS)
+        and meta.get("schema_version") == str(uv)
+        and meta.get("fts5_enabled", "0") in ("0", "1")
         and re.fullmatch("[0-9a-f]{32}", epoch)
         and created is not None
         and migrated is not None
@@ -210,7 +320,7 @@ def snapshot(db, destination):
     io.reserve(destination.parent)
     io.create(destination)
     with inspect(db) as src, closing(sqlite3.connect(destination)) as out:
-        validate(src, version == 1)
+        validate(src, version)
         ids = witnesses(src)
         src.backup(out)
         out.execute("PRAGMA journal_mode=DELETE")
@@ -218,7 +328,7 @@ def snapshot(db, destination):
         os.fsync(f.fileno())
     with inspect(destination) as copy:
         integrity(copy)
-        validate(copy, version == 1)
+        validate(copy, version)
         check(witnesses(copy) == ids)
     return dict(
         v=1,
@@ -247,20 +357,51 @@ def migrate(db, epoch, *, restore=False):
     io.move(stage, db, overwrite=True)
 
 
+def _ensure_file_leases(conn):
+    conn.execute(_FILE_LEASES_TABLE)
+    for idx_sql in _FILE_LEASES_INDEXES:
+        conn.execute(idx_sql)
+
+
 def _migrate_stage(db, epoch, restore):
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        check(version in (0, 1), Evidence.SCHEMA_TOO_NEW)
-        validate(conn, version == 1)
-        if not version:
+        check(version in (0, LEGACY_MANAGED_VERSION, SCHEMA_VERSION), Evidence.SCHEMA_TOO_NEW)
+        validate(conn, version)
+        if version == 0:
+            _ensure_file_leases(conn)
             conn.execute(_META)
-            conn.executemany("INSERT INTO bus_meta VALUES(?,?)", metadata(epoch).items())
-            conn.execute("PRAGMA user_version=1")
+            indexed = apply_fts5_schema(conn)
+            conn.executemany(
+                "INSERT INTO bus_meta VALUES(?,?)",
+                metadata(epoch, fts5=indexed).items(),
+            )
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        elif version == LEGACY_MANAGED_VERSION:
+            _ensure_file_leases(conn)
+            if restore and epoch_of(conn) != epoch:
+                conn.execute("UPDATE bus_meta SET value=? WHERE key='bus_epoch'", (epoch,))
+            conn.execute(
+                "UPDATE bus_meta SET value=? WHERE key='schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute("UPDATE bus_meta SET value=? WHERE key='last_migrated_by'", (BUILD,))
+            indexed = apply_fts5_schema(conn)
+            conn.execute(
+                "INSERT INTO bus_meta VALUES('fts5_enabled',?)", ("1" if indexed else "0",)
+            )
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         elif restore and epoch_of(conn) != epoch:
             conn.execute("UPDATE bus_meta SET value=? WHERE key='bus_epoch'", (epoch,))
+        if restore:
+            conn.execute(
+                "UPDATE file_leases SET released_at=?, release_reason='restore_invalidated' "
+                "WHERE released_at IS NULL",
+                (time.time(),),
+            )
         check(epoch_of(conn) == epoch, "epoch conflict")
-        validate(conn, True)
+        validate(conn, SCHEMA_VERSION)
         integrity(conn)
         conn.commit()
 
@@ -408,17 +549,50 @@ def stage_fresh_v0_db_on(conn):
             "ON auth_alerts(recipient, acknowledged)"
         )
         c.execute("CREATE INDEX IF NOT EXISTS idx_auth_alerts_ts ON auth_alerts(ts)")
+        c.execute(_FILE_LEASES_TABLE)
+        for idx_sql in _FILE_LEASES_INDEXES:
+            c.execute(idx_sql)
         c.execute("COMMIT")
+
+
+def _stage_legacy_v0_db_on(conn):
+    stage_fresh_v0_db_on(conn)
+    with conn:
+        conn.execute("DROP TABLE IF EXISTS file_leases")
 
 
 def objects(conn):
     return sorted(map(tuple, conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema")))
 
 
+def _reference_objects(*, include_leases: bool, include_meta: bool, include_fts5: bool):
+    with closing(sqlite3.connect(":memory:")) as reference:
+        if include_leases:
+            stage_fresh_v0_db_on(reference)
+        else:
+            _stage_legacy_v0_db_on(reference)
+        if include_meta:
+            reference.execute(_META)
+        if include_fts5:
+            check(apply_fts5_schema(reference, rebuild=False), Evidence.FTS5_UNAVAILABLE)
+        return objects(reference)
+
+
 def validate(conn, managed):
     # Check schema SQL independently of data-dependent allocation of root pages.
-    with closing(sqlite3.connect(":memory:")) as reference:
-        stage_fresh_v0_db_on(reference)
-        if managed:
-            reference.execute(_META)
-        check(objects(reference) == objects(conn), "unsupported schema")
+    # Version 2 always has file_leases; bus_meta.fts5_enabled records the search index.
+    current = managed is True or managed == SCHEMA_VERSION
+    legacy = managed is not True and managed == LEGACY_MANAGED_VERSION
+    check(current or legacy or not managed, "unsupported schema")
+    fts = has_fts5_schema(conn)
+    if fts and not fts5_available():
+        raise ManagedError(Evidence.FTS5_UNAVAILABLE)
+    actual = objects(conn)
+    expected = [
+        _reference_objects(include_leases=leases, include_meta=bool(managed), include_fts5=fts)
+        for leases in ((True,) if current else (True, False))
+    ]
+    check(actual in expected and not (legacy and fts), "unsupported schema")
+    if current:
+        flag = conn.execute("SELECT value FROM bus_meta WHERE key='fts5_enabled'").fetchone()
+        check(flag is not None and flag[0] == ("1" if fts else "0"), "unsupported schema")

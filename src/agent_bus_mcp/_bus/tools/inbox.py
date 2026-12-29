@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 import math
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import StrictBool, StrictFloat, StrictInt
@@ -97,9 +97,8 @@ def _fit_first_inbox_item(
     trunc_env_bytes = _mcp_json_len(trunc_env_sample)
     item_budget = max(0, budget - trunc_env_bytes - 4)
     orig_body = item.get("body")
-    body_is_str = isinstance(orig_body, str)
     fitted: dict[str, Any] | None = None
-    if body_is_str:
+    if isinstance(orig_body, str):
         cand = dict(item)
         cand["body_chars"] = len(orig_body)
         cand["body_truncated"] = True
@@ -107,7 +106,7 @@ def _fit_first_inbox_item(
         if _indented_item_len(cand) <= item_budget:
             cand["body"] = _fit_str_prefix(
                 orig_body,
-                lambda s, c=cand: _indented_item_len({**c, "body": s}),
+                lambda s: _indented_item_len({**cand, "body": s}),
                 item_budget,
             )
             fitted = cand
@@ -130,7 +129,7 @@ def _fit_first_inbox_item(
             "acked": item["acked"],
             "done": item["done"],
             "body": "",
-            "body_chars": len(orig_body) if body_is_str else 0,
+            "body_chars": len(orig_body) if isinstance(orig_body, str) else 0,
             "body_truncated": True,
             "oversized": True,
             "full_bytes": item_bytes,
@@ -142,7 +141,7 @@ def _fit_first_inbox_item(
             stub["from_agent_truncated"] = True
             stub["from_agent"] = _fit_str_prefix(
                 orig_from,
-                lambda s, st=stub: _indented_item_len({**st, "from_agent": s}),
+                lambda s: _indented_item_len({**stub, "from_agent": s}),
                 max(0, item_budget - 40),
             )
         if _indented_item_len(stub) > item_budget:
@@ -150,7 +149,7 @@ def _fit_first_inbox_item(
             stub["to_agent_truncated"] = True
             stub["to_agent"] = _fit_str_prefix(
                 orig_to,
-                lambda s, st=stub: _indented_item_len({**st, "to_agent": s}),
+                lambda s: _indented_item_len({**stub, "to_agent": s}),
                 item_budget,
             )
         if _indented_item_len(stub) <= item_budget:
@@ -165,7 +164,7 @@ def _fit_first_inbox_item(
                     stub["thread_truncated"] = True
                     stub["thread"] = _fit_str_prefix(
                         orig_thread,
-                        lambda s, st=stub: _indented_item_len({**st, "thread": s}),
+                        lambda s: _indented_item_len({**stub, "thread": s}),
                         thread_budget,
                     )
             if subj_str:
@@ -178,7 +177,7 @@ def _fit_first_inbox_item(
                     stub["subject_truncated"] = True
                     stub["subject"] = _fit_str_prefix(
                         subj_str,
-                        lambda s, st=stub: _indented_item_len({**st, "subject": s}),
+                        lambda s: _indented_item_len({**stub, "subject": s}),
                         item_budget,
                     )
         if _indented_item_len(stub) > item_budget:
@@ -417,6 +416,7 @@ def register_read_inbox(inst: AuthenticatedBusInstance, mcp: FastMCP):
                 d.pop("client_class", None)
             all_msgs.append(d)
 
+        msgs: list[dict[str, Any]] | None
         if headers_only:
             msgs = all_msgs
             truncated = False
@@ -518,7 +518,7 @@ def register_read_inbox_status(inst: AuthenticatedBusInstance, mcp: FastMCP):
     @mcp.tool()
     def read_inbox_status(
         agent: str = "",
-        ids: list[StrictInt] = [],  # FastMCP schema default
+        ids: Sequence[StrictInt] = (),  # FastMCP serializes this immutable default as []
     ) -> dict[str, Any]:
         ctx = inst._current_ctx()
         eff, err, already_audited = inst._authorize_tool_and_seat(
@@ -531,6 +531,8 @@ def register_read_inbox_status(inst: AuthenticatedBusInstance, mcp: FastMCP):
         if err is not None:
             return err
         assert eff is not None
+        if isinstance(ids, tuple) and not ids:
+            ids = []
         if not isinstance(ids, list) or not all(inst._strict_int(i) for i in ids):
             return {"ok": False, "error": "ids must be a list of integers"}
         if not all(_SQLITE_INT_MIN <= i <= _SQLITE_INT_MAX for i in ids):
@@ -751,7 +753,7 @@ def register_get_message(inst: AuthenticatedBusInstance, mcp: FastMCP):
             is_reviewer = (
                 row is not None
                 and "reviewer" in p.roles
-                and bool(p.allowed_threads)
+                and p.allowed_threads is not None
                 and row["thread"] in p.allowed_threads
             )
             is_allowed_channel = (

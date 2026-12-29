@@ -274,7 +274,7 @@ def commit(root, cfg, entry, manifest, doc):
 
 
 def result_plan(edit):
-    actions = []
+    actions: list[str] = []
     result = dict(
         v=1,
         ok=True,

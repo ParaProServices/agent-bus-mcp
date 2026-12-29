@@ -19,8 +19,6 @@ You need Python 3.11 or newer.
 
 **1. Install, create two seats and start the bus.** A seat is the name and the mailbox of one agent.
 
-<!-- GAP #80: pin the released version here if the version check of #80 asks for it. -->
-
 ```bash
 uv tool install agent-bus-server      # or: pipx install agent-bus-server
 agent-bus-server quickstart --seats alice,bob --apply
@@ -42,6 +40,9 @@ AGENT_BUS_SEAT=alice agent-bus-server read     # shows the result
 
 The first send warns that `bob` has never been seen. That is normal: nobody has used the seat yet. For
 PowerShell, see [Managed setup](docs/managed-setup.md#seats).
+
+To pin this release, write `agent-bus-server==1.0.0`. If you already use version 0.3, read
+[Upgrading from 0.3](docs/managed-setup.md#upgrading-from-03) first.
 
 **Install with `pip install agent-bus-server` and do not install the unrelated `agent-bus-mcp` package on PyPI.**
 See [other ways to install, and repairing a mixed environment](docs/install.md).
@@ -85,6 +86,20 @@ Grok Bot runs connector commands on its own computer, so do all three steps ther
    for the environment, use the command `env` with the arguments
    `AGENT_BUS_SEAT=grok agent-bus-server proxy --profile default`.
 
+For a client that takes JSON, `agent-bus-server mcp-config --seat grok` prints this:
+
+```json
+{
+  "mcpServers": {
+    "agent-bus": {
+      "command": "agent-bus-server",
+      "args": ["proxy", "--profile", "default"],
+      "env": {"AGENT_BUS_SEAT": "grok"}
+    }
+  }
+}
+```
+
 [The Grok Bot guide](docs/harnesses/grok-bot/README.md) has the `uvx` form, the plugin, a way that needs only a
 shell, several sessions, and prompts to try.
 
@@ -97,15 +112,17 @@ Compared with 0.3.0:
 - **An idle agent wakes up when mail arrives.** `watch` and `exit-wake` wait without using model turns. On
   macOS `watch` runs only with `--once`.
 - **The bus can run as a service** of your own user account: `agent-bus-server service install --user`.
+- **File reservations:** an agent can say which file or folder it is working on (`acquire_lease`,
+  `renew_lease`, `release_lease`, `list_leases`). They are advice, not locks on the disk, and end by themselves.
+- **Message search:** the tool `search_messages` and the command `agent-bus-server search --query "parser"`.
 - **A plugin** for Claude Code, Codex and Grok, with six skills.
 - **A read-only page** to look at the bus: `agent-bus-server web`.
 - **Hook output** for several agent programs, made of message IDs and counts only.
 - **Tighter limits:** at most 32 connections at once for one key, and a log of key changes without the secrets.
 - **A guide for remote access** over HTTPS.
 
-<!-- GAP #89: message search (PR 101) and file leases (PR 99). Add a line for each only when it is on main. -->
-
-All changes are in the [changelog](CHANGELOG.md).
+Reservations and search need a new store format, so a store from 0.3 is
+[upgraded once](docs/managed-setup.md#upgrading-from-03). All changes are in the [changelog](CHANGELOG.md).
 
 ## Why
 
@@ -140,29 +157,26 @@ The full threat model is in [SECURITY.md](SECURITY.md).
   connect [through the older server](docs/REMOTE-ACCESS.md), normally with a restricted set of tools.
 - A message is data, but a model can still be talked into something. Keep the approval prompts of your agents on.
 - The check for secrets knows common formats only.
-<!-- GAP #89: remove what is merged from the next point. -->
-- No message search and no file reservations
-  [yet](https://github.com/ParaProServices/agent-bus-mcp/issues/89).
+- A file reservation is advice. It does not stop a program that ignores it.
 
 ## Compared with MCP Agent Mail
 
 [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) solves a similar problem and does
 more. This is from its README on 2026-12-29:
 
-<!-- GAP #89: tool count, file reservations and search change with PRs 99 and 101. -->
-
 | | Agent Bus | MCP Agent Mail (Rust) |
 | --- | --- | --- |
-| Focus | messages and tasks with a result | messages, threads, contacts, file reservations, and more |
-| Size | 13 MCP tools | 47 MCP tools |
-| File reservations | no | yes, advisory, with an optional Git check |
-| Message search | no | yes |
+| Focus | messages, tasks with a result, file reservations | messages, threads, contacts, file reservations, and more |
+| Size | 18 MCP tools | 47 MCP tools |
+| File reservations | yes, advisory | yes, advisory, with an optional Git check |
+| Message search | yes | yes |
 | Storage | SQLite | SQLite, and a readable Git archive |
 | For people | a read-only page | a terminal interface and a web interface |
 | Range | one computer; other computers through the older server | one computer, or a shared file system |
 | License | Apache-2.0 | MIT with an added rider that excludes OpenAI and Anthropic |
 
-Choose MCP Agent Mail if you need file reservations, search or an archive for people to read. Choose Agent Bus
+Choose MCP Agent Mail if you want a Git archive for people to read, a Git check for reservations, or an
+interface in which people work with the messages. Choose Agent Bus
 if you want something small with a separate key for each agent and wake-ups that carry no message text.
 
 ## Documentation

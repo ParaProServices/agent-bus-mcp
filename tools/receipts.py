@@ -14,7 +14,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 VALID_STATES = frozenset({"pass", "fail", "deferred", "skipped", "unknown", "missing"})
@@ -79,9 +79,11 @@ def source_hash(root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], str
 
 def environment_header() -> dict[str, object]:
     """The run.start fields the writer can measure for itself. No host name, user or path."""
-    image = os.environ.get("ImageOS")
+    # GitHub-hosted runner metadata has case-sensitive, mixed-case names on POSIX.
+    image_os, image_version = "ImageOS", "ImageVersion"
+    image = os.environ.get(image_os)
     return {
-        "image": f"{image}/{os.environ.get('ImageVersion', '')}" if image else platform.platform(terse=True),
+        "image": f"{image}/{os.environ.get(image_version, '')}" if image else platform.platform(terse=True),
         "architecture": platform.machine(),
         "python_build": " ".join(
             (platform.python_implementation(), platform.python_version(), platform.python_build()[0])
@@ -199,6 +201,24 @@ def schema_rows_digest(rows: object) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
+# The search index follows bus_meta. SQLite names its own shadow tables; the rest is pinned.
+_INDEX_NAMES = (
+    "messages_fts", "messages_fts_data", "messages_fts_idx", "messages_fts_docsize",
+    "messages_fts_config", "messages_fts_ai", "messages_fts_ad", "messages_fts_au",
+)
+_INDEX_SHA256 = "f38bb0e2bfd141289f63c1aecb8b8c26dbd1d20255779445e66a2d54f02f41da"
+
+
+def split_index_rows(rows: list[list[object]]) -> tuple[list[list[object]], bool]:
+    """Return the rows without the search index, and whether the index is absent or exact."""
+    size = len(_INDEX_NAMES)
+    if [row[1] for row in rows[-size:] if len(row) == 5] != list(_INDEX_NAMES):
+        return rows, not any("messages_fts" in str(row) for row in rows)
+    index = rows[-size:]
+    own = [[*row[:3], row[4]] for row in (index[0], *index[5:])]
+    return rows[:-size], schema_rows_digest(own) == _INDEX_SHA256
+
+
 def verify_schema_rows(doc: object, expected_sha256: str) -> list[str]:
     """Recompute T03 schema equality from uploaded rows. Returns the reasons it does not hold."""
     if not isinstance(doc, dict) or sorted(doc) != list(SCHEMA_ROW_KEYS):
@@ -206,7 +226,10 @@ def verify_schema_rows(doc: object, expected_sha256: str) -> list[str]:
     if not all(isinstance(doc[key], list) and doc[key] for key in SCHEMA_ROW_KEYS):
         return ["schema rows are empty"]
     errors: list[str] = []
-    legacy, after = doc["legacy"], doc["initialized"]
+    legacy = doc["legacy"]
+    after, index_ok = split_index_rows(doc["initialized"])
+    if not index_ok:
+        errors.append("search index differs from the approved one")
     if doc["fresh_v0"] != legacy:
         errors.append("fresh v0 schema differs from the legacy schema")
     if after[:-2] != legacy or len(after) != len(legacy) + 2:
@@ -219,7 +242,7 @@ def verify_schema_rows(doc: object, expected_sha256: str) -> list[str]:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _canon_line(record: dict[str, object]) -> bytes:
@@ -363,9 +386,11 @@ def _header_errors(name: str, start: dict[str, object], profile: str) -> list[st
     if missing:
         errors.append(f"{name}: run.start missing fields {missing}")
     files = start.get("file_map")
-    if files is not None:
-        if not isinstance(files, dict) or file_map_hash(files) != start.get("code_sha256"):
-            errors.append(f"{name}: file_map does not reproduce code_sha256")
+    if (
+        files is not None
+        and (not isinstance(files, dict) or file_map_hash(files) != start.get("code_sha256"))
+    ):
+        errors.append(f"{name}: file_map does not reproduce code_sha256")
     if profile == "protected":
         unbound = [key for key in PROTECTED_HEADER_KEYS if not start.get(key)]
         if unbound:

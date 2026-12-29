@@ -96,6 +96,35 @@ blocked until offline audit reconciliation completes:
 agent-bus-server admin verify-audit --profile default --resume --apply --json
 ```
 
+## Upgrading from 0.3
+
+Version 1.0.0 uses store format 2, which file reservations and message search need. A store from 0.3.0 or 0.3.1
+has format 1, and `serve` refuses it with `schema_invalid` until you upgrade it once:
+
+1. Stop the server and every `watch` process of the profile. After an unclean stop, first run the
+   `verify-audit` command [above](#clean-stop-and-recovery); it accepts both formats.
+2. Install the new version.
+3. Run `init` again. An existing profile keeps its address, so you do not have to repeat it:
+
+```bash
+agent-bus-server init --profile default --apply --json
+```
+
+- Before anything changes, the command saves a sealed copy of the old store as `backups/pre-v2-*.db` in the
+  profile folder.
+- An older version cannot open the store afterwards.
+- The upgrade replaces `bus.db` and moves each seat's wake coordinator to the new file. If it is interrupted,
+  other commands refuse the profile until you run the same `init` again.
+- Seats listed under `coordinator_not_rebound` were not bound to this store before the upgrade. They are left
+  unchanged, and `watch` keeps refusing them.
+- A key keeps the list of tools it was made with. A seat enrolled before the upgrade works as before, but must
+  be [removed](#host-json-files-and-removing-a-seat) and enrolled again to use the reservation tools and the
+  message search.
+
+The message search uses the FTS5 index of SQLite. If the SQLite of your Python has no FTS5, the store is made
+without the index, and search reads through the messages instead, which is slower. A store that has the index is
+refused with `fts5_unavailable` on a Python whose SQLite has no FTS5: use a Python that has it.
+
 ## Host JSON files, and removing a seat
 
 Host JSON config files must be owner-only

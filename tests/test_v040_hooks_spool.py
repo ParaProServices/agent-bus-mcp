@@ -372,9 +372,9 @@ def test_hook_stdin_64k_cap_2s_budget_neutral_fallback_and_harnesses(tmp_path: P
     assert spool.read_health(root, "seat-a")["state"] == "uncertain"
 
     # All 7 Tier-1 adapters produce structured non-empty output on unread mail.
-    assert hook.TIER1_HARNESSES == frozenset(
+    assert frozenset(
         {"claude-code", "codex", "amp", "fx", "omp", "openclaw", "opencode"}
-    )
+    ) == hook.TIER1_HARNESSES
     for idx, harness in enumerate(sorted(hook.TIER1_HARNESSES), start=1):
         rc_1, out_1 = hook.run_hook(
             root,

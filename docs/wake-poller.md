@@ -31,7 +31,7 @@ On first startup, prime the waiter **before** starting the poller, then start th
 drain the seat inbox, and arm the waiter, in that order:
 
 ```bash
-# Terminal 1: start the local bus
+# Terminal 1: use the legacy direct HTTP compatibility alias from agent-bus-server
 agent-bus-mcp
 
 # Terminal 2, first startup only. agent-bus-exit-wake does not create its directory, and

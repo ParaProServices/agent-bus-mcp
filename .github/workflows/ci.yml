@@ -60,9 +60,33 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock -r tools/requirements.lock
       - run: python -m ruff check src tests plugins tools
+      - name: Run mypy for each Python version and platform
+        run: |
+          for version in 3.11 3.12 3.13 3.14; do
+            for platform in linux win32 darwin; do
+              echo "Checking Python $version on $platform"
+              python -m mypy --python-version "$version" --platform "$platform" src/agent_bus_mcp
+            done
+          done
       - run: python tools/quality.py --rev HEAD --mode public
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r tools/requirements-uv0580.lock -r tools/requirements.lock
+      - run: python -m pip install --no-build-isolation --no-deps -e .
+      - run: python -m pip check
+      - run: python -m coverage run -m pytest -q
+      - run: python -m coverage report
 
   build:
     needs: [source, quality]
@@ -95,6 +119,13 @@ jobs:
           python tools/protected_gate.py build
           python tools/release_verify.py --create --phase stage --manifest manifest.json --dir dist
           python tools/privacy_guard.py payload --manifest manifest.json --dir dist
+      - name: Exercise pipx, uv tool and uvx with the candidate wheel
+        run: |
+          python -m pip install --require-hashes -r tools/requirements-pipx.lock
+          export AGENT_BUS_TEST_WHEELS="$RUNNER_TEMP/installer-wheels"
+          python -m pip download --only-binary=:all: --require-hashes -r tools/requirements-uv0580.lock -d "$AGENT_BUS_TEST_WHEELS"
+          cp dist/*.whl "$AGENT_BUS_TEST_WHEELS/"
+          python -m pytest -q tools/test_installers.py
       - name: Bind all matrix inputs to the build
         run: |
           python - <<'PY'
@@ -255,12 +286,13 @@ jobs:
           echo "All $checked commits have a GitHub account as author and committer."
   ci:
     if: always()
-    needs: [source, quality, build, test, endurance-smoke, evidence, commit-authors]
+    needs: [source, quality, coverage, build, test, endurance-smoke, evidence, commit-authors]
     runs-on: ubuntu-latest
     steps:
       - run: |
           test "${{ needs.source.result }}" = success
           test "${{ needs.quality.result }}" = success
+          test "${{ needs.coverage.result }}" = success
           test "${{ needs.build.result }}" = success
           test "${{ needs.test.result }}" = success
           test "${{ needs.endurance-smoke.result }}" = success
