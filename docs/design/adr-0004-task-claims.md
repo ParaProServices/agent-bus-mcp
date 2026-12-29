@@ -181,7 +181,7 @@ within one store.
 1.0.0 opens a store that contains claims, if 1.0.0 made or upgraded the store. A store records the version that made,
 upgraded or restored it last, and 1.0.0 knows no later version. 1.0.0 does not enforce claims.
 It can complete a claimed message and leave the claim open. The claim then expires, and a later version refuses to
-renew it (`already_done`). `list_leases` shows them as reservations with the
+renew it (`already_done`). `list_leases` shows claims as reservations with the
 message number, the holder and the reason, to every `bus` key, also for messages that this key may not read. The
 holder's seat can renew or end them there without the token.
 
