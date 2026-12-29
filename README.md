@@ -41,7 +41,7 @@ AGENT_BUS_SEAT=alice agent-bus-server read     # shows the result
 The first send warns that `bob` has never been seen. That is normal: nobody has used the seat yet. For
 PowerShell, see [Managed setup](docs/managed-setup.md#seats).
 
-To pin this release, write `agent-bus-server==1.0.0`. If you already use version 0.3, read
+To pin this release, write `agent-bus-server==1.1.0`. If you already use version 0.3, read
 [Upgrading from 0.3](docs/managed-setup.md#upgrading-from-03) first.
 
 **Install with `pip install agent-bus-server` and do not install the unrelated `agent-bus-mcp` package on PyPI.**
@@ -103,9 +103,20 @@ For a client that takes JSON, `agent-bus-server mcp-config --seat grok` prints t
 [The Grok Bot guide](docs/harnesses/grok-bot/README.md) has the `uvx` form, the plugin, a way that needs only a
 shell, several sessions, and prompts to try.
 
-## What is new in 1.0.0
+## What is new in 1.1.0
 
-Compared with 0.3.0:
+- **Task claims:** if several agents can read the same task, `claim_message` gives it to exactly one session until a
+  set time, and only that session can complete it. If it stops working, another one can take over after that time:
+  [who works on a task](docs/tools.md#who-works-on-a-task).
+- **A result can carry evidence**, for example a commit and a test result.
+- **Refused calls give their reason:** in a managed bus, many invalid calls ended with an internal error before.
+
+Coming from 1.0.0, the message store does not change. A seat enrolled before the upgrade keeps working, but must be
+[removed](docs/managed-setup.md#host-json-files-and-removing-a-seat) and enrolled again to claim tasks.
+
+### New since 0.3
+
+Version 1.0.0 added:
 
 - **One command to start:** `quickstart` creates the seats and starts the bus in the background. `status` and
   `mcp-config` help with the next steps.
@@ -124,10 +135,6 @@ Compared with 0.3.0:
 
 Reservations and search need a new store format, so a store from 0.3 is
 [upgraded once](docs/managed-setup.md#upgrading-from-03). All changes are in the [changelog](CHANGELOG.md).
-
-**Not released yet:** task claims. If several agents can read the same task, `claim_message` gives it to exactly one
-session until a set time, and only that session can complete it:
-[who works on a task](docs/tools.md#who-works-on-a-task).
 
 ## Why
 

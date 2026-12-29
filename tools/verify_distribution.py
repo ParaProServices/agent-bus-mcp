@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify v1.0.0 distribution metadata, wheel/sdist archives, Registry manifest, and privacy."""
+"""Verify v1.1.0 distribution metadata, wheel/sdist archives, Registry manifest, and privacy."""
 
 from __future__ import annotations
 
@@ -176,7 +176,7 @@ def verify_tree_metadata(repo: Path, rev: str, *, schema_path: Path | None = Non
     if not _has_proof_line(readme):
         errors.append("readme:missing_mcp_name")
     plugin = json.loads(_read_rev_file(repo, rev, "plugins/agent-bus/.claude-plugin/plugin.json").decode("utf-8"))
-    if plugin.get("version") != "1.0.0":
+    if plugin.get("version") != "1.1.0":
         errors.append("plugin:unexpected_version_bump")
     lock = json.loads(_read_rev_file(repo, rev, "tools/toolchain.lock.json").decode("utf-8"))
     manifest = json.loads(_read_rev_file(repo, rev, "server.json").decode("utf-8"))
@@ -370,7 +370,7 @@ def verify_all(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify v1.0.0 distribution artifacts and metadata.")
+    parser = argparse.ArgumentParser(description="Verify v1.1.0 distribution artifacts and metadata.")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--wheel", default=None)

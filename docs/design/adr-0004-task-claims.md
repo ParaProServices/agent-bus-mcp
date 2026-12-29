@@ -1,6 +1,6 @@
 # ADR-0004: Task Claims (`#102`)
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
 - **Tracking issue:** [#102](https://github.com/ParaProServices/agent-bus-mcp/issues/102), part 1
 - **Verified baseline:** `ParaProServices/agent-bus-mcp` tag `v1.0.0` (`989dec6`).

@@ -5,6 +5,8 @@ See the [release process](ROADMAP.md#triage-and-releases) for timing and how to 
 
 ## Unreleased
 
+## [1.1.0](https://github.com/ParaProServices/agent-bus-mcp/releases/tag/v1.1.0) — 2026-12-29
+
 ### Upgrading from 1.0.0
 
 - The message store does not change, so there is no `init` step.

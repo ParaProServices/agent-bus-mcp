@@ -98,7 +98,7 @@ agent-bus-server admin verify-audit --profile default --resume --apply --json
 
 ## Upgrading from 0.3
 
-Version 1.0.0 uses store format 2, which file reservations and message search need. A store from 0.3.0
+Since version 1.0.0 the store has format 2, which file reservations and message search need. A store from 0.3.0
 has format 1. `setup` and `serve` answer `schema_invalid` until `init` with `--apply` has upgraded it once:
 
 1. Stop the server and every `watch` process of the profile. After an unclean stop, first run the
@@ -130,7 +130,7 @@ refused with `fts5_unavailable` on a Python whose SQLite has no FTS5: use a Pyth
 This works only for a store that 1.0.0 made or upgraded. A store keeps the version that made, upgraded or restored
 it last, and 1.0.0 refuses one from a later version (`metadata`).
 
-The version after 1.0.0 adds the tools `claim_message`, `renew_claim` and `release_claim`. The format of the store
+Version 1.1.0 adds the tools `claim_message`, `renew_claim` and `release_claim`. The format of the store
 stays the same, but 1.0.0 refuses the whole key file (`tools outside bus scope`) if any key lists one of these names.
 Removing the seats is not enough, because a revoked key stays in the file. To go back:
 
